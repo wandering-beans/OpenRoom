@@ -28,6 +28,7 @@ OPENROOM_RT_API int openroom_rt_render(void* session, const OpenRoomAdjustments*
 OPENROOM_RT_API int openroom_rt_copy(void* session, float* pixels, size_t count);
 OPENROOM_RT_API void openroom_rt_close(void* session);
 OPENROOM_RT_API const char* openroom_rt_camera(void* session);
+// Candidate flags: distortion=1, TCA=2, vignetting=4, unique exact auto match among multiple models=8.
 OPENROOM_RT_API const char* openroom_rt_lens_candidate(void* session, size_t index, unsigned* flags);
 OPENROOM_RT_API int openroom_rt_camera_matched(void* session);
 OPENROOM_RT_API int openroom_rt_auto_ca_supported(void* session);

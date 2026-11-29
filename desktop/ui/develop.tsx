@@ -198,7 +198,7 @@ export function createDevelop({
     flushSync(() => { for (const control of controls) control.sync(); });
     $('develop-mono').checked = settings.monochrome;
     const profile = settings.lens_model ? lensProfiles.find(([name]) => name === settings!.lens_model)
-      : lensProfiles.length === 1 ? lensProfiles[0] : undefined;
+      : lensProfiles.length === 1 ? lensProfiles[0] : lensProfiles.find(([, flags]) => (flags & 8) !== 0);
     const selector = $('develop-lens-model');
     selector.hidden = lensProfiles.length < 2 && !(settings.lens_model && !profile && lensProfiles.length);
     selector.disabled = !settings.lens_profile;

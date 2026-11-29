@@ -8,6 +8,9 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <map>
+#include <set>
+#include <sstream>
 #ifdef _WIN32
 #include <locale.h>
 #endif
@@ -69,6 +72,39 @@ public:
     }
 };
 
+// The release build generates this lookup from the same XML files that Lensfun loads.
+struct LensName {
+    std::string camera, model, profile;
+};
+std::map<std::string, std::vector<LensName>> lens_names;
+constexpr unsigned exact_auto_match = 8;
+
+std::string name_key(const std::string& name) {
+    std::string key;
+    for (const unsigned char c : name) {
+        if (!g_ascii_isspace(c)) key += g_ascii_tolower(c);
+    }
+    return key;
+}
+
+void load_lens_names(const std::string& directory) {
+    lens_names.clear();
+    const auto file = Glib::build_filename(directory, "lens-names.tsv");
+    // Standalone callers can supply a color-only data directory with no lens database.
+    if (!Glib::file_test(file, Glib::FILE_TEST_EXISTS) &&
+        !Glib::file_test(Glib::build_filename(directory, "lensfun"), Glib::FILE_TEST_IS_DIR)) return;
+    std::istringstream input(Glib::file_get_contents(file));
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream fields(line);
+        std::string key, camera, maker, model;
+        if (!std::getline(fields, key, '\t') || !std::getline(fields, camera, '\t') ||
+            !std::getline(fields, maker, '\t') || !std::getline(fields, model) || model.empty())
+            throw std::runtime_error("Invalid Lensfun name index");
+        lens_names[key].push_back({camera, model, maker + " " + model});
+    }
+}
+
 class LinearSource final : public StdImageSource {
 public:
     LinearSource(const float* rgba, int width, int height) {
@@ -127,7 +163,37 @@ public:
         profile_params.lcMode = LensProfParams::LcMode::LENSFUNMANUAL;
         profile_params.lfCameraMake = body.getMake();
         profile_params.lfCameraModel = body.getModel();
-        for (const auto& candidate : db->profileCandidates(body, meta->getLens())) {
+        const auto camera_make = name_key(meta->getMake());
+        auto lens = meta->getLens();
+        auto candidates = db->profileCandidates(body, lens);
+        auto names = lens_names.find(name_key(lens));
+        // Some maker notes only say "Manual lens". Use the cached standard EXIF
+        // name for reviewed aliases when the normal camera/mount search found nothing.
+        if (candidates.empty() && names == lens_names.end()) {
+            try {
+                Exiv2Metadata metadata(meta->getFileName());
+                metadata.load();
+                const auto& exif = metadata.exifData();
+                const auto tag = exif.findKey(Exiv2::ExifKey("Exif.Photo.LensModel"));
+                if (tag != exif.end()) names = lens_names.find(name_key(tag->toString()));
+            } catch (const std::exception&) {
+                // Optional metadata cannot prevent development of the RAW.
+            }
+        }
+        std::set<std::string> exact;
+        const bool use_alias = candidates.empty();
+        if (names != lens_names.end()) {
+            for (const auto& entry : names->second) {
+                if (!entry.camera.empty() && entry.camera != camera_make) continue;
+                if (use_alias && entry.camera.empty()) continue;
+                exact.insert(entry.profile);
+                if (use_alias) {
+                    for (const auto& result : db->profileCandidates(body, entry.model))
+                        if (result.getLens().raw() == entry.profile) candidates.push_back(result);
+                }
+            }
+        }
+        for (const auto& candidate : candidates) {
             const std::string name = candidate.getLens().raw();
             if (name.size() >= sizeof(OpenRoomAdjustments::lens_model) || std::any_of(
                 lens_profiles.begin(), lens_profiles.end(), [&](const Profile &p) { return p.name == name; })) continue;
@@ -137,6 +203,15 @@ public:
             const unsigned flags = (modifier->hasDistortionCorrection() ? 1u : 0u) |
                 (modifier->hasCACorrection() ? 2u : 0u) | (modifier->hasVignettingCorrection() ? 4u : 0u);
             if (flags) lens_profiles.push_back({name, flags});
+        }
+        if (lens_profiles.size() > 1) {
+            Profile* match = nullptr;
+            for (auto& profile : lens_profiles) {
+                if (!exact.count(profile.name)) continue;
+                if (match) return; // More than one calibrated model has this spelling.
+                match = &profile;
+            }
+            if (match) match->flags |= exact_auto_match;
         }
     }
 
@@ -201,7 +276,7 @@ public:
         unsigned lens_flags = 0;
         if (a.lens_profile) {
             for (const auto& profile : lens_profiles) {
-                if (a.lens_model[0] ? profile.name == a.lens_model : lens_profiles.size() == 1) {
+                if (a.lens_model[0] ? profile.name == a.lens_model : (lens_profiles.size() == 1 || (profile.flags & exact_auto_match))) {
                     selected = &profile;
                     correction = profile_params;
                     correction.lfLens = profile.name;
@@ -438,6 +513,7 @@ extern "C" int openroom_rt_init(const char* data, const char* cache) {
         options.rtSettings.iccDirectory = "";
         options.rtSettings.lensfunDbDirectory = "lensfun";
         options.rtSettings.metadata_xmp_sync = Settings::MetadataXmpSync::NONE;
+        load_lens_names(data);
         rtengine::init(&options.rtSettings, data, cache, false);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }

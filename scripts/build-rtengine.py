@@ -173,10 +173,14 @@ def build_engine(root, bridge, pin, cache, source, build):
     shutil.copy2(source / "rtengine/camconst.json", data)
     for name in ["iccprofiles", "dcpprofiles"]:
         shutil.copytree(source / "rtdata" / name, data / name, dirs_exist_ok=True)
-    from lensfun_data import profiles
+    from lensfun_data import name_index, profiles
     lens_dir = data / "lensfun"
     lens_dir.mkdir(exist_ok=True)
     files = profiles()
+    index = data / "lens-names.tsv"
+    names = name_index(files)
+    if not index.is_file() or index.read_bytes() != names:
+        index.write_bytes(names)
     for name, contents in files.items():
         target = lens_dir / name
         if not target.is_file() or target.read_bytes() != contents:

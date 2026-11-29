@@ -14,7 +14,7 @@ worker = import_module("test-develop-worker")
 resident = import_module("test-preview-equivalence")
 
 
-def neutral_dng(path):
+def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None):
     width, height = 256, 128
     entries = []
 
@@ -35,9 +35,9 @@ def neutral_dng(path):
         tag(code, 4, [value])
     for code, value in [(258, 16), (259, 1), (262, 32803), (277, 1), (50714, 0), (50717, 4095), (50778, 21)]:
         tag(code, 3, [value])
-    tag(271, 2, 'OpenRoom')
-    tag(272, 2, 'Synthetic Bayer')
-    tag(50708, 2, 'OpenRoom Synthetic Bayer')
+    tag(271, 2, maker)
+    tag(272, 2, model)
+    tag(50708, 2, f'{maker} {model}')
     tag(33421, 3, [2, 2])
     tag(33422, 1, [0, 1, 1, 2])
     tag(50706, 1, [1, 4, 0, 0])
@@ -45,6 +45,9 @@ def neutral_dng(path):
     tag(50728, 5, [.5, 1, .65])
     # XYZ-to-sRGB matrix scaled by sensor sensitivity; neutral samples clip G, then B, then R.
     tag(50721, 10, [1.620227, -.768569, -.249266, -.969266, 1.876011, .041556, .03617, -.132616, .687696])
+    # The optional EXIF subdirectory describes the lens on this synthetic exposure.
+    if lens:
+        tag(34665, 4, [0])
     entries.sort()
     data_offset = 8 + 2 + 12 * len(entries) + 4
     extra = bytearray()
@@ -56,6 +59,17 @@ def neutral_dng(path):
         else:
             packed = data.ljust(4, b'\0')
         directory.extend(struct.pack('<HHI', code, kind, count) + packed)
+    if lens:
+        exif_offset = data_offset + len(extra)
+        pointer = next(i for i, entry in enumerate(entries) if entry[0] == 34665)
+        struct.pack_into('<I', directory, 2 + 12 * pointer + 8, exif_offset)
+        values = exif_offset + 2 + 3 * 12 + 4
+        name = lens.encode() + b'\0'
+        extra += struct.pack('<H', 3)
+        for code, kind, count, address in ((33437, 5, 1, values), (37386, 5, 1, values + 8),
+                                           (42036, 2, len(name), values + 16)):
+            extra += struct.pack('<HHII', code, kind, count, address)
+        extra += bytes(4) + struct.pack('<IIII', 8, 1, 60, 1) + name
     for index, entry in enumerate(entries):
         if entry[0] == 273:
             struct.pack_into('<I', directory, 2 + 12 * index + 8, data_offset + len(extra))

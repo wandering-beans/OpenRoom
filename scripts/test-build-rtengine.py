@@ -13,6 +13,18 @@ build = import_module("build-rtengine")
 
 
 class BuildTests(unittest.TestCase):
+    def test_lens_index_keeps_generations_and_rejects_new_alias_collisions(self):
+        from lensfun_data import name_index, profiles
+        files = profiles()
+        entries = name_index(files).decode().splitlines()
+        self.assertEqual(entries, sorted(set(entries)))
+        for generation in ('', ' II'):
+            key = ('ef24-105mmf/4lis' + generation.strip().lower() + 'usm')
+            self.assertIn(f'{key}\t\tCanon\tCanon EF 24-105mm f/4L IS{generation} USM', entries)
+        files['new.xml'] = b'<lensdatabase><lens><maker>Other</maker><model>E 60mm F2.8</model><mount>Sony E</mount></lens></lensdatabase>'
+        with self.assertRaisesRegex(ValueError, 'ambiguous Lensfun alias'):
+            name_index(files)
+
     def test_lock_serializes_processes_and_releases_after_exception(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lock"

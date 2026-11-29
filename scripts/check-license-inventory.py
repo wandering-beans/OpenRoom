@@ -55,9 +55,11 @@ def main():
             libraries[library['name']] = library['uuid']
 
     if len(sys.argv) > 1:
-        from lensfun_data import profiles as lens_database
+        from lensfun_data import name_index, profiles as lens_database
+        database = lens_database()
+        profiles['data_files'].append({'file': 'lens-names.tsv', 'sha256': hashlib.sha256(name_index(database)).hexdigest()})
         profiles['data_files'].extend({'file': 'lensfun/' + name, 'sha256': hashlib.sha256(data).hexdigest()}
-                                      for name, data in lens_database().items())
+                                      for name, data in database.items())
         check_engine_data(Path(sys.argv[1]) / 'Contents/Resources/rtengine', profiles)
         frameworks = Path(sys.argv[1]) / 'Contents/Frameworks'
         actual = {path.name: path for path in frameworks.glob('*.dylib')}

@@ -44,7 +44,7 @@ def profile(path, offset):
     path.write_bytes(b'II*\0' + struct.pack('<I', 8) + directory + bytes(4) + extra)
 
 
-def measure(library, offset):
+def load_engine(library):
     dll_directory = os.add_dll_directory(str(library.resolve().parent)) if os.name == "nt" else None
     engine = c.CDLL(str(library.resolve()))
     signatures = {
@@ -54,12 +54,19 @@ def measure(library, offset):
         'copy': ([c.c_void_p, c.POINTER(c.c_float), c.c_size_t], c.c_int),
         'close': ([c.c_void_p], None),
         'camera': ([c.c_void_p], c.c_char_p),
+        'lens_candidate': ([c.c_void_p, c.c_size_t, c.POINTER(c.c_uint32)], c.c_char_p),
         'auto_ca_supported': ([c.c_void_p], c.c_int),
         'error': ([], c.c_char_p),
     }
     for name, (args, result) in signatures.items():
         function = getattr(engine, 'openroom_rt_' + name)
         function.argtypes, function.restype = args, result
+    engine.dll_directory = dll_directory
+    return engine
+
+
+def measure(library, offset):
+    engine = load_engine(library)
     with tempfile.TemporaryDirectory(prefix='rtengine-contract-') as temporary:
         directory = Path(temporary) / '日本語 photos'
         directory.mkdir()
@@ -102,6 +109,28 @@ def measure(library, offset):
             engine.openroom_rt_close(session)
 
 
+def lens_generations(library):
+    engine = load_engine(library)
+    data = Path(__file__).resolve().parents[1] / '.tools/rtengine/data'
+    with tempfile.TemporaryDirectory() as temp:
+        assert engine.openroom_rt_init(str(data).encode(), temp.encode()) == 0
+        for i, generation in enumerate(('', ' II')):
+            path = Path(temp) / f'canon-{i}.dng'
+            import_module('test-highlight-recovery').neutral_dng(
+                path, 'Canon', 'Canon EOS 5DS R', f'EF24-105mm f/4L IS{generation} USM')
+            session = engine.openroom_rt_open(str(path).encode(), None, 0, 0, 384)
+            assert session
+            try:
+                profiles = []
+                flags = c.c_uint32()
+                while (name := engine.openroom_rt_lens_candidate(session, len(profiles), c.byref(flags))):
+                    profiles.append((name.decode(), flags.value))
+                auto = [n for n, flags in profiles if len(profiles) == 1 or flags & 8]
+                assert auto == [f'Canon Canon EF 24-105mm f/4L IS{generation} USM'], (generation, profiles)
+            finally:
+                engine.openroom_rt_close(session)
+
+
 def main():
     library = Path(sys.argv[1])
     if len(sys.argv) == 3:
@@ -112,7 +141,8 @@ def main():
     error = max(abs(b - a * 2) for a, b in zip(samples[0]['samples'], samples[1]['samples']))
     assert error < 1e-5, ('DCP +1 EV must apply exactly once', error)
     assert all(result['detail_scale_error'] == 0 for result in samples), 'RAW sharpening used the requested output scale instead of its processing dimensions'
-    print(json.dumps({'dcp_gain_error': error, 'detail_scale_error': 0, 'repeated_exposure': 'passed'}))
+    lens_generations(library)
+    print(json.dumps({'lens_generations': 'passed', 'dcp_gain_error': error, 'detail_scale_error': 0, 'repeated_exposure': 'passed'}))
 
 
 if __name__ == '__main__':

@@ -38,6 +38,7 @@ module.exports = async function testLensCorrection(page) {
   await page.waitForFunction(() => document.querySelector('#develop-ca_red').value === '0' && document.querySelector('#develop-ca-auto').disabled);
   assert.equal(await page.locator('#develop-ca_red').isDisabled(), false, 'manual CA works without Bayer RAW');
   assert.equal(await page.locator('#develop-defringe').isDisabled(), false);
+  assert.match(await page.locator('#develop-lens-status').textContent(), /レンズを選んでください/);
   await page.selectOption('#develop-lens-model','Lens B');
   await page.waitForFunction(() => calls.some(call => call.command === 'save_develop' && call.args.settings.lens_model === 'Lens B'));
   await page.click('#develop-paste');
@@ -51,6 +52,14 @@ module.exports = async function testLensCorrection(page) {
   await page.uncheck('#develop-defringe');
   assert.equal(await page.locator('#develop-defringe_radius').isDisabled(), true);
   assert.equal(await page.locator('#develop-defringe_radius').inputValue(), '3.2', 'disabling keeps editable values');
+  await page.evaluate(() => { window.lensFixture = [['Lens A II', 3], ['Lens A', 15]]; });
+  await page.click('#film-next');
+  await page.waitForFunction(() => Array.from(document.querySelector('#develop-lens-model').options).some(o => o.value === 'Lens A II'));
+  await page.check('#develop-lens-profile');
+  await page.selectOption('#develop-lens-model','');
+  await page.waitForFunction(() => document.querySelector('#develop-lens-status').textContent.startsWith('Lens A ·'));
+  await page.selectOption('#develop-lens-model','Lens A II');
+  await page.waitForFunction(() => document.querySelector('#develop-lens-status').textContent.startsWith('Lens A II ·'));
   for (const width of [900,1320]) {
     await page.setViewportSize({width,height:900});
     await panel.scrollIntoViewIfNeeded();
