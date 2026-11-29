@@ -25,8 +25,8 @@ module.exports = async function interactions(page, photo, second) {
   const fileSummary = page.locator('details:has(#selection-details) > summary');
   const fileInitiallyClosed = await fileSummary.evaluate(el=>!el.parentElement.open);
   if (fileInitiallyClosed) await fileSummary.click();
-  const fileInfo = page.locator('#selection-details dd').first();
-  await fileInfo.waitFor({state:'attached'});
+  const fileInfo = page.locator('#selection-details').getByText(photo.path,{exact:true}).first();
+  await fileInfo.waitFor({state:'visible'});
   const copy = await fileInfo.evaluate(el => {
     const range = document.createRange(); range.selectNodeContents(el);
     const selection = document.getSelection(); selection.removeAllRanges(); selection.addRange(range);
@@ -36,7 +36,8 @@ module.exports = async function interactions(page, photo, second) {
     selection.removeAllRanges();
     return allowed;
   });
-  assert(copy.text && copy.shortcut && copy.menu);
+  assert.equal(copy.text,photo.path);
+  assert(copy.shortcut && copy.menu);
   if (fileInitiallyClosed) await fileSummary.click();
   if (inspectorInitiallyHidden) await page.locator('#toggle-inspector').click();
   await page.locator('#loupe-view').click();

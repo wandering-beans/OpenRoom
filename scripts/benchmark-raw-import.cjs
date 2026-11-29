@@ -43,7 +43,7 @@ async function round(index, avif) {
   fs.writeFileSync(path.join(data, 'auto-update.json'), 'false');
   const freeBytesBeforeLaunch = os.freemem();
   let child, browser, page, sample, monitor;
-  let peakBytes = 0, peakRss = 0, progress, samples = 0, skippedSamples = 0;
+  let peakBytes = 0, peakRss = 0, samples = 0, skippedSamples = 0;
   async function launch() {
     const listener = require('node:net').createServer();
     await new Promise(resolve => listener.listen(0, '127.0.0.1', resolve));
@@ -62,14 +62,17 @@ async function round(index, avif) {
       if (!page) await pause(200);
     }
     assert(page, 'No WebView2 page');
+    if (!avif) {
+      const session = await page.context().newCDPSession(page);
+      await session.send('Emulation.setDisabledImageTypes',{imageTypes:['avif']});
+      await page.reload();
+    }
     await page.waitForFunction(() => document.querySelector('#preferences-dialog') && !document.querySelector('#scan').disabled);
     assert.equal(path.resolve(await page.evaluate(() => __TAURI__.core.invoke('catalog_path'))),db);
   }
   try {
     await launch();
-    await page.evaluate(avif => __TAURI__.core.invoke('prepare_library_previews',{avifSupported:avif}), avif);
-    await page.exposeFunction('recordBenchProgress', report => { progress = report; });
-    await page.evaluate(() => __TAURI__.event.listen('preview-progress', e => window.recordBenchProgress(e.payload)).then(() => true));
+    await page.evaluate(() => __TAURI__.event.listen('preview-progress', e => { window.benchProgress = e.payload; }).then(() => true));
 
     // Sum working sets only for the staged executable (main process and its render workers).
     const cpuSamples = new Map();
@@ -123,9 +126,16 @@ async function round(index, avif) {
     });
     const started = performance.now();
     await page.locator('#scan').click();
-    await page.waitForFunction(() => document.querySelector('#scan').disabled);
-    await page.waitForFunction(() => !document.querySelector('#scan').disabled, undefined, {timeout:3600000});
+    const count = fs.readdirSync(photos).length;
+    await page.waitForFunction(count => {
+      const p = window.benchProgress;
+      return p?.total === count && (p.cancelled || p.paused || p.failed || p.ready === count);
+    }, count, {timeout:3600000});
     const ms = performance.now() - started;
+    const importProgress = await page.evaluate(() => window.benchProgress);
+    assert(importProgress.ready === count && !importProgress.failed && !importProgress.retained &&
+      !importProgress.paused && !importProgress.cancelled, JSON.stringify(importProgress));
+    await page.waitForFunction(() => window.benchFirstGrid != null);
     const importEndBytes = sizes(previews);
     clearInterval(sample);
     monitor.kill();
@@ -165,13 +175,15 @@ async function round(index, avif) {
       }
       return hashes;
     },rows);
-    const importProgress = progress;
     const firstGridMs = await page.evaluate(() => window.benchFirstGrid);
     const warmAt = performance.now();
-    const warm = await page.evaluate(() => __TAURI__.core.invoke('scan',{rootId:null}));
+    const warm = await page.evaluate(async avifSupported => {
+      await __TAURI__.core.invoke('scan',{rootId:null});
+      return __TAURI__.core.invoke('prepare_library_previews',{rootId:null,pendingOnly:false,avifSupported});
+    }, avif);
     const observedCpuMs = profileCpu ? [...cpuSamples.values()].reduce((sum,p)=>sum+p.last-p.first,0) : undefined;
     console.log(JSON.stringify({index,avif,codecs,freeBytesBeforeLaunch,observedCpuMs,ms,firstGridMs,importEndBytes,decoded:Object.keys(decodedPixels).length,decodedPixels,available:available.length,total:rows.length,progress:importProgress,
-      warmMs:performance.now()-warmAt,cached:warm.previews,samples,skippedSamples,peakBytes,peakAppWorkerRss:peakRss,
+      warmMs:performance.now()-warmAt,cached:warm,samples,skippedSamples,peakBytes,peakAppWorkerRss:peakRss,
       finalBytes:sizes(previews),output,dimensions:rows.map((r,i)=>[path.basename(r.path),images[i]?.width,images[i]?.height])}));
     if (process.env.AE_BENCH_REFERENCE_EXE) {
       const recipe = path.join(root,'neutral.json'), frame = path.join(root,'reference.png');
@@ -206,11 +218,13 @@ async function round(index, avif) {
     }
     function addBatchRoot(label) {
       const folder = fs.mkdtempSync(path.join(root,label));
-      for (const name of fs.readdirSync(photos)) fs.copyFileSync(path.join(photos,name), path.join(folder,name));
+      for (const name of fs.readdirSync(photos)) {
+        fs.copyFileSync(path.join(photos,name), path.join(folder,path.basename(folder)+'-'+name));
+      }
       execFileSync(cli,['--db',db,'add-root',folder]);
       return query(db,'select max(id) as id from roots')[0].id;
     }
-    if (index === 0 && process.env.AE_BENCH_UI) await require('./benchmark-raw-navigation.cjs')(page, previews, addBatchRoot);
+    if (index === 0 && process.env.AE_BENCH_UI) await require('./benchmark-raw-navigation.cjs')(page, previews, addBatchRoot, avif);
     if (index === 0 && process.env.AE_BENCH_INTERACTIONS) {
       const first = rows.find(row => /01\.nef$/i.test(row.path)) || rows[0];
       const second = rows.find(row => /02\.nef$/i.test(row.path)) || rows.find(row => row.id !== first.id);
@@ -230,9 +244,10 @@ async function round(index, avif) {
       });
       const original = history();
       const recoveryRoot = addBatchRoot('recovery-');
-      const ids = query(db,'select id from items order by id').map(r=>r.id);
-      await page.evaluate(async rootId => {
+      await page.evaluate(async ({rootId,avifSupported}) => {
         await __TAURI__.core.invoke('set_develop_prefetch',{ids:[]});
+        await __TAURI__.core.invoke('scan',{rootId});
+        const prepare = () => __TAURI__.core.invoke('prepare_library_previews',{rootId,avifSupported,pendingOnly:false});
         let stopped = false;
         const off = await __TAURI__.event.listen('preview-progress', e => {
           if (!stopped && e.payload.ready > 0 && e.payload.ready < e.payload.total) {
@@ -241,11 +256,11 @@ async function round(index, avif) {
           }
         });
         try {
-          const interrupted = await __TAURI__.core.invoke('scan',{rootId});
-          if (!interrupted.previews.cancelled) throw Error('Scan did not cancel');
+          const interrupted = await prepare();
+          if (!interrupted.cancelled) throw Error('Preview generation did not cancel');
         } finally { off(); }
-        window.benchResume = __TAURI__.core.invoke('scan',{rootId}).catch(()=>{});
-      },recoveryRoot);
+        window.benchResume = prepare().catch(()=>{});
+      },{rootId:recoveryRoot,avifSupported:avif});
       const working = path.join(previews,'working');
       let active = false;
       for (let i=0;i<300 && !active;i++) {
@@ -260,10 +275,12 @@ async function round(index, avif) {
       // Startup prepares any unfinished photos and prunes abandoned private work directories.
       await page.waitForFunction(() => document.querySelector('#startup-screen').hidden && !document.querySelector('#scan').disabled,
         undefined,{timeout:180000});
-      const restored = await page.evaluate(()=>__TAURI__.core.invoke('scan',{rootId:null}));
-      assert.equal(restored.previews.failed,0);
-      const restoredRows = query(db,'select data from library_previews order by item_id').map(row=>JSON.parse(row.data));
       const count = query(db,'select count(*) as n from items')[0].n;
+      const deadline = Date.now()+180000;
+      while (query(db,'select count(*) as n from library_previews where data is not null')[0].n < count && Date.now() < deadline) {
+        await pause(100);
+      }
+      const restoredRows = query(db,'select data from library_previews order by item_id').map(row=>JSON.parse(row.data));
       assert.equal(restoredRows.length,count);
       assert(restoredRows.every(row=>row.raw_developed && row.large_bytes && row.thumbnail_bytes));
       const allIds = query(db,'select id from items order by id').map(row=>row.id);
@@ -282,7 +299,8 @@ async function round(index, avif) {
       assert(folders.filter(name=>name.startsWith('develop-prefetch-')).length <= 7);
       assert(!fs.readdirSync(working).some(name=>name.endsWith('.tmp')));
       assert.deepEqual(history(), original);
-      fs.renameSync(photos,photos+'-offline');
+      const offline = path.join(photos, rows[0].path);
+      fs.renameSync(offline,offline+'.offline');
       try {
         const displayed = await page.evaluate(async id => {
           const frame = await __TAURI__.core.invoke('preview',{id,large:true,bound:1600});
@@ -290,17 +308,16 @@ async function round(index, avif) {
           image.src = frame.inline_image || __TAURI__.core.convertFileSrc(frame.path);
           await image.decode();
           return [image.naturalWidth,image.naturalHeight];
-        },ids[0]);
+        },rows[0].id);
         assert(displayed.every(v=>v>0));
-      } finally { fs.renameSync(photos+'-offline',photos); }
+      } finally { fs.renameSync(offline+'.offline',offline); }
       console.log(JSON.stringify({recovery:'cancel, resume, forced exit, restart, offline decode and history',photos:count,
         workingBytes:sizes(working),remaining:fs.readdirSync(working)}));
     }
-    assert.equal(warm.previews.generated,0);
-    assert.equal(warm.previews.failed,0);
+    assert.equal(warm.generated,0);
+    assert.equal(warm.failed,0);
     assert.equal(available.length, rows.length);
     assert.equal(output.large.count, rows.length); assert.equal(output.thumbnails.count, rows.length);
-    assert(importProgress && importProgress.ready === rows.length && !importProgress.failed && !importProgress.retained && !importProgress.paused && !importProgress.cancelled);
   } finally {
     clearInterval(sample); monitor?.kill();
     if (page) await page.evaluate(() => __TAURI__.core.invoke('close_window')).catch(()=>{});

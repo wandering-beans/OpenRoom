@@ -5,7 +5,7 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
 
-module.exports = async function measure(page, previews, addBatchRoot) {
+module.exports = async function measure(page, previews, addBatchRoot, avifSupported) {
   const catalog = new DatabaseSync(previews.slice(0,-'.previews'.length), {readOnly:true,timeout:15000});
   let all;
   try { all = catalog.prepare('select id,name from items order by name').all(); }
@@ -41,10 +41,12 @@ module.exports = async function measure(page, previews, addBatchRoot) {
       if (condition === 'importing') {
         // Import a separate unindexed root while navigating the already indexed photos.
         const rootId = addBatchRoot('background-');
-        await page.evaluate(rootId => {
+        await page.evaluate(async ({rootId,avifSupported}) => {
+          await __TAURI__.core.invoke('scan',{rootId});
           window.benchBusy = true;
-          window.benchBackground = __TAURI__.core.invoke('scan',{rootId}).finally(()=>{ window.benchBusy = false; });
-        },rootId);
+          window.benchBackground = __TAURI__.core.invoke('prepare_library_previews',
+            {rootId,avifSupported,pendingOnly:false}).finally(()=>{ window.benchBusy = false; });
+        },{rootId,avifSupported});
       }
       await page.evaluate(() => {
         window.benchFrame = {};
@@ -101,8 +103,8 @@ module.exports = async function measure(page, previews, addBatchRoot) {
       await page.waitForFunction(() => !document.body.classList.contains('develop-mode'));
       if (condition === 'importing') {
         const jobs = await page.evaluate(() => window.benchBackground);
-        assert(jobs.previews.generated > 0 && jobs.previews.failed === 0 && value.bulkAtSwitch && value.bulkAtInput,
-          `Both actions must overlap real background generation: ${JSON.stringify({jobs:jobs.previews,value})}`);
+        assert(jobs.generated > 0 && jobs.failed === 0 && value.bulkAtSwitch && value.bulkAtInput,
+          `Both actions must overlap real background generation: ${JSON.stringify({jobs,value})}`);
       }
     }
   }
