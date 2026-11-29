@@ -343,6 +343,11 @@ async function run() {
               return { 'カメラ': `Camera ${args.id}`, 'ISO': '400', '絞り': 'f/2.8', ...(args.id === 1 ? {'焦点距離':'24 mm', 'シャッター速度':'1/250 秒'} : {}) };
             }
             if (command === 'preview') {
+              if (location.search.includes('cameraThumbnail') && !args.large && args.id === 1) {
+                if (args.cameraFirst) return {path:'', inline_image:window.__TAURI__.core.convertFileSrc('camera-image'),
+                  width:384,height:256,render_width:384,render_height:256};
+                await new Promise(resolve => { window.releaseFinalThumbnail = resolve; });
+              }
               if (args.large && window.failReviewPreviewIds?.includes(args.id)) throw Error('Injected review preview failure');
               if (!args.large && args.id === window.failThumbnailOnce) {
                 window.failThumbnailOnce = false; window.failedThumbnailId = args.id;
@@ -456,6 +461,12 @@ async function run() {
       await require('./test-language-ui.cjs')(page, `http://127.0.0.1:${server.address().port}`);
       assert.deepEqual(failures, []); return;
     }
+    await page.goto(`http://127.0.0.1:${server.address().port}?cameraThumbnail`);
+    const selectedThumb = page.locator('.film-tile.active-photo img');
+    await page.waitForFunction(() => document.querySelector('.film-tile.active-photo img')?.src.endsWith('camera-image'));
+    await page.evaluate(() => window.releaseFinalThumbnail());
+    await page.waitForFunction(() => document.querySelector('.film-tile.active-photo img')?.src.includes('preview-1-384'));
+    assert.ok(await selectedThumb.isVisible(), 'the final library thumbnail replaces the temporary camera frame');
     // Hold startup generation and then the first import batch while registering two folders.
     await page.goto(`http://127.0.0.1:${server.address().port}?holdPreviews`);
     await page.waitForFunction(() => window.releasePreviewBatch);

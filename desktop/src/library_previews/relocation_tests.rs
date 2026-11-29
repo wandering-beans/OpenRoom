@@ -21,7 +21,7 @@ fn concurrent_then_relink(sample: Option<PathBuf>) {
         cat.preview_items(None, 0)
             .unwrap()
             .into_iter()
-            .find(|&id| Store::is_raw(&cat, id).unwrap())
+            .find(|&id| cat.is_raw_photo(id).unwrap())
             .unwrap()
     } else {
         cat.preview_items(None, 0).unwrap()[0]
@@ -52,7 +52,7 @@ fn concurrent_then_relink(sample: Option<PathBuf>) {
         }
     );
     let original = both(&state.library, &cat, id);
-    if Store::is_raw(&cat, id).unwrap() {
+    if cat.is_raw_photo(id).unwrap() {
         let data: Images =
             serde_json::from_str(&cat.library_preview(id).unwrap().unwrap().data.unwrap()).unwrap();
         assert!(data.raw_developed && !data.camera_fallback);

@@ -52,6 +52,7 @@ export function PhotoTile({ photo, index, film, selected, active, adjusted, styl
     let mounted = true;
     load(photo, result => { if (mounted) { setPreview(result); setFailure(''); } }, error => {
       if (!mounted) return;
+      setPreview(previous => previous?.inline_image ? null : previous);
       setFailure(String(error));
       if (!attempt) setAttempt(1);
     }, () => mounted, attempt > 0);
@@ -70,10 +71,11 @@ export function PhotoTile({ photo, index, film, selected, active, adjusted, styl
       <span className={film ? 'film-number' : 'grid-number'}>{index + 1}</span>
     </span>
     <div ref={thumb} className="thumb" title={failure || undefined}>
-      {preview && <img draggable={false} ref={image} src={source(preview.path)} alt="" decoding="async" onLoad={() => setLoaded(true)} onError={() => {
+      {preview && <img draggable={false} ref={image} src={preview.inline_image ?? source(preview.path)} alt="" decoding="async" onLoad={() => setLoaded(true)} onError={() => {
+        if (preview.inline_image) { setPreview(null); setLoaded(false); return; }
         setPreview(null); setLoaded(false); setFailure(t('プレビュー不可')); if (!attempt) setAttempt(1);
       }} />}
-      {!loaded && <span className="placeholder">{failure ? t('プレビュー不可') : photo.extension.toUpperCase()}</span>}
+      {(!loaded || !preview) && <span className="placeholder">{failure ? t('プレビュー不可') : photo.extension.toUpperCase()}</span>}
       {!film && <span className="badge">{photo.extension.toUpperCase()}</span>}
       {adjusted && <svg ref={badge} className="adjustment-badge" viewBox="0 0 24 24" role="img" aria-label={t('調整済み')}>
         <title>{t('調整済み')}</title>

@@ -47,6 +47,7 @@ let epoch = 0, selectionEpoch = 0, viewEpoch = 0, qualityEpoch = 0;
 let metadataDirty = false, metadataReady = false, saving = false;
 let appliedFilters: ReturnType<typeof filterState> | null = null, searchTimer: ReturnType<typeof setTimeout> | undefined, drawFrame = 0;
 const thumbnailRequests = new Map<string, Promise<Preview>>(), readyThumbnails = new Map<string, Preview>();
+const firstThumbnails = new WeakMap<Promise<Preview>, Promise<Preview>>();
 const largePreviews = new Map<string, Preview>(), photoMetadata = new Map<string, Promise<PhotoMetadata>>();
 let pendingPhotoKey: string | null = null;
 const gridTiles = new Map<number, HTMLButtonElement>(), filmTiles = new Map<number, HTMLButtonElement>();
@@ -709,19 +710,29 @@ function ensureFilmVisible() {
   if (left < filmstrip.scrollLeft) filmstrip.scrollLeft = left;
   else if (left + FILM_TILE_WIDTH > filmstrip.scrollLeft + filmstrip.clientWidth) filmstrip.scrollLeft = left + FILM_TILE_WIDTH - filmstrip.clientWidth;
 }
-function thumbnail(item: Photo, repair = false) {
+function thumbnail(item: Photo, repair = false, showCamera?: (preview: Preview) => void) {
   const key = itemKey(item);
   if (repair) { thumbnailRequests.delete(key); readyThumbnails.delete(key); }
   let request = thumbnailRequests.get(key);
   if (!request) {
-    request = repair
-      ? invoke('invalidate_library_preview', { id: item.id, bound: 384 }).then(() => invoke('preview', { id: item.id, large: false }))
-      : invoke('preview', { id: item.id, large: false });
+    const final = () => invoke('preview', { id: item.id, large: false });
+    if (repair) {
+      request = invoke('invalidate_library_preview', { id: item.id, bound: 384 }).then(final);
+    } else {
+      const first = invoke('preview', { id: item.id, large: false, cameraFirst: true });
+      request = first.then(frame => frame.inline_image ? final() : frame);
+      firstThumbnails.set(request, first);
+      const flight = request;
+      request.then(() => firstThumbnails.delete(flight), () => firstThumbnails.delete(flight));
+    }
     remember(thumbnailRequests, key, request, 600);
     request.then(result => { if (thumbnailRequests.get(key) === request) remember(readyThumbnails, key, result, 600); }).catch(() => {
       if (thumbnailRequests.get(key) === request) thumbnailRequests.delete(key);
     });
   }
+  if (showCamera) firstThumbnails.get(request)?.then(frame => {
+    if (frame.inline_image && thumbnailRequests.get(key) === request) showCamera(frame);
+  }).catch(() => {});
   return request;
 }
 function pumpThumbnails() {
@@ -732,7 +743,8 @@ function pumpThumbnails() {
     const cached = !job.repair && readyThumbnails.get(job.key);
     if (cached) { job.complete(cached); continue; }
     thumbnailWorkers++;
-    thumbnail(job.item, job.repair).then(result => { if (current()) job.complete(result); })
+    const show = (result: Preview) => { if (current()) job.complete(result); };
+    thumbnail(job.item, job.repair, show).then(show)
       .catch(error => { if (current()) job.failed(error); })
       .finally(() => { thumbnailWorkers--; pumpThumbnails(); });
   }
@@ -1119,9 +1131,14 @@ async function displayPhoto() {
   image.alt = item.name;
   $('view-message').textContent = t("プレビューを読み込み中…");
   $('view-message').hidden = Boolean(warm);
-  if (!warm) thumbnail(item).then(preview => {
-    if (token === viewEpoch && !currentPreview) setPreviewImage(preview, itemKey(item));
-  }).catch(() => {});
+  if (!warm) {
+    const showThumbnail = (preview: Preview) => {
+      if (token !== viewEpoch || develop.active || currentPreview) return;
+      setPreviewImage(preview, itemKey(item));
+      $('view-message').hidden = true;
+    };
+    thumbnail(item, false, showThumbnail).then(showThumbnail).catch(() => {});
+  }
   try {
     await invoke('cancel_preview');
     if (token !== viewEpoch) return;

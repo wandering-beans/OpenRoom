@@ -71,6 +71,11 @@ impl Catalog {
         Ok(serde_json::to_string(&values)?)
     }
 
+    pub fn is_raw_photo(&self, id: i64) -> Result<bool> {
+        let extension: String = self.conn.query_row("SELECT extension FROM items WHERE id=?", [id], |row| row.get(0))?;
+        Ok(crate::RAW_EXTENSIONS.contains(&extension.as_str()))
+    }
+
     pub fn library_preview(&self, id: i64) -> Result<Option<PreviewRecord>> {
         Ok(self
             .conn

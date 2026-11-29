@@ -35,6 +35,7 @@ module.exports = async function testLensCorrection(page) {
   await page.click('#copy-settings-confirm');
   await page.evaluate(() => { window.autoCaFixture = false; window.lensFixture = [['Lens A', 1], ['Lens B', 7]]; });
   await page.click('#film-next');
+  await page.waitForFunction(() => Array.from(document.querySelector('#develop-lens-model').options).some(o => o.value === 'Lens B'));
   await page.waitForFunction(() => document.querySelector('#develop-ca_red').value === '0' && document.querySelector('#develop-ca-auto').disabled);
   assert.equal(await page.locator('#develop-ca_red').isDisabled(), false, 'manual CA works without Bayer RAW');
   assert.equal(await page.locator('#develop-defringe').isDisabled(), false);

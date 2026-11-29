@@ -83,17 +83,20 @@ pub fn write_preview(destination: &Path, pixels: &image::RgbaImage) -> Result<()
 
 /// The interactive preview uses the same lossless encoding without writing a cache file.
 pub fn encode_preview(output: impl std::io::Write, pixels: &image::RgbaImage) -> Result<()> {
+    encode_png(output, pixels, pixels.width(), pixels.height(), image::ExtendedColorType::Rgba8)
+}
+
+pub fn encode_rgb_preview(output: impl std::io::Write, pixels: &image::RgbImage) -> Result<()> {
+    encode_png(output, pixels, pixels.width(), pixels.height(), image::ExtendedColorType::Rgb8)
+}
+
+fn encode_png(output: impl std::io::Write, pixels: &[u8], width: u32, height: u32, color: image::ExtendedColorType) -> Result<()> {
     image::codecs::png::PngEncoder::new_with_quality(
         output,
         image::codecs::png::CompressionType::Fast,
         image::codecs::png::FilterType::Sub,
     )
-    .write_image(
-        pixels.as_raw(),
-        pixels.width(),
-        pixels.height(),
-        image::ExtendedColorType::Rgba8,
-    )?;
+    .write_image(pixels, width, height, color)?;
     Ok(())
 }
 
@@ -219,6 +222,14 @@ pub fn embedded_raw_preview(path: &Path) -> Result<DynamicImage> {
     Ok(raw(path, 1600, false)?.0.thumbnail(256, 256))
 }
 
+/// A temporary grid image. A missing camera image must never trigger a second sensor decode.
+pub fn camera_thumbnail(path: &Path) -> Result<image::RgbaImage> {
+    ensure!(is_raw(path) && std::fs::metadata(path)?.len() <= 1024 * 1024 * 1024, "Invalid RAW thumbnail source");
+    let (image, _) = raw(path, 384, false)?;
+    let limit = 384.min(image.width().max(image.height()));
+    Ok(image.thumbnail(limit, limit).into_rgba8())
+}
+
 fn raw(path: &Path, bound: u32, allow_develop: bool) -> Result<(DynamicImage, &'static str)> {
     use rawler::{decoders::RawDecodeParams, imgop::develop::RawDevelop, rawsource::RawSource};
     let source = if bound <= 1600 { RawSource::new_preview(path)? } else { RawSource::new(path)? };
@@ -236,15 +247,15 @@ fn raw(path: &Path, bound: u32, allow_develop: bool) -> Result<(DynamicImage, &'
     } else {
         None
     };
+    // Larger requests prefer full_image. Decode the fallback only if the preferred image is absent.
+    if bound > 384 {
+        image = decoder.full_image(&source, &params).ok().flatten();
+    }
     if image.is_none() {
         image = decoder.preview_image(&source, &params).ok().flatten();
     }
-    if image.is_none() || bound > 384 {
-        image = decoder
-            .full_image(&source, &params)
-            .ok()
-            .flatten()
-            .or(image);
+    if image.is_none() && bound <= 384 {
+        image = decoder.full_image(&source, &params).ok().flatten();
     }
     // Fit-to-window uses the camera preview immediately. Explicit high-resolution
     // requests develop the RAW when the embedded image cannot supply enough pixels.

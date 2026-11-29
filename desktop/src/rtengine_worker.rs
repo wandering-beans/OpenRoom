@@ -470,10 +470,13 @@ pub fn library(
     gain: Option<f32>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<Result<(image::RgbImage, crate::Preview, Option<f32>)>> {
-    if !IMPORT_THREAD.get() {
+    let batch = IMPORT_THREAD.get();
+    if !batch && (!engine::is_native_raw(source)
+        || (cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none())
+        || std::env::var_os("AE_BENCH_SEPARATE_WORKERS").is_some()) {
         return None;
     }
-    Some(IMPORT.with_borrow_mut(|slot| {
+    let render = |slot: &mut Option<Worker>| {
         let _worker = engine::timing::start("import-pipe-round-trip");
         ensure!(!cancelled(), "Library preview cancelled");
         let reply = exchange(slot, true,
@@ -514,7 +517,10 @@ pub fn library(
             preview,
             base.camera_saturation,
         ))
-    }))
+    };
+    // A visible RAW outside a batch still uses the pixel pipe. Drop its decoder when
+    // this job ends so a general-purpose thread never retains a photo-sized session.
+    Some(if batch { IMPORT.with_borrow_mut(render) } else { render(&mut None) })
 }
 
 pub fn run(import: bool) -> Result<()> {
@@ -531,6 +537,7 @@ pub fn run(import: bool) -> Result<()> {
     let mut input = BufReader::new(std::io::stdin().lock());
     let mut output = std::io::BufWriter::new(std::io::stdout().lock());
     let mut resident = None;
+    let mut raw_stage = None;
     let mut last_source = None;
     loop {
         let mut line = String::new();
@@ -565,12 +572,20 @@ pub fn run(import: bool) -> Result<()> {
             if last_source.as_ref() != Some(&request.source) {
                 // Raster inputs and pre-calibrated RAWs can leave different native caches active.
                 resident = None;
+                raw_stage = None;
                 engine::release_raw_source()?;
                 last_source = Some(request.source.clone());
             }
             if import && !request.prepare && transferred.is_none() && request.bound == 1600 && engine::is_native_raw(&request.source) {
                 return engine::render_raw_display(&request.source, &request.settings, request.camera_saturation).map(Some);
             }
+            if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 384 | 1600)
+                && engine::is_native_raw(&request.source) {
+                resident = None;
+                return engine::RawPreviewStage::render(&mut raw_stage, &request.source, request.bound,
+                    &request.settings, request.camera_saturation).map(Some);
+            }
+            raw_stage = None;
             let metadata = std::fs::metadata(&request.source)?;
             let key = (
                 request.source.clone(),

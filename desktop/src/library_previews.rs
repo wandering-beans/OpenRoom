@@ -496,7 +496,7 @@ impl Store {
         let raw_version = format!("{}-raw-library-v1", advanced_explorer_develop::RAW_RENDER_VERSION);
         if (images.render_version != raw_version
             || (!images.raw_developed && !images.camera_fallback))
-            && Self::is_raw(catalog, id)?
+            && catalog.is_raw_photo(id)?
             && catalog.source_path(id).is_ok()
         {
             return Ok(None);
@@ -930,7 +930,7 @@ impl Store {
         if stored.is_some() && self.lookup_stored(catalog, id, 384)?.is_some() {
             return Ok(false);
         }
-        let raw = Self::is_raw(catalog, id)?;
+        let raw = catalog.is_raw_photo(id)?;
         let previous = old
             .as_ref()
             .and_then(|record| record.data.as_deref())
@@ -1077,10 +1077,7 @@ impl Store {
             if self.queue.wants_large(id) && !cancelled() {
                 use base64::Engine;
                 let mut png = Vec::new();
-                advanced_explorer_media::encode_preview(
-                    &mut png,
-                    &image::DynamicImage::ImageRgb8(pixels.clone()).to_rgba8(),
-                )?;
+                advanced_explorer_media::encode_rgb_preview(&mut png, &pixels)?;
                 let mut value = serde_json::to_value(&info)?;
                 value["inline_image"] = format!(
                     "data:image/png;base64,{}",
@@ -1237,7 +1234,7 @@ impl Store {
     }
 
     fn outdated_development(&self, catalog: &Catalog, id: i64) -> Result<bool> {
-        let raw = Self::is_raw(catalog, id)?;
+        let raw = catalog.is_raw_photo(id)?;
         if !raw && catalog.develop_recipe(id)?.0.is_none() {
             return Ok(false);
         }
@@ -1256,9 +1253,6 @@ impl Store {
             }))
     }
 
-    fn is_raw(catalog: &Catalog, id: i64) -> Result<bool> {
-        Ok(advanced_explorer::RAW_EXTENSIONS.contains(&catalog.detail(id)?.item.extension.as_str()))
-    }
 }
 
 #[cfg(test)]
@@ -1869,7 +1863,7 @@ mod tests {
             .preview_items(None, 0)
             .unwrap()
             .into_iter()
-            .find(|id| Store::is_raw(&catalog, *id).unwrap())
+            .find(|id| catalog.is_raw_photo(*id).unwrap())
             .unwrap();
         assert!(state.library.generate_explicit(&state, id).unwrap());
         let record = catalog.library_preview(id).unwrap().unwrap();
@@ -1910,7 +1904,7 @@ mod tests {
             .preview_items(None, 0)
             .unwrap()
             .into_iter()
-            .find(|id| Store::is_raw(&catalog, *id).unwrap())
+            .find(|id| catalog.is_raw_photo(*id).unwrap())
             .unwrap();
         let settings = advanced_explorer_develop::Settings::default();
         let (reference, _, _) =

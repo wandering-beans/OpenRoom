@@ -406,6 +406,7 @@ async fn preview(
     id: i64,
     large: bool,
     bound: Option<u32>,
+    camera_first: Option<bool>,
 ) -> Reply<serde_json::Value> {
     let size = if large { bound.unwrap_or(1600) } else { 384 };
     if ![384, 1600].contains(&size) {
@@ -413,14 +414,39 @@ async fn preview(
     }
     let request = preview_inner(&state, id, large, bound);
     tokio::pin!(request);
+    let mut camera_first = !large && camera_first == Some(true);
     let result = loop {
         let ready = state.library.ready.notified();
         tokio::pin!(ready);
         ready.as_mut().enable();
         // Also accept pixels published before this request joined an existing job.
         let copied = (*state).clone();
+        let try_camera = std::mem::take(&mut camera_first);
         if let Some(image) = work(move || {
-            copied.library.early_preview(&Catalog::open(&copied.db)?, id, size == 1600)
+            let catalog = Catalog::open(&copied.db)?;
+            if let Some(hit) = copied.library.early_preview(&catalog, id, size == 1600)? {
+                return Ok(Some(hit));
+            }
+            if try_camera && let Ok(_permit) = copied.thumbs.try_acquire()
+                && !copied.library.updates.rendering()
+                && catalog.is_raw_photo(id)?
+                && catalog.develop_recipe(id)? == (None, 0)
+                && let Ok(source) = catalog.source_path(id)
+                && let Some(identity) = library_previews::file_id(&source)
+            {
+                let stamp = catalog.preview_stamp(id)?;
+                let mut command = std::process::Command::new(media::worker_executable()?);
+                command.arg("--camera-thumbnail").arg(&source);
+                // A slow or damaged embedded JPEG must give the regular renderer its slot back.
+                let start = std::time::Instant::now();
+                if let Ok(image) = media::run_worker(command, None, &|| start.elapsed() > std::time::Duration::from_millis(750))
+                    && library_previews::file_id(&source).as_ref() == Some(&identity)
+                    && catalog.preview_stamp(id)? == stamp && catalog.develop_recipe(id)? == (None, 0)
+                {
+                    return Ok(Some(image));
+                }
+            }
+            Ok(None)
         }).await? {
             return Ok(image);
         }
@@ -606,6 +632,23 @@ fn main() {
     let _codecs = advanced_explorer_media::load_bundled_heif_plugins()
         .expect("Could not initialize bundled HEIF/AVIF codecs");
     if develop::run_worker() {
+        return;
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--camera-thumbnail")) {
+        let result = (|| -> anyhow::Result<()> {
+            use base64::Engine;
+            let source = std::env::args_os().nth(2).ok_or_else(|| anyhow::anyhow!("Missing RAW source"))?;
+            let pixels = advanced_explorer_media::camera_thumbnail(Path::new(&source))?;
+            let mut png = Vec::new();
+            advanced_explorer_media::encode_preview(&mut png, &pixels)?;
+            println!("{}", serde_json::json!({
+                "path": "", "width": pixels.width(), "height": pixels.height(),
+                "render_width": pixels.width(), "render_height": pixels.height(),
+                "inline_image": format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)),
+            }));
+            Ok(())
+        })();
+        if let Err(error) = result { eprintln!("{error:#}"); std::process::exit(1); }
         return;
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--photo-metadata")) {

@@ -1,6 +1,7 @@
 //! Match RAW color strength to its embedded camera rendering.
 use crate::color::{luma, srgb};
 use image::{RgbImage, Rgba32FImage};
+use rayon::prelude::*;
 
 fn saturation(rgb: [f32; 3]) -> Option<f32> {
     let high = rgb.into_iter().fold(f32::NEG_INFINITY, f32::max);
@@ -61,10 +62,12 @@ pub fn estimate(raw: &Rgba32FImage, camera: &RgbImage) -> f32 {
         return 1.;
     }
     // shortcut: One bounded gain matches overall saturation; exact film looks need separate profiles.
-    (0..=42)
+    // Evaluate independent candidates in the worker's bounded pool. Preserve pixel
+    // summation order and pick the earliest gain on ties, as in the serial search.
+    (0..=42).into_par_iter()
         .map(|step| (0.75 + step as f32 * 0.025).min(1.8))
         .map(|gain| (gain, (mean(gain) - target).abs()))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)))
         .map_or(1., |(gain, _)| gain)
 }
 

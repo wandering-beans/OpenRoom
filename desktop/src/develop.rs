@@ -690,7 +690,27 @@ async fn preview_inner(
 #[tauri::command]
 pub async fn stored_develop_preview(state: State<'_, AppState>, id: i64, revision: i64) -> Reply<Option<Preview>> {
     let state = (*state).clone();
-    work(move || state.library.lookup_recipe(&Catalog::open(&state.db)?, id, 1600, Some(revision))).await
+    work(move || {
+        let catalog = Catalog::open(&state.db)?;
+        let preview = state.library.lookup_recipe(&catalog, id, 1600, Some(revision))?;
+        // The saved frame covers the display while the user starts editing. Warm the
+        // independent slider worker now, even while the full-size worker is busy.
+        #[cfg(desktop_rtengine)]
+        if preview.is_some() {
+            tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+                let obsolete = || state.library.updates.active.load(Ordering::SeqCst) != id;
+                if obsolete() { return Ok(()); }
+                let source = catalog.source_path(id)?;
+                if !uses_raw_worker(&source) { return Ok(()); }
+                let (recipe, current) = catalog.develop_recipe(id)?;
+                if current != revision { return Ok(()); }
+                let settings = recipe.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+                let gain = crate::library_previews::CameraMatch::lookup(&state.db, id, &source).and_then(|m| m.gain);
+                crate::rtengine_worker::warm_interactive(&source, gain, &settings, &obsolete)
+            });
+        }
+        Ok(preview)
+    }).await
 }
 
 #[tauri::command]

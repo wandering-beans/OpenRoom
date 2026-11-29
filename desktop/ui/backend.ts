@@ -65,7 +65,7 @@ export interface Commands {
   cancel_scan: { args: undefined; result: void };
   prepare_library_previews: { args: { avifSupported: boolean; pendingOnly: boolean; rootId: number | null }; result: PreviewProgress };
   set_preview_photo: { args: { id: number | null }; result: void };
-  preview: { args: { id: number; large: boolean; bound?: number }; result: Preview };
+  preview: { args: { id: number; large: boolean; bound?: number; cameraFirst?: boolean }; result: Preview };
   cancel_preview: { args: undefined; result: void };
   refresh_library_preview: { args: { id: number }; result: void };
   invalidate_library_preview: { args: { id: number; bound: number }; result: void };

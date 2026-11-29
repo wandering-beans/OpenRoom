@@ -144,6 +144,41 @@ pub fn render_raw_display(
     Ok((frame, info))
 }
 
+/// Keep the adjusted linear stage for the active RAW. The first edit can build it
+/// directly, exactly as library rendering does, without first rendering a neutral frame.
+pub struct RawPreviewStage {
+    key: (PathBuf, u64, std::time::SystemTime, u32),
+    adjustments: Adjustments,
+    base: WorkingImage,
+    info: BaseInfo,
+}
+
+impl RawPreviewStage {
+    pub fn render(
+        cached: &mut Option<Self>, source: &Path, bound: u32, settings: &Settings, gain: Option<f32>,
+    ) -> Result<(crate::RenderedImage, BaseInfo)> {
+        let start = std::time::Instant::now();
+        ensure!(matches!(bound, 384 | 1600), "Invalid RAW preview size");
+        settings.validate()?;
+        let metadata = source.metadata()?;
+        let key = (source.to_owned(), metadata.len(), metadata.modified()?, bound);
+        // Native RAW detail scale is calculated from sensor dimensions inside the engine.
+        let adjustments = adjustments(settings, true, 1.);
+        if cached.as_ref().is_none_or(|stage| stage.key != key || stage.adjustments != adjustments
+            || gain.is_some_and(|g| stage.info.camera_saturation != Some(g))) {
+            *cached = None;
+            let (mut base, matched) = prepare_raw_adjusted(source, bound, &adjustments, gain)?;
+            let info = base.info.clone();
+            finish_raw_stage(&mut base, matched);
+            *cached = Some(Self { key, adjustments, base, info });
+        }
+        let stage = cached.as_ref().unwrap();
+        let mut frame = crate::render(&stage.base, &remaining(settings, true), &|| false)?;
+        frame.info.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
+        Ok((frame, stage.info.clone()))
+    }
+}
+
 pub fn prepare_export(source: &Path, settings: &Settings, gain: Option<f32>) -> Result<WorkingImage> {
     let (mut working, camera_matched) =
         prepare_raw_adjusted(source, 0, &adjustments(settings, true, 1.), gain)?;
@@ -355,6 +390,27 @@ pub fn remaining(settings: &Settings, is_raw: bool) -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires AE_PREVIEW_PHOTO pointing to a supported RAW"]
+    fn cold_and_reused_raw_stages_match_the_edit_pipeline() {
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
+        for bound in [384, 1600] {
+            let mut stage = None;
+            let mut settings = Settings { exposure: 0.5, lens_profile: false, ..Default::default() };
+            let working = prepare_raw(&source, bound, None).unwrap();
+            let gain = working.info.camera_saturation;
+            release_raw_source().unwrap();
+            for contrast in [0., 15., -10.] {
+                settings.contrast = contrast;
+                let (frame, info) = RawPreviewStage::render(&mut stage, &source, bound, &settings, gain).unwrap();
+                let expected = crate::render(&working, &settings, &|| false).unwrap();
+                assert!(frame.image == expected.image, "changed pixels at {bound}px");
+                assert_eq!(frame.info.histogram, expected.info.histogram);
+                assert_eq!(info.camera_saturation, gain);
+            }
+        }
+    }
 
     #[test]
     fn native_ownership_preserves_local_and_rust_adjustments() {

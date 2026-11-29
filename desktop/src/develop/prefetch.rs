@@ -183,7 +183,9 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                     return;
                 }
                 // Debounce navigation and give foreground renders/sliders priority.
-                if state.library.updates.busy_for(quiet) {
+                if state.library.updates.busy_for(quiet)
+                    || (Some(id) != selected && state.library.batch.try_lock().is_err())
+                {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -211,8 +213,11 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                         return Ok(());
                     }
                     let cancelled = || flight.removed.load(Ordering::SeqCst);
-                    let display_needed =
-                        cache.get(id, &request).is_none() && cached(&request).is_none();
+                    // Import is producing the same display-size photo. Leave the
+                    // interactive worker warm, but let an actual Develop request
+                    // decide whether another 1600px render is needed.
+                    let display_needed = copied.library.batch.try_lock().is_ok()
+                        && cache.get(id, &request).is_none() && cached(&request).is_none();
                     std::thread::scope(|_scope| {
                         #[cfg(desktop_rtengine)]
                         if Some(id) == selected
