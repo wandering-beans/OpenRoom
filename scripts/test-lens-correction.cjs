@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 module.exports = async function testLensCorrection(page) {
   await page.goto(new URL('/', page.url()).href);
   await page.locator('.film-tile.active-photo').waitFor();
-  await page.evaluate(() => { window.rawFixture = true; window.lensFixture = [['Test 24mm', 3]]; window.autoCaFixture = true; });
+  await page.evaluate(() => { window.rawFixture = true; window.lensFixture = [['Test Test 24mm', 3]]; window.autoCaFixture = true; });
   await page.click('#module-develop');
   await page.click('#lens-correction-panel > summary');
   await page.locator('#develop-lens-profile:not([disabled])').waitFor();
@@ -12,7 +12,7 @@ module.exports = async function testLensCorrection(page) {
   await panel.scrollIntoViewIfNeeded();
   assert.equal(await page.locator('#develop-lens-model').isHidden(), true);
   assert.equal(await page.locator('#develop-lens-profile').isChecked(), true);
-  assert.match(await page.locator('#develop-lens-status').textContent(), /Test 24mm.*周辺光量のデータなし/);
+  assert.match(await page.locator('#develop-lens-status').textContent(), /^Test 24mm.*周辺光量のデータなし/);
   await page.uncheck('#develop-lens-profile');
   await page.waitForFunction(() => calls.some(call => call.command === 'save_develop' && call.args.settings.lens_profile === false));
   assert.equal(await page.locator('#develop-defringe_radius').isDisabled(), true);

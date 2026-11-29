@@ -13,6 +13,8 @@ import { createDevelopTools } from "./develop-tools";
 import { createCopySettings } from './components/CopySettings';
 // Rust owns image processing; this controller only edits recipes and displays results.
 
+// Preserve Lensfun's full lookup key in recipes, even when its model repeats the maker.
+const lensLabel = (name: string) => name.replace(/^(\S+) \1 /i, '$1 ');
 const clone = <T,>(value: T): T => structuredClone(value);
 const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const fields: Record<string, [NumericSetting, string, number, number, number?][]> = {
@@ -75,7 +77,7 @@ export function createDevelop({
   function setLensProfiles(profiles: [string, number][]) {
     if (equal(profiles, lensProfiles)) return;
     lensProfiles = profiles;
-    $('develop-lens-model').replaceChildren(new Option(t('自動'), ''), ...profiles.map(([name]) => new Option(name, name)));
+    $('develop-lens-model').replaceChildren(new Option(t('自動'), ''), ...profiles.map(([name]) => new Option(lensLabel(name), name)));
   }
   const tools = createDevelopTools({ invoke, error, edit, refresh:schedule, save, status, saved, selectedIds,
     selectionChanged() { finishGesture(); sync(); },
@@ -208,7 +210,7 @@ export function createDevelop({
     $('develop-lens-status').textContent = !whiteBalanceReady ? t('写真の対応状況を確認中…')
       : !lensProfiles.length ? t('対応するレンズプロファイルがありません')
       : !settings.lens_profile ? t('プロファイル補正はオフです')
-      : profile ? [profile[0], ...effects].join(' · ') : t('撮影に使用したレンズを選んでください');
+      : profile ? [lensLabel(profile[0]), ...effects].join(' · ') : t('撮影に使用したレンズを選んでください');
     $('develop-ca-auto').checked = settings.ca_auto;
     const profileCorrectsCa = settings.lens_profile && Boolean(flags & 2);
     $('develop-ca-auto').disabled = !autoCaSupported || profileCorrectsCa;

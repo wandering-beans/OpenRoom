@@ -33,6 +33,29 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(subprocess.check_output([sys.executable, "-c", code, str(path)],
                              cwd=Path(__file__).parent, timeout=10).strip(), b"locked")
 
+    def test_extended_patch_upgrades_partial_cache_and_rejects_conflicts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            source = root / "metadata"
+            original = "".join(f"line {i}\n" for i in range(20))
+            partial = original.replace("line 2\n", "first fix\n")
+            complete = partial.replace("line 16\n", "second fix\n")
+            source.write_text(original)
+            subprocess.run(["git", "-C", str(root), "add", "metadata"], check=True)
+            source.write_text(complete)
+            patch = root / "upgrade.patch"
+            patch.write_bytes(subprocess.check_output(["git", "-C", str(root), "diff", "--", "metadata"]))
+            for baseline in (original, partial, complete):
+                source.write_text(baseline)
+                build.apply_patch(root, patch)
+                self.assertEqual(source.read_text(), complete)
+            conflict = original.replace("line 16\n", "local edit\n")
+            source.write_text(conflict)
+            with self.assertRaises(subprocess.CalledProcessError):
+                build.apply_patch(root, patch)
+            self.assertEqual(source.read_text(), conflict)
+
     def test_dll_closure_handles_cycles_and_rejects_missing_dependencies(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -45,7 +68,7 @@ class BuildTests(unittest.TestCase):
                        "a.dll": "DLL Name: b.dll", "b.dll": "DLL Name: a.dll"}
             def inspect(args, **_):
                 return imports[Path(args[-1]).name]
-            with patch.dict(os.environ, {"SystemRoot": str(root)}), patch.object(build.subprocess, "check_output", inspect):
+            with patch.object(build.os, "environ", {**os.environ, "SystemRoot": str(root)}), patch.object(build.subprocess, "check_output", inspect):
                 self.assertEqual({p.name for p in build.dll_dependencies(root / "engine.dll", root)}, {"a.dll", "b.dll"})
                 imports["b.dll"] = "DLL Name: missing.dll"
                 with self.assertRaisesRegex(RuntimeError, "missing.dll"):

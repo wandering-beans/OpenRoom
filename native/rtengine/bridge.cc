@@ -8,6 +8,9 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#ifdef _WIN32
+#include <locale.h>
+#endif
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -34,8 +37,25 @@ using namespace rtengine::procparams;
 namespace {
 thread_local std::string last_error;
 
+#ifdef _WIN32
+// Exiv2 opens narrow paths through UCRT. Keep UTF-8 local to this engine call.
+class Utf8FileLocale {
+    int previous_mode = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+    std::string previous_ctype = setlocale(LC_CTYPE, nullptr);
+public:
+    Utf8FileLocale() { setlocale(LC_CTYPE, ".UTF8"); }
+    ~Utf8FileLocale() {
+        setlocale(LC_CTYPE, previous_ctype.c_str());
+        _configthreadlocale(previous_mode);
+    }
+};
+#endif
+
 // Keep upstream diagnostic output out of the worker's framed stdout protocol.
 class Diagnostics {
+#ifdef _WIN32
+    Utf8FileLocale file_locale;
+#endif
     int saved;
 public:
     Diagnostics() : saved(dup(STDOUT_FILENO)) {
@@ -94,6 +114,7 @@ public:
     std::string camera;
     struct Profile { std::string name; unsigned flags; };
     std::vector<Profile> lens_profiles;
+    const Profile* detail_profile = nullptr;
     LensProfParams profile_params;
     ProcParams previous;
 
@@ -119,12 +140,12 @@ public:
         }
     }
 
-    Session(const char* path, const float* rgba, uint32_t width, uint32_t height, uint32_t bound, InitialImage* shared = nullptr) : raw(!rgba) {
+    Session(const char* path, const float* rgba, uint32_t width, uint32_t height, uint32_t bound, const Session* shared = nullptr) : raw(!rgba) {
         App::get().mut_options().prevdemo = bound == 384 ? PD_Fast : PD_Sidecar;
         int code = 0;
         if (shared) {
-            shared->increaseRef();
-            initial = shared;
+            initial = shared->initial;
+            initial->increaseRef();
         } else {
             initial = rgba ? static_cast<InitialImage*>(new LinearSource(rgba, width, height)) : InitialImage::load(path, true, &code);
         }
@@ -139,7 +160,12 @@ public:
         detail_threads = !bound || bound >= uint32_t(std::max(source_width, source_height)) ? 8 : 4;
         camera_wb = initial->getImageSource()->getWB();
         camera = initial->getMetaData()->getCamera();
-        find_profiles();
+        if (shared) {
+            lens_profiles = shared->lens_profiles;
+            profile_params = shared->profile_params;
+        } else {
+            find_profiles();
+        }
         processor = static_cast<ImProcCoordinator*>(StagedImageProcessor::create(initial));
         // create() transfers the initial reference; its destructor releases it.
         processor->openroomLinearOnly = true;
@@ -170,16 +196,21 @@ public:
         omp_set_num_threads(std::min(detail_threads, omp_get_num_procs()));
 #endif
         ProcParams params;
+        const Profile* selected = nullptr;
+        LensProfParams correction;
         unsigned lens_flags = 0;
         if (a.lens_profile) {
             for (const auto& profile : lens_profiles) {
                 if (a.lens_model[0] ? profile.name == a.lens_model : lens_profiles.size() == 1) {
-                    params.lensProf = profile_params;
-                    params.lensProf.lfLens = profile.name;
+                    selected = &profile;
+                    correction = profile_params;
+                    correction.lfLens = profile.name;
                     lens_flags = profile.flags;
-                    params.lensProf.useDist = lens_flags & 1;
-                    params.lensProf.useCA = lens_flags & 2;
-                    params.lensProf.useVign = lens_flags & 4;
+                    correction.useDist = lens_flags & 1;
+                    correction.useCA = lens_flags & 2;
+                    correction.useVign = lens_flags & 4;
+                    // Only vignetting changes the sensor stage. Geometry runs on the linear frame.
+                    if (correction.useVign) params.lensProf = correction;
                     break;
                 }
             }
@@ -263,6 +294,11 @@ public:
         const float detail_scale = raw ? float(std::max(linear->getWidth(), linear->getHeight())) / std::max(source_width, source_height) : a.scale;
         const std::array<float, 12> key{{a.sharpen, a.sharpen_radius, a.sharpen_detail, a.sharpen_masking, a.noise_luma, a.noise_color, detail_scale,
             a.ca_red, a.ca_blue, float(a.defringe), a.defringe_radius, a.defringe_threshold}};
+        if (detail_profile != selected) {
+            detailed.reset();
+            denoised.reset();
+            detail_profile = selected;
+        }
         const bool lens_geometry = lens_flags & 3;
         const bool needs_detail = lens_geometry || a.sharpen > 0 || a.noise_luma > 0 || a.noise_color > 0 || a.ca_red != 0 || a.ca_blue != 0 || a.defringe;
         if (needs_detail && (!detailed || key != detail_key)) {
@@ -270,7 +306,7 @@ public:
             output = nullptr;
             std::unique_ptr<Imagefloat> result(new Imagefloat(linear->getWidth(), linear->getHeight()));
             ProcParams detail_params;
-            detail_params.lensProf = params.lensProf;
+            detail_params.lensProf = correction;
             detail_params.icm.workingProfile = "sRGB";
             detail_params.cacorrection.red = a.ca_red * 0.00005;
             detail_params.cacorrection.blue = a.ca_blue * 0.00005;
@@ -418,7 +454,7 @@ extern "C" void* openroom_rt_reopen(void* session, uint32_t bound) {
         auto* previous = static_cast<Session*>(session);
         if (!previous || !previous->raw) throw std::runtime_error("Expected a decoded RAW");
         previous->processor->stopProcessing();
-        return new Session(nullptr, nullptr, 0, 0, bound, previous->initial);
+        return new Session(nullptr, nullptr, 0, 0, bound, previous);
     } catch (const std::exception& e) { last_error = e.what(); return nullptr; }
 }
 extern "C" int openroom_rt_render(void* session, const OpenRoomAdjustments* adjustments, OpenRoomFrame* frame) {

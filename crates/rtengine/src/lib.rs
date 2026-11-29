@@ -493,6 +493,21 @@ mod tests {
         manual.lens_model[0] = b'?';
         assert!(session.render(&manual).unwrap().pixels == original.pixels);
         assert!(session.render(&Adjustments::default()).unwrap().pixels == original.pixels);
+
+        let mut small = session.at_preview_size(384).unwrap();
+        drop(session);
+        let shared = small.render(&automatic).unwrap();
+        let mut fresh = Session::open(&source, None, 384).unwrap();
+        let reference = fresh.render(&automatic).unwrap();
+        assert_eq!(shared.lens_profiles, original.lens_profiles);
+        assert!(shared.pixels == reference.pixels);
+
+        let detail = Adjustments { sharpen: 45., noise_luma: 12., ..automatic };
+        let corrected_detail = small.render(&detail).unwrap().pixels;
+        let off = Adjustments { lens_profile: 0, ..detail };
+        let mut reference_off = Session::open(&source, None, 384).unwrap();
+        assert!(small.render(&off).unwrap().pixels == reference_off.render(&off).unwrap().pixels);
+        assert!(small.render(&detail).unwrap().pixels == corrected_detail);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 diff --git a/rtengine/imagedata.cc b/rtengine/imagedata.cc
-index 7c428c4..a87ef70 100644
+index 7c428c4..5e64cfd 100644
 --- a/rtengine/imagedata.cc
 +++ b/rtengine/imagedata.cc
 @@ -319,7 +319,8 @@ static struct tm timeFromTS(const time_t ts)
@@ -22,3 +22,25 @@ index 7c428c4..a87ef70 100644
      modTime = timeFromTS(modTimeStamp);
  
      make.clear();
+@@ -666,8 +666,10 @@ FramesData::FramesData(const Glib::ustring &fname, time_t ts) :
+                     }
+                 }
+                 lens = pos->print(&exif);
+-                if (lens == std::to_string(to_long(pos))) { // Not known to Exiv2.
+-                    lens.clear();
++                const auto id = std::to_string(to_long(pos));
++                // Exiv2 may print an unknown Nikon lens ID as "(57348)".
++                if (lens == id || lens == "(" + id + ")") {
++                    lens = find_exif_tag("Exif.Photo.LensModel") ? validateUft8(pos->print(&exif)) : "";
+                 } else {
+                     lens = validateUft8(lens);
+                 }
+@@ -724,7 +726,7 @@ FramesData::FramesData(const Glib::ustring &fname, time_t ts) :
+                 if (find_exif_tag("Exif.Canon.LensModel")) {
+                     lens = validateUft8(pos->print(&exif));
+                 } else if (find_exif_tag("Exif.Photo.LensModel")) {
+-                    lens = validateUft8(p->print(&exif));
++                    lens = validateUft8(pos->print(&exif));
+                 }
+             }
+         } else if (find_exif_tag("Exif.Photo.LensSpecification") && pos->count() == 4) {

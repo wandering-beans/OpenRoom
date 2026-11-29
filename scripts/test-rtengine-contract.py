@@ -72,6 +72,7 @@ def measure(library, offset):
         assert session, engine.openroom_rt_error()
         try:
             camera = engine.openroom_rt_camera(session).decode()
+            assert 'Synthetic Bayer' in camera, ('lost camera metadata on Unicode path', camera)
             profile(profiles / (camera + '.dcp'), offset)
             settings = Adjustments(sharpen_radius=3, sharpen_detail=25, scale=1, defringe_radius=2, defringe_threshold=13)
             def render():

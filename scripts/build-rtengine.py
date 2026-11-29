@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build the pinned engine and the small OpenRoom C ABI, without RawTherapee's UI."""
+import filecmp
 import json
 from contextlib import contextmanager
 import platform
@@ -87,6 +88,24 @@ def main():
         build_engine(root, bridge, pin, cache, source, build)
 
 
+def apply_patch(source, patch):
+    git = ["git", "-C", str(source), "apply"]
+    data = patch.read_bytes().replace(b'\r\n', b'\n')
+    def applies(content, *flags):
+        return subprocess.run([*git, "--check", *flags, "-"], input=content, capture_output=True).returncode == 0
+    if applies(data, "--reverse"):
+        return
+    pending = [data]
+    if data.count(b"diff --git ") == 1 and b"\n@@ " in data and not applies(data):
+        # An older build can already contain some hunks of a single-file patch.
+        header, *hunks = re.split(rb"(?m)(?=^@@ )", data)
+        pending = [header + hunk for hunk in hunks if not applies(header + hunk, "--reverse")]
+        for change in pending:
+            subprocess.run([*git, "--check", "-"], input=change, check=True)
+    for change in pending:
+        subprocess.run([*git, "-"], input=change, check=True)
+
+
 def build_engine(root, bridge, pin, cache, source, build):
     if not source.exists():
         local = os.environ.get("OPENROOM_RTENGINE_SOURCE")
@@ -101,10 +120,7 @@ def build_engine(root, bridge, pin, cache, source, build):
         raise RuntimeError("rtengine source does not match native/rtengine/source.json")
     patches = [bridge / "float-preview.patch", bridge / "metadata-time.patch", bridge / "lens-candidates.patch"]
     for patch in patches:
-        applied = subprocess.run(["git", "-C", str(source), "apply", "--reverse", "--check", str(patch)], capture_output=True)
-        if applied.returncode:
-            run("git", "-C", str(source), "apply", "--check", str(patch))
-            run("git", "-C", str(source), "apply", str(patch))
+        apply_patch(source, patch)
     actual_patch = subprocess.check_output([
         "git", "-C", str(source), "diff", "--abbrev=7", "--no-ext-diff", "--no-color", "--binary", "HEAD", "--"])
     expected = b"".join(patch.read_bytes().replace(b"\r\n", b"\n") for patch in patches)
@@ -170,7 +186,9 @@ def build_engine(root, bridge, pin, cache, source, build):
             old.unlink()
     dependencies = dll_dependencies(library, prefix) if os.name == "nt" else []
     for dependency in dependencies:
-        shutil.copy2(dependency, library.parent / dependency.name)
+        destination = library.parent / dependency.name
+        if not destination.is_file() or not filecmp.cmp(dependency, destination, shallow=False):
+            shutil.copy2(dependency, destination)
     print(json.dumps({"library": str(library), "data": str(data),
                       "runtime": [str(library.parent / dll.name) for dll in dependencies]}))
 
