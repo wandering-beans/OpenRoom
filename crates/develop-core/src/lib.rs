@@ -665,6 +665,16 @@ fn process(
         ensure!(!cancelled(), "現像対象が変更されました。");
         let local = mask.settings()?;
         let local_transform = masks::transform(&local);
+        #[cfg(any(
+            all(target_os = "macos", feature = "metal"),
+            all(target_os = "windows", feature = "direct3d"),
+            all(target_os = "linux", feature = "vulkan")
+        ))]
+        if use_gpu && !needs_detail(&local)
+            && local_transform.apply_gpu_mask(&mut pixels, &local, mask, settings.crop, aspect)
+        {
+            continue;
+        }
         let detailed = if needs_detail(&local) {
             Some(detail(pixels.clone(), &local, scale, cancelled)?)
         } else {
@@ -998,7 +1008,8 @@ fn export_working(
         "Unsupported export format"
     );
     ensure!(!destination.exists(), "Destination already exists");
-    let pixels = process(false, working, settings, &|| false)?;
+    // Keep the high-precision CPU path for 16-bit PNG and TIFF.
+    let pixels = process(format == "jpeg", working, settings, &|| false)?;
     let image = DynamicImage::ImageRgba32F(pixels);
     let image = if let Some(border) = &options.border {
         add_export_border(image, border, options.long_edge)?

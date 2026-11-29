@@ -13,7 +13,7 @@
 namespace {
 constexpr size_t tilePixels = 1024 * 1024;
 constexpr size_t pixelStride = 4 * sizeof(float);
-constexpr size_t parameterSize = 27 * 16;
+constexpr size_t parameterSize = 31 * 16;
 constexpr size_t transferSize = (4097 + 3 * 65537) * sizeof(float);
 constexpr size_t toneSize = 4097 * sizeof(float);
 constexpr size_t curvesSize = 8 * toneSize;

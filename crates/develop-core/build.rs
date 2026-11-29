@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=native/mask_weight.h");
     println!("cargo:rerun-if-changed=../../native/rtengine/lensfun/sha256.txt");
     let digest = include_str!("../../native/rtengine/lensfun/sha256.txt").trim();
     println!("cargo:rustc-env=OPENROOM_LENS_DB_VERSION={}", &digest[..12]);

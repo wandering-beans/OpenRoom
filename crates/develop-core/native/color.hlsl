@@ -2,6 +2,7 @@
 // Compile with IEEE strictness; fast math changes calibrated photo colors.
 
 #ifdef OPENROOM_VULKAN
+#include "mask_weight.h"
 #define VK_BINDING(n) [[vk::binding(n, 0)]]
 #else
 #define VK_BINDING(n)
@@ -20,6 +21,7 @@ struct Parameters {
     float4 from_wide[3];
     float4 grading[4];
     float4 mixer[8];
+    float4 mask_crop, mask_ends, mask_controls, mask_target;
 };
 float lookup(StructuredBuffer<float> table, uint offset, float position, uint last) {
     uint i = min(uint(position), last - 1);
@@ -110,6 +112,17 @@ void correct_color(uint3 thread : SV_DispatchThreadID) {
     uint width = p.dimensions_flags.x, height = p.dimensions_flags.y, flags = p.dimensions_flags.z;
     if (index >= width * height) return;
     precise float3 rgb = pixels[localIndex].rgb;
+    uint mask_kind = (flags >> 12) & 7u;
+    float weight = 1.f;
+    if (mask_kind != 0u) {
+        float2 coord = float2(float(index % width) / float(width), float(index / width) / float(height));
+        float2 half_pixel = float2(0.5f / float(width), 0.5f / float(height));
+        float2 xy = p.mask_crop.xy + coord * p.mask_crop.zw + half_pixel * p.mask_crop.zw;
+        float3 encoded = mask_kind >= 3u ? srgb3(rgb, transfer) : float3(0.f, 0.f, 0.f);
+        weight = local_mask_weight(mask_kind, xy, encoded, p.mask_ends, p.mask_controls,
+                                   p.mask_target, (flags & 32768u) != 0u);
+        if (weight == 0.f) return;
+    }
     if (flags & 2u) rgb = multiply(p.white_balance, rgb);
     if (flags & 1024u) {
         // The CPU JPEG calibration packs three WB tables and one tone table after the curves.
@@ -205,6 +218,10 @@ void correct_color(uint3 thread : SV_DispatchThreadID) {
             + grain_noise(x*4096.f,y*4096.f)*p.grain.z/200.f;
         float strength = p.grain.x/100.f*0.14f*(0.3f+(1.f-abs(luminance(rgb)*2.f-1.f))*0.7f);
         rgb += noise*strength;
+    }
+    if (mask_kind != 0u) {
+        float3 original = pixels[localIndex].rgb;
+        rgb = original + (linear3(rgb, transfer) - original) * weight;
     }
     pixels[localIndex] = float4(rgb,pixels[localIndex].a);
 }

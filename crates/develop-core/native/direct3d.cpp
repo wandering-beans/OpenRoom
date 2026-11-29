@@ -72,7 +72,7 @@ struct ColorGPU {
         }
         if (!table(tables, tableBytes, transfer, transferView)) return false;
         D3D11_BUFFER_DESC desc = {};
-        desc.ByteWidth = 27 * 16;
+        desc.ByteWidth = 31 * 16;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         if (FAILED(device->CreateBuffer(&desc, nullptr, &parameters))) return false;
@@ -105,7 +105,7 @@ extern "C" bool openroom_d3d_color(
     const float* tone, size_t toneBytes, const float* curves, size_t curveBytes,
     const float* transfer, size_t transferBytes, const char* source, size_t sourceBytes) {
     if (!pixels || !parameters || !tone || !curves || !transfer || !source
-        || parameterBytes != 27 * 16 || pixelBytes == 0 || pixelBytes % 16
+        || parameterBytes != 31 * 16 || pixelBytes == 0 || pixelBytes % 16
         || pixelBytes > 64000000ULL * 16 || toneBytes % 4 || curveBytes % 4
         || toneBytes < 4 || toneBytes > 4097 * 4 || curveBytes < 4 * 4097 * 4
         || curveBytes > 8 * 4097 * 4 || transferBytes != (4097 + 3 * 65537) * 4

@@ -3,6 +3,15 @@ use super::*;
 use image::Rgba32FImage;
 use std::sync::OnceLock;
 
+#[repr(C)]
+#[derive(Default)]
+struct MaskParameters {
+    crop: [f32; 4],
+    ends: [f32; 4],
+    controls: [f32; 4],
+    target: [f32; 4],
+}
+
 #[repr(C, align(16))]
 struct Parameters {
     dimensions_flags: [u32; 4],
@@ -16,8 +25,9 @@ struct Parameters {
     from_wide: [[f32; 4]; 3],
     grading: [[f32; 4]; 4],
     mixer: [[f32; 4]; 8],
+    mask: MaskParameters,
 }
-const _: () = assert!(std::mem::size_of::<Parameters>() == 27 * 16);
+const _: () = assert!(std::mem::size_of::<Parameters>() == 31 * 16);
 unsafe extern "C" {
     #[cfg_attr(target_os = "macos", link_name = "openroom_metal_color")]
     #[cfg_attr(target_os = "windows", link_name = "openroom_d3d_color")]
@@ -43,6 +53,52 @@ fn padded(v: [f32; 3]) -> [f32; 4] {
 
 impl ColorTransform {
     pub(crate) fn apply_gpu(&self, pixels: &mut Rgba32FImage, settings: &Settings) -> bool {
+        self.apply_gpu_color(pixels, settings, 0, MaskParameters::default())
+    }
+
+    pub(crate) fn apply_gpu_mask(
+        &self,
+        pixels: &mut Rgba32FImage,
+        settings: &Settings,
+        mask: &crate::masks::Mask,
+        crop: [f32; 4],
+        aspect: f32,
+    ) -> bool {
+        let [shape] = mask.shapes.as_slice() else {
+            return false;
+        };
+        if shape.operation == "subtract" {
+            return false;
+        }
+        let kind = match shape.kind.as_str() {
+            "linear" => 1,
+            "radial" => 2,
+            "luminance" => 3,
+            "color" => 4,
+            _ => return false,
+        };
+        let flags = (kind << 12) | (u32::from(mask.invert) << 15);
+        let target = if kind == 3 {
+            [shape.range[0], shape.range[1], 0., 0.]
+        } else {
+            [shape.color[0], shape.color[1], shape.color[2], shape.radius]
+        };
+        let mask = MaskParameters {
+            crop,
+            ends: [shape.start[0], shape.start[1], shape.end[0], shape.end[1]],
+            controls: [aspect, shape.feather, shape.opacity, mask.amount],
+            target,
+        };
+        self.apply_gpu_color(pixels, settings, flags, mask)
+    }
+
+    fn apply_gpu_color(
+        &self,
+        pixels: &mut Rgba32FImage,
+        settings: &Settings,
+        mask_flags: u32,
+        mask: MaskParameters,
+    ) -> bool {
         // Small drag previews are already faster on CPU than a GPU submission and readback.
         // Legacy sensor calibration remains on CPU until it has a verified GPU implementation.
         static DISABLED: OnceLock<bool> = OnceLock::new();
@@ -52,7 +108,8 @@ impl ColorTransform {
         {
             return false;
         }
-        let flags = u32::from(self.has_tone)
+        let flags = mask_flags
+            | u32::from(self.has_tone)
             | (u32::from(self.raster_wb.is_some()) << 1)
             | (u32::from(settings.monochrome) << 2)
             | self
@@ -66,6 +123,7 @@ impl ColorTransform {
             | (u32::from(self.has_grading) << 9)
             | (u32::from(self.raster.is_some()) << 10);
         let params = Parameters {
+            mask,
             dimensions_flags: [pixels.width(), pixels.height(), flags, 0],
             gains: padded(self.gains),
             saturation: [
@@ -138,9 +196,17 @@ impl ColorTransform {
             &[0.]
         };
         #[cfg(target_os = "macos")]
-        let shader = include_str!("../native/color.metal");
+        let shader = concat!(
+            include_str!("../native/mask_weight.h"),
+            "\n",
+            include_str!("../native/color.metal")
+        );
         #[cfg(target_os = "windows")]
-        let shader = include_str!("../native/color.hlsl");
+        let shader = concat!(
+            include_str!("../native/mask_weight.h"),
+            "\n",
+            include_str!("../native/color.hlsl")
+        );
         #[cfg(target_os = "linux")]
         let shader = include_bytes!(concat!(env!("OUT_DIR"), "/color.spv"));
         #[cfg(target_os = "linux")]
@@ -287,6 +353,60 @@ mod tests {
         // A small frame after the transient large allocation must still use the GPU.
         let mut preview = Rgba32FImage::from_pixel(1021, 683, source(0, 0));
         assert!(transform.apply_gpu(&mut preview, &settings));
+    }
+
+    #[test]
+    #[ignore = "requires a real GPU device"]
+    fn gpu_mask_selection_and_blending_match_cpu() {
+        let input = Rgba32FImage::from_fn(683, 417, |x, y| {
+            Rgba([
+                x as f32 / 401. - 0.1,
+                y as f32 / 416.,
+                (x % 7) as f32 / 6.,
+                (y % 3) as f32 * 0.5,
+            ])
+        });
+        let crop = [0.17, 0.09, 0.72, 0.84];
+        let aspect = 0.67;
+        let mut mask: crate::masks::Mask = serde_json::from_value(serde_json::json!({
+            "name":"local", "enabled":true, "invert":false, "amount":0.8,
+            "adjustments":{"exposure":0.65,"contrast":17,"saturation":15},
+            "shapes":[{"kind":"linear","operation":"add","start":[0.2,0.15],"end":[0.75,0.8],
+                       "radius":0.6,"feather":0.55,"opacity":0.85,"points":[],
+                       "color":[0.5,0.65,0.5],"range":[0.2,0.8]}]
+        }))
+        .unwrap();
+        let local = mask.settings().unwrap();
+        let transform = crate::masks::transform(&local);
+        for kind in ["linear", "radial", "luminance", "color"] {
+            mask.shapes[0].kind = kind.into();
+            for invert in [false, true] {
+                mask.invert = invert;
+                let weights = mask.weights(&input, crop, aspect);
+                let mut gpu = input.clone();
+                assert!(transform.apply_gpu_mask(&mut gpu, &local, &mask, crop, aspect));
+                for ((source, result), w) in input.pixels().zip(gpu.pixels()).zip(weights) {
+                    let rgb = [source[0], source[1], source[2]];
+                    let adjusted = transform.apply(rgb, &local, 0., 0.).map(linear);
+                    for c in 0..3 {
+                        let expected = rgb[c] + (adjusted[c] - rgb[c]) * w;
+                        assert!(
+                            (result[c] - expected).abs() < 0.00015,
+                            "{kind} {invert} {expected} {}",
+                            result[c]
+                        );
+                        if w == 0. {
+                            assert_eq!(source[c], result[c]);
+                        }
+                    }
+                    assert_eq!(result[3], source[3]);
+                }
+            }
+        }
+        mask.shapes.push(mask.shapes[0].clone());
+        let mut unchanged = input.clone();
+        assert!(!transform.apply_gpu_mask(&mut unchanged, &local, &mask, crop, aspect));
+        assert_eq!(unchanged, input);
     }
 
     #[test]
