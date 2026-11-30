@@ -596,7 +596,9 @@ pub fn run(import: bool) -> Result<()> {
         .num_threads(threads)
         .build()?;
     let mut input = BufReader::new(std::io::stdin().lock());
-    let mut output = std::io::BufWriter::new(std::io::stdout().lock());
+    // The native engine redirects stdout during each call. A long-lived Windows
+    // StdoutLock can keep writing to the handle from the previous frame.
+    let mut output = std::io::BufWriter::new(std::io::stdout());
     let mut resident = None;
     let mut raw_stage = None;
     let mut last_source = None;
