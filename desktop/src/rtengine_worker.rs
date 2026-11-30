@@ -23,6 +23,8 @@ use pipe::WorkerInput;
 #[derive(Serialize, Deserialize)]
 struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    library: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     camera_saturation: Option<f32>,
     #[serde(default)]
     prepare: bool,
@@ -53,8 +55,32 @@ struct Worker {
     loaded: Option<(PathBuf, u32, u64, std::time::SystemTime)>,
     source_id: Option<String>,
 }
-static INTERACTIVE: Mutex<Option<Worker>> = Mutex::new(None);
-static FULL: Mutex<Option<Worker>> = Mutex::new(None);
+#[derive(Default)]
+struct Workers {
+    current: Option<Worker>,
+    previous: Option<Worker>,
+}
+impl Workers {
+    fn select(&mut self, source: &Path, bound: u32) {
+        if bound != 384 { return; }
+        if !engine::is_native_raw(source) || !crate::preview_queue::raw_cache_headroom() {
+            self.previous = None;
+            return;
+        }
+        let loaded = |worker: &Worker| worker.loaded.as_ref().is_some_and(|key| key.0 == source);
+        if self.current.as_ref().is_some_and(loaded) { return; }
+        let retain = self.current.as_ref().is_some_and(|worker| worker.source_id.is_some()
+            && worker.loaded.as_ref().is_some_and(|key| engine::is_native_raw(&key.0)));
+        if retain {
+            // Keep only identifiable RAWs; reuse the evicted process for the incoming photo.
+            std::mem::swap(&mut self.current, &mut self.previous);
+        } else if self.previous.as_ref().is_some_and(loaded) {
+            self.current = self.previous.take();
+        }
+    }
+}
+static INTERACTIVE: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None});
+static FULL: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None});
 
 fn read_frame(reader: &mut impl BufRead) -> Frame {
     let mut header = String::new();
@@ -279,6 +305,7 @@ pub fn render(
     settings.validate()?;
     match request(
         &mut Request {
+            library: Some(false),
             camera_saturation: working.info.camera_saturation,
             prepare: false,
             source,
@@ -307,6 +334,7 @@ pub fn prepare(
     let source = source.canonicalize()?;
     match request(
         &mut Request {
+            library: Some(false),
             camera_saturation,
             prepare: true,
             source: source.clone(),
@@ -349,7 +377,8 @@ fn request(
             Err(error) => anyhow::bail!("rtengine worker lock failed: {error}"),
         }
     };
-    exchange(&mut worker, false, request, working, cancelled)
+    worker.select(&request.source, request.bound);
+    exchange(&mut worker.current, false, request, working, cancelled)
 }
 
 fn exchange(
@@ -401,19 +430,21 @@ pub(super) fn warm_interactive(
     let source = source.canonicalize()?;
     let metadata = std::fs::metadata(&source)?;
     let key = (source.clone(), 384, metadata.len(), metadata.modified()?);
-    if worker.as_ref().is_some_and(|worker|
+    worker.select(&source, 384);
+    if worker.current.as_ref().is_some_and(|worker|
         worker.loaded.as_ref() == Some(&key)
             && worker.source_id == crate::library_previews::file_id(&source)
     ) {
         return Ok(());
     }
     let mut warmup = raw_request(source, 384, camera_saturation, settings);
-    exchange(&mut worker, false, &mut warmup, None, cancelled)?;
+    exchange(&mut worker.current, false, &mut warmup, None, cancelled)?;
     Ok(())
 }
 
 fn raw_request(source: PathBuf, bound: u32, camera_saturation: Option<f32>, settings: &Settings) -> Request {
     Request {
+        library: Some(false),
         camera_saturation,
         prepare: false,
         source,
@@ -430,7 +461,7 @@ pub(super) fn display_loaded(source: &Path) -> bool {
     let Ok(metadata) = source.metadata() else { return false };
     let Ok(modified) = metadata.modified() else { return false };
     FULL.try_lock().ok().is_some_and(|slot| {
-        slot.as_ref().and_then(|w| w.loaded.as_ref()) == Some(&(source, 1600, metadata.len(), modified))
+        slot.current.as_ref().and_then(|w| w.loaded.as_ref()) == Some(&(source, 1600, metadata.len(), modified))
     })
 }
 
@@ -469,6 +500,7 @@ pub fn library(
     settings: &Settings,
     gain: Option<f32>,
     cancelled: &(dyn Fn() -> bool + Sync),
+    selected: &dyn Fn() -> bool,
 ) -> Option<Result<(image::RgbImage, crate::Preview, Option<f32>)>> {
     let batch = IMPORT_THREAD.get();
     if !batch && (!engine::is_native_raw(source)
@@ -481,6 +513,7 @@ pub fn library(
         ensure!(!cancelled(), "Library preview cancelled");
         let reply = exchange(slot, true,
             &mut Request {
+                library: Some(true),
                 camera_saturation: gain,
                 source: source.to_owned(),
                 bound: 1600,
@@ -512,6 +545,17 @@ pub fn library(
             render_width: frame.info.width as usize,
             render_height: frame.info.height as usize,
         };
+        // Pass the decoded RAW to the selected photo's editor while the library encodes its pixels.
+        if selected() && engine::is_native_raw(source) && slot.as_ref().is_some_and(|w| w.source_id.is_some())
+            && !source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("srf"))
+            && let Ok(mut editor) = INTERACTIVE.try_lock()
+        {
+            editor.select(source, 384);
+            let ready = editor.current.as_ref().is_some_and(|w|
+                w.loaded.as_ref().is_some_and(|k| k.0 == source && k.1 == 384)
+                && w.source_id == crate::library_previews::file_id(source));
+            if !ready { editor.current = slot.take(); }
+        }
         Ok((
             image::DynamicImage::ImageRgba8(frame.image).into_rgb8(),
             preview,
@@ -564,6 +608,7 @@ pub fn run(import: bool) -> Result<()> {
             ensure!(request.bytes == 0, "Unexpected resident input bytes");
             None
         };
+        let import = request.library.unwrap_or(import);
         let result = pool.install(|| -> Result<Option<(RenderedImage, BaseInfo)>> {
             ensure!(
                 request.bound == 0 || request.bound <= 4096,
@@ -692,7 +737,7 @@ mod tests {
         );
         {
             let mut worker = INTERACTIVE.lock().unwrap();
-            let child = &mut worker.as_mut().unwrap().child;
+            let child = &mut worker.current.as_mut().unwrap().child;
             child.kill().unwrap();
             child.wait().unwrap();
         }
@@ -751,7 +796,7 @@ mod tests {
     fn import_worker_recovers_and_matches_a_fresh_decoder() {
         let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
         begin_batch();
-        let pixels = || library(&source, &Settings::default(), None, &|| false).unwrap();
+        let pixels = || library(&source, &Settings::default(), None, &|| false, &|| false).unwrap();
         let (expected, _, _) = pixels().unwrap();
         IMPORT.with_borrow_mut(|slot| {
             let child = &mut slot.as_mut().unwrap().child;
@@ -761,7 +806,7 @@ mod tests {
         assert!(pixels().is_err());
         let next = PathBuf::from(std::env::var_os("AE_SECOND_PREVIEW_PHOTO").unwrap());
         assert!(std::fs::read(&next).unwrap() != std::fs::read(&source).unwrap(), "Expected two distinct RAWs");
-        let (recovered, _, gain) = library(&next, &Settings::default(), None, &|| false).unwrap().unwrap();
+        let (recovered, _, gain) = library(&next, &Settings::default(), None, &|| false, &|| false).unwrap().unwrap();
         let base = engine::prepare(&next, 1600).unwrap();
         assert_eq!(gain, base.info.camera_saturation);
         let fresh = engine::render(&base, &Settings::default(), &|| false).unwrap();
@@ -779,7 +824,7 @@ mod tests {
             std::fs::File::options().write(true).open(path).unwrap().set_len(length).unwrap();
         }
         let modified = raster.metadata().unwrap().modified().unwrap();
-        let raster_pixels = || library(&raster, &Settings::default(), None, &|| false).unwrap().unwrap().0;
+        let raster_pixels = || library(&raster, &Settings::default(), None, &|| false, &|| false).unwrap().unwrap().0;
         let red = raster_pixels();
         pixels().unwrap();
         std::fs::File::options().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
@@ -788,11 +833,35 @@ mod tests {
         assert_ne!(red, blue);
         assert!(blue.get_pixel(0, 0)[2] > blue.get_pixel(0, 0)[0]);
         assert!(
-            library(&source, &Settings::default(), None, &|| true)
+            library(&source, &Settings::default(), None, &|| true, &|| false)
                 .unwrap()
                 .is_err()
         );
         assert_eq!(pixels().unwrap().0, expected);
+    }
+
+    #[test]
+    #[ignore = "requires the shipped worker and two RAW fixtures"]
+    fn selected_import_and_return_preserve_interactive_pixels() {
+        let photo = |var| PathBuf::from(std::env::var_os(var).unwrap()).canonicalize().unwrap();
+        let a = photo("AE_PREVIEW_PHOTO");
+        let b = photo("AE_SECOND_PREVIEW_PHOTO");
+        let edit = Settings { exposure: 0.5, ..Default::default() };
+        begin_batch();
+        let (_, _, gain) = library(&a, &Settings::default(), None, &|| false, &|| true).unwrap().unwrap();
+        let active_pid = || INTERACTIVE.lock().unwrap().current.as_ref().unwrap().child.id();
+        let pid = active_pid();
+        let (first, _) = raw_preview(&a, 384, gain, &edit, &|| false).unwrap();
+        assert_eq!(active_pid(), pid);
+        let mut input = raw_request(a.clone(), 384, gain, &edit);
+        let Response::Rendered(reference, _) = exchange(&mut None, false, &mut input, None, &|| false).unwrap()
+            else { panic!("Expected a fresh interactive frame") };
+        assert_eq!(first.image, reference.image);
+        let headroom = crate::preview_queue::raw_cache_headroom();
+        raw_preview(&b, 384, None, &edit, &|| false).unwrap();
+        let (returned, _) = raw_preview(&a, 384, gain, &edit, &|| false).unwrap();
+        assert_eq!(returned.image, reference.image);
+        if headroom && crate::preview_queue::raw_cache_headroom() { assert_eq!(active_pid(), pid); }
     }
 
     #[test]

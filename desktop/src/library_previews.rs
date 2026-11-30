@@ -913,7 +913,7 @@ impl Store {
             catalog.refresh_preview_source(id)?;
         }
         let wait = advanced_explorer_develop::timing::start("queue");
-        let _job = self
+        let job = self
             .queue
             .enter(id, priority, cancelled, &|| self.updates.rendering())?;
         drop(wait);
@@ -1058,6 +1058,8 @@ impl Store {
                 render_source()?
             };
             let pixels = image::DynamicImage::ImageRgb8(pixels);
+            // Preserve single ownership until both files commit, but let the next decoder overlap encoding.
+            job.pixels_ready();
             let small = pixels.thumbnail(384, 384).into_rgb8();
             let palette = dominant_colors(&small);
             let pixels = pixels.into_rgb8();

@@ -785,7 +785,8 @@ pub fn library_pixels(
     }
     let gain = request.camera_match().and_then(|matched| matched.gain);
     #[cfg(desktop_rtengine)]
-    if let Some(result) = crate::rtengine_worker::library(&request.source, settings, gain, cancelled) {
+    if let Some(result) = crate::rtengine_worker::library(&request.source, settings, gain, cancelled,
+        &|| state.library.updates.active.load(Ordering::SeqCst) == id) {
         return result;
     }
     let temporary = tempfile::tempdir_in(&state.cache)?;

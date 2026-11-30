@@ -99,8 +99,7 @@ fn native(
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("srf"));
             pixels.is_none()
                 && !srf
-                && bound == 1600
-                && old.key.3 == 384
+                && matches!((old.key.3, bound), (384, 1600) | (1600, 384))
                 && old.key.4 == 0
                 && old.key.0 == key.0
                 && old.key.1 == key.1

@@ -11,6 +11,7 @@ struct Pending {
     ticket: u64,
     waiting: VecDeque<(u64, i64, u8)>,
     active: HashMap<i64, u8>,
+    encoding: Option<i64>,
     completed: bool,
 }
 pub struct Queue {
@@ -25,24 +26,24 @@ pub struct Job<'a> {
 }
 #[cfg(target_os = "windows")]
 fn default_capacity() -> usize {
+    if std::thread::available_parallelism().map_or(1, usize::from) >= 16 && raw_cache_headroom() { 4 } else { 2 }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn raw_cache_headroom() -> bool {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    if std::thread::available_parallelism().map_or(1, usize::from) < 16 {
-        return 2;
-    }
     let mut memory = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
     // Four RAW workers peaked near 4 GiB in the Windows benchmark. Keep room for the editor and OS.
-    if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok()
+    unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok()
         && memory.ullTotalPhys >= 30 * 1024u64.pow(3)
         && memory.ullAvailPhys >= 8 * 1024u64.pow(3)
-    {
-        4
-    } else {
-        2
-    }
 }
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn raw_cache_headroom() -> bool { false }
 
 #[cfg(not(target_os = "windows"))]
 fn default_capacity() -> usize {
@@ -99,7 +100,7 @@ impl Queue {
             } else {
                 self.initial_capacity
             };
-            if pending.active.len() < limit
+            if pending.active.len() < limit + usize::from(self.capacity > 2 && pending.encoding.is_some())
                 && next == Some(ticket)
                 && (priority == 2 || !foreground_busy())
             {
@@ -120,10 +121,20 @@ impl Queue {
             || pending.waiting.iter().any(|job| job.1 == id && job.2 == 2)
     }
 }
+impl Job<'_> {
+    pub(crate) fn pixels_ready(&self) {
+        let mut pending = self.queue.pending.lock().unwrap();
+        if pending.encoding.is_none() {
+            pending.encoding = Some(self.id);
+            self.queue.changed.notify_all();
+        }
+    }
+}
 impl Drop for Job<'_> {
     fn drop(&mut self) {
         let mut pending = self.queue.pending.lock().unwrap();
         pending.active.remove(&self.id);
+        if pending.encoding == Some(self.id) { pending.encoding = None; }
         pending.completed = true;
         drop(pending);
         self.queue.changed.notify_all();
@@ -138,6 +149,26 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
+    #[test]
+    fn encoding_allows_another_photo_but_keeps_its_own_slot_exclusive() {
+        let queue = Queue::new(4, 2);
+        let first = queue.enter(1, 0, &|| false, &|| false).unwrap();
+        let _second = queue.enter(2, 0, &|| false, &|| false).unwrap();
+        first.pixels_ready();
+        let third = queue.enter(3, 0, &|| false, &|| false).unwrap();
+        drop(third);
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            let queue = &queue;
+            scope.spawn(move || {
+                let _next = queue.enter(1, 2, &|| false, &|| false).unwrap();
+                tx.send(()).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+            drop(first);
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+    }
     #[test]
     fn larger_queue_starts_small_until_the_first_job_finishes() {
         let queue = Queue::new(4, 2);

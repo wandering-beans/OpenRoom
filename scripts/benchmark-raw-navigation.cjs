@@ -13,10 +13,13 @@ module.exports = async function measure(page, previews, addBatchRoot, avifSuppor
   const nikon = all.filter(r => /-\d\d\.nef$/i.test(r.name));
   const targets = (nikon.length >= 3 ? nikon : all).slice(0,3);
   const results = [];
+  let edit = 0;
   const immediate = process.env.AE_BENCH_IMMEDIATE === '1';
   const conditions = (process.env.AE_BENCH_CONDITIONS || 'prefetched,cold,importing').split(',');
   for (const condition of conditions) {
-    for (const photo of targets) {
+    if (condition === 'return') assert(targets.length >= 2, 'A return visit requires two photos');
+    const visits = condition === 'return' ? [targets[0],targets[1],targets[0],targets[1],targets[0]] : targets;
+    for (const [visit,photo] of visits.entries()) {
       await page.locator('#grid-view').click();
       await page.keyboard.press('Control+f');
       await page.locator('#search').fill(photo.name);
@@ -24,7 +27,10 @@ module.exports = async function measure(page, previews, addBatchRoot, avifSuppor
       await tile.waitFor();
       await tile.click();
       await page.waitForFunction(name => document.querySelector('.tile.active-photo')?.title === name,photo.name);
-      await page.evaluate(() => __TAURI__.core.invoke('set_develop_prefetch',{ids:[]}));
+      if (['cold','prefetched','importing'].includes(condition)) {
+        await page.evaluate(() => __TAURI__.core.invoke('set_develop_prefetch',{ids:[]}));
+      }
+      if (condition === 'dwell') await wait(1000);
       if (condition === 'prefetched') {
         await page.evaluate(id => __TAURI__.core.invoke('set_develop_prefetch',{ids:[id]}),photo.id);
         const working = path.join(previews,'working');
@@ -68,6 +74,18 @@ module.exports = async function measure(page, previews, addBatchRoot, avifSuppor
       });
       await page.locator('#module-develop').click();
       await page.waitForFunction(() => window.benchFrame.controls != null);
+      if (condition === 'open') {
+        // The Develop histogram is published after painting the original-based render.
+        // Stored library pixels alone cannot satisfy this measurement.
+        await page.waitForFunction(() => {
+          const img = document.querySelector('#full-image');
+          const histogram = document.querySelector('#develop-histogram').getAttribute('title');
+          if (!img.complete || !img.checkVisibility() || !img.naturalWidth ||
+              !histogram?.includes(`\n${img.naturalWidth} × ${img.naturalHeight}`)) return false;
+          window.benchFrame.full = performance.now() - window.benchFrame.start;
+          return true;
+        });
+      }
       if (!immediate) {
         await page.waitForFunction(() => window.benchFrame.image != null && document.querySelector('#develop-histogram').hasAttribute('title'));
         await wait(4000);
@@ -80,10 +98,13 @@ module.exports = async function measure(page, previews, addBatchRoot, avifSuppor
         const src = img.src;
         el.addEventListener('input', () => {
           const start = performance.now();
+          window.benchFrame.inputValue = el.value;
           window.benchFrame.bulkAtInput = window.benchBusy === true;
           function observe() {
             if (img.src !== src && img.complete && img.naturalWidth && Math.max(img.naturalWidth,img.naturalHeight) <= 384 && img.checkVisibility()) {
-              window.benchFrame.input = performance.now()-start;
+              const painted = performance.now();
+              window.benchFrame.input = painted-start;
+              window.benchFrame.ready = painted-window.benchFrame.start;
             } else requestAnimationFrame(observe);
           }
           requestAnimationFrame(observe);
@@ -91,14 +112,26 @@ module.exports = async function measure(page, previews, addBatchRoot, avifSuppor
       });
       const box = await slider.boundingBox();
       assert(box, 'Exposure is not visible');
-      const fraction = Number(await slider.inputValue()) > 0 ? .38 : .62;
-      await page.mouse.move(box.x + box.width * fraction, box.y+box.height/2);
+      // Give repeated visits a new exposure so an old finished frame cannot satisfy the measurement.
+      const distance = .08 + .013 * (edit++ % 20);
+      const fraction = .5 + (Number(await slider.inputValue()) > 0 ? -distance : distance);
+      await slider.hover({position:{x:box.width*fraction,y:box.height/2}});
       await page.mouse.down();
       try { await page.waitForFunction(() => window.benchFrame.input != null, undefined,{timeout:30000}); }
+      catch (error) {
+        const state = await page.evaluate(() => {
+          const img = document.querySelector('#full-image');
+          return {frame:window.benchFrame,photo:img.alt,width:img.naturalWidth,height:img.naturalHeight,
+            status:document.querySelector('#develop-status')?.textContent};
+        });
+        throw new Error(`No edited frame for ${photo.name} (${condition}): ${JSON.stringify(state)}`,{cause:error});
+      }
       finally { await page.mouse.up(); }
       const value = await page.evaluate(() => ({...window.benchFrame, exposure:document.querySelector('#develop-exposure').value}));
-      results.push({condition,immediate,photo:photo.name,...value});
-      console.log(JSON.stringify({developTrial:results.at(-1)}));
+      if (condition !== 'return' || visit >= 2) {
+        results.push({condition,immediate,photo:photo.name,...value});
+        console.log(JSON.stringify({developTrial:results.at(-1)}));
+      }
       await page.locator('#module-library').click();
       await page.waitForFunction(() => !document.body.classList.contains('develop-mode'));
       if (condition === 'importing') {
@@ -114,6 +147,7 @@ module.exports = async function measure(page, previews, addBatchRoot, avifSuppor
       const sorted = values.map(r => r[field]).sort((a,b)=>a-b);
       return {mean:sorted.reduce((a,b)=>a+b,0)/sorted.length,p95:sorted[Math.ceil(.95*sorted.length)-1]};
     };
-    console.log(JSON.stringify({condition,immediate,n:values.length,image:stat('image'),controls:stat('controls'),input:stat('input')}));
+    console.log(JSON.stringify({condition,immediate,n:values.length,image:stat('image'),controls:stat('controls'),input:stat('input'),
+      ready:stat('ready'),full:condition === 'open' ? stat('full') : undefined}));
   }
 };

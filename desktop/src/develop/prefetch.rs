@@ -18,6 +18,8 @@ pub struct Prefetch {
     generation: AtomicUsize,
     selection: Mutex<Selection>,
     job: tokio::sync::Mutex<()>,
+    #[cfg(desktop_rtengine)]
+    warm_job: tokio::sync::Mutex<()>,
     pub(super) base_job: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -46,6 +48,8 @@ impl Prefetch {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.replace(Vec::new());
         let _job = self.job.lock().await;
+        #[cfg(desktop_rtengine)]
+        let _warm = self.warm_job.lock().await;
         let _base = self.base_job.lock().await;
         let mut selection = self.selection.lock().unwrap();
         selection.ids.clear();
@@ -168,6 +172,30 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
     let Some(version) = prefetch.replace(ids.clone()) else {
         return Ok(());
     };
+    // The selected photo must not queue behind a neighbor's full-size render.
+    #[cfg(desktop_rtengine)]
+    if let Some(&id) = ids.first()
+        && (!cfg!(test) || std::env::var_os("AE_TEST_EXECUTABLE").is_some())
+    {
+        let selected = prefetch.clone();
+        let db = state.db.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _warm = selected.warm_job.lock().await;
+            let selection = selected.clone();
+            let _ = work(move || {
+                let obsolete = || selection.selection.lock().unwrap().ids.first() != Some(&id);
+                if obsolete() { return Ok(()); }
+                let catalog = Catalog::open(&db)?;
+                let source = catalog.source_path(id)?;
+                if !engine::is_native_raw(&source) { return Ok(()); }
+                let (recipe, _) = catalog.develop_recipe(id)?;
+                let settings = recipe.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+                let gain = crate::library_previews::CameraMatch::lookup(&db, id, &source).and_then(|m| m.gain);
+                crate::rtengine_worker::warm_interactive(&source, gain, &settings, &obsolete)
+            }).await;
+        });
+    }
     tauri::async_runtime::spawn(async move {
         let _job = prefetch.job.lock().await;
         let selected = ids.first().copied();
@@ -188,6 +216,13 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                 {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
+                }
+                // Give first input a head start before a speculative display renderer uses the same cores.
+                // No foreground request waits on this lock.
+                #[cfg(desktop_rtengine)]
+                if Some(id) == selected {
+                    drop(prefetch.warm_job.lock().await);
+                    if prefetch.generation.load(Ordering::SeqCst) != version { return; }
                 }
                 let foreground = state.library.updates.generation.load(Ordering::SeqCst);
                 let copied = state.clone();
@@ -218,38 +253,16 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                     // decide whether another 1600px render is needed.
                     let display_needed = copied.library.batch.try_lock().is_ok()
                         && cache.get(id, &request).is_none() && cached(&request).is_none();
-                    std::thread::scope(|_scope| {
-                        #[cfg(desktop_rtengine)]
-                        if Some(id) == selected
-                            && engine::is_native_raw(&request.source)
-                            && (!cfg!(test) || std::env::var_os("AE_TEST_EXECUTABLE").is_some())
-                        {
-                            _scope.spawn(|| {
-                                let obsolete = || {
-                                    cancelled()
-                                        || copied.library.updates.active.load(Ordering::SeqCst)
-                                            != id
-                                };
-                                let _ = crate::rtengine_worker::warm_interactive(
-                                    &request.source,
-                                    request.camera_match().and_then(|m| m.gain),
-                                    &settings,
-                                    &obsolete,
-                                );
-                            });
-                        }
-                        if display_needed {
-                            match prepare(&copied, &request, &settings, &cancelled) {
-                                Ok(entry) => cache.publish(id, &flight, entry),
-                                Err(error) if !cancelled() => {
-                                    *flight.error.lock().unwrap() = Some(format!("{error:#}"))
-                                }
-                                Err(_) => (),
+                    if display_needed {
+                        match prepare(&copied, &request, &settings, &cancelled) {
+                            Ok(entry) => cache.publish(id, &flight, entry),
+                            Err(error) if !cancelled() => {
+                                *flight.error.lock().unwrap() = Some(format!("{error:#}"))
                             }
+                            Err(_) => (),
                         }
-                        // A matching foreground display can consume the PNG before the drag worker finishes.
-                        drop(owner);
-                    });
+                    }
+                    drop(owner);
                     Ok(())
                 })
                 .await;
