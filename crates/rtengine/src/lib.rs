@@ -216,9 +216,9 @@ impl Session {
         .ok_or_else(error)?;
         Ok(Self { handle })
     }
-    /// Start an independent preview processor over this session's decoded RAW.
+    /// Start an independent preview processor over this session's decoded RAW (0 is full size).
     pub fn at_preview_size(&mut self, bound: u32) -> Result<Self> {
-        ensure!((1..=4096).contains(&bound), "Invalid preview size");
+        ensure!(bound <= 4096, "Invalid preview size");
         let _guard = ENGINE
             .lock()
             .map_err(|_| anyhow::anyhow!("rtengine session failed"))?;
@@ -508,6 +508,22 @@ mod tests {
         let mut reference_off = Session::open(&source, None, 384).unwrap();
         assert!(small.render(&off).unwrap().pixels == reference_off.render(&off).unwrap().pixels);
         assert!(small.render(&detail).unwrap().pixels == corrected_detail);
+    }
+
+    #[test]
+    #[ignore = "requires AE_RAW_PHOTO pointing to a supported RAW"]
+    fn fit_and_full_size_share_decoded_raw_without_changing_pixels() {
+        init().unwrap();
+        let source = std::path::PathBuf::from(std::env::var_os("AE_RAW_PHOTO").unwrap());
+        let mut session = Session::open(&source, None, 1600).unwrap();
+        session.render(&Adjustments::default()).unwrap();
+        let detail = Adjustments { sharpen: 35., ..Default::default() };
+        for bound in [0, 4096, 1600] {
+            session = session.at_preview_size(bound).unwrap();
+            let frame = session.render(&detail).unwrap();
+            let mut fresh = Session::open(&source, None, bound).unwrap();
+            assert!(frame.pixels == fresh.render(&detail).unwrap().pixels, "changed pixels at {bound}px");
+        }
     }
 
     #[test]
