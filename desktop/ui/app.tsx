@@ -1460,6 +1460,15 @@ loupeImage.onclick = event => {
 };
 initSidebar(() => { scheduleDraw(); updateNavigatorViewport(); });
 viewport.onscroll = filmstrip.onscroll = scheduleDraw;
+filmstrip.addEventListener('wheel', event => {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+      Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+  const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 :
+    event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? filmstrip.clientWidth : 1;
+  const previous = filmstrip.scrollLeft;
+  filmstrip.scrollLeft += event.deltaY * unit;
+  if (filmstrip.scrollLeft !== previous) event.preventDefault();
+}, { passive: false });
 new ResizeObserver(scheduleDraw).observe($('workspace'));
 new ResizeObserver(applyZoom).observe($('image-area'));
 const navigatorObserver = new ResizeObserver(updateNavigatorViewport);

@@ -1084,10 +1084,10 @@ async function run() {
     await page.fill('#annotation-memo', 'Unsaved pagination draft');
     const pagingStart = await page.evaluate(() => {
       window.catalogGeneration++;
-      const start = calls.length;
-      document.querySelector('#filmstrip').scrollLeft = 200 * 83;
-      return start;
+      return calls.length;
     });
+    await page.locator('#filmstrip').hover();
+    await page.mouse.wheel(0, 200 * 83);
     await page.waitForFunction(() => document.querySelectorAll('.film-tile').length && [...document.querySelectorAll('.film-number')].some(number => Number(number.textContent) > 200));
     assert.equal(await page.textContent('#view-title'), pagingTitle);
     assert.equal(await page.getAttribute('#full-image', 'src'), pagingImage);
@@ -1306,9 +1306,10 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('.film-tile.selected img')?.src.includes('384-r2'));
     await page.evaluate(() => { window.releaseThumbnail(); });
     // Force a later redraw: the obsolete reply must not poison the ready cache.
-    await page.evaluate(() => { document.querySelector('#filmstrip').scrollLeft = 1500; });
+    await page.locator('#filmstrip').hover();
+    await page.mouse.wheel(0, 1500);
     await page.waitForFunction(() => !document.querySelector('.film-tile.selected'));
-    await page.evaluate(() => { document.querySelector('#filmstrip').scrollLeft = 0; });
+    await page.mouse.wheel(0, -1500);
     await page.waitForFunction(() => document.querySelector('.film-tile.selected img')?.src.includes('384-r2'));
     await exposure(2);
     const otherCount = await page.evaluate(() => calls.filter(call => call.command === 'preview' && !call.args.large && call.args.id !== 1).length);
