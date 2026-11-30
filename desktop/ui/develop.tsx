@@ -400,12 +400,22 @@ export function createDevelop({
     }
     if (!warming && !saveFailed) status(interacting ? t("編集中") : t("原本を読み込み・現像中…"));
     try {
-      const result = await preview(tools.previewSettings(before ? defaults! : settings), previewBound);
+      const recipe = tools.previewSettings(before ? defaults! : settings);
+      const source = !warming && tools.missingSurround(recipe);
+      if (source) {
+        // A missing context frame must not prevent the main photo from rendering.
+        const context = await invoke('develop_preview', {id, settings: source, bound: 384}).catch(() => null);
+        if (!current()) return;
+        if (context) tools.rememberSurround(source, context);
+      }
+      const result = await preview(recipe, previewBound);
       if (selection === epoch && running === flight) {
         if (previewBound === 384) interactivePrepared = true;
         else if (!interactivePrepared) warmupPending = true;
       }
       if (!warming && current() && await show(result, gestureRender, current) && current()) {
+        tools.rememberSurround(recipe, result);
+        tools.displayed(recipe);
         histogram(result); tools.update();
         const comparison=tools.comparison();
         if(comparison && !interacting){

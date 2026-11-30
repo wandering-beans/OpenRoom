@@ -1,9 +1,9 @@
 import { createView } from './components/view';
 import { DevelopToolsLayout } from './components/DevelopToolsLayout';
 import { createElement, type ReactNode } from 'react';
-import { workflow as nativeWorkflow } from './backend';
+import { convertFileSrc, workflow as nativeWorkflow } from './backend';
 import type { Invoke } from './backend';
-import type { Settings, SettingsPatch, SettingKey, Mask, Shape, Point, Crop, Edit, ErrorHandler, SavedRecipe, WorkflowRequest } from './models';
+import type { Settings, SettingsPatch, SettingKey, Mask, Shape, Point, Crop, Edit, ErrorHandler, SavedRecipe, WorkflowRequest, DevelopedPreview } from './models';
 interface ToolOptions { invoke: Invoke; get(): { settings: Settings | null; defaults: Settings | null }; edit: Edit; interact(change: (settings: Settings) => void): void; finishGesture(): void; refresh(): void; error: ErrorHandler; selectedIds(): number[]; selectionChanged(): void; save(): Promise<boolean>; busy(value?: boolean): boolean; rendering(): boolean; status(text: string): void; saved(id: number): void }
 interface Drag { start: Point; end: Point; original?: Crop; crop?: Crop; anchor?: Point; direction?: Point; ratio?: number; handle?: string; shape?: Shape; pan?: { bounds: DOMRect; offset: Point } }
 import { element as $, context2d } from './dom';
@@ -38,6 +38,8 @@ export function createDevelopTools({
     reference: Settings | null = null;
   let ratioLocked = true;
   let angleAdjusting = false;
+  let surround: {recipe: Settings; src: string} | null = null;
+  let displayedAngle = 0;
   let photoOffset: Point = [0, 0];
   const maskImages = new Map<string, string>();
   let layerSignature = '';
@@ -207,7 +209,22 @@ export function createDevelopTools({
         overlay.push(createElement(tag, {...properties, key: overlay.length, style: {cursor: properties.style.slice('cursor:'.length)}}));
       } else overlay.push(createElement(tag, {...properties, key: overlay.length}));
     };
-    if (mode === "crop") {
+    if (cropping) {
+      if (surround && displayedAngle && rect.width && rect.height) {
+        // The renderer rotates and enlarges the photo to cover the unchanged output canvas.
+        // Show the missing edges only; the entire central rectangle keeps its native pixels.
+        const radians = displayedAngle * Math.PI / 180;
+        const aspect = rect.width / rect.height;
+        const pixelAspect = Math.max(1, image.naturalWidth - 1) / Math.max(1, image.naturalHeight - 1);
+        const scale = (Math.cos(radians) + Math.abs(Math.sin(radians)) * Math.max(pixelAspect, 1 / pixelAspect)) * 1.000001;
+        const a = scale * Math.cos(radians), b = scale * Math.sin(radians) * aspect, c = -scale * Math.sin(radians) / aspect;
+        const extent = 1 + Math.max(Math.abs(a) + Math.abs(c), Math.abs(b) + Math.abs(a));
+        overlay.push(<g key="crop-surround" pointerEvents="none">
+          <defs><clipPath id="crop-outside-canvas"><path clipRule="evenodd" d={`M${-extent} ${-extent}H${extent}V${extent}H${-extent}Z M0 0V1H1V0Z`} /></clipPath></defs>
+          <g clipPath="url(#crop-outside-canvas)"><image data-crop-surround="" href={surround.src} width="1" height="1" preserveAspectRatio="none"
+            transform={`matrix(${a} ${b} ${c} ${a} ${(1-a-c)/2} ${(1-b-a)/2})`} /></g>
+        </g>);
+      }
       const ratio = currentCropRatio();
       if ($('crop-ratio').value !== '0' && Math.abs(ratio / presetCropRatio() - 1) > .001) {
         $('crop-ratio').value = 'custom';
@@ -218,6 +235,7 @@ export function createDevelopTools({
       }
       const [x, y, w, h] = drag?.crop || state.settings.crop;
       shape("path", {
+        "data-crop-shade": "",
         d: `M0 0H1V1H0Z M${x} ${y}V${y + h}H${x + w}V${y}Z`,
         fill: "#0008",
         "fill-rule": "evenodd",
@@ -240,7 +258,7 @@ export function createDevelopTools({
           stroke: "#fff9",
           "stroke-width": 0.001,
         });
-      for (const [name, right, bottom] of cropCorners) {
+      for (const [name, right, bottom] of mode === 'crop' ? cropCorners : []) {
         const width = Math.min(w, 8 / rect.width), height = Math.min(h, 8 / rect.height);
         shape('rect', {
           'data-crop-corner': name,
@@ -248,10 +266,10 @@ export function createDevelopTools({
           fill: 'white', style: `cursor:${right === bottom ? 'nwse' : 'nesw'}-resize`,
         });
       }
-    } else {
       if (mode === 'straighten' && drag) shape('line', {
         x1:drag.start[0], y1:drag.start[1], x2:drag.end[0], y2:drag.end[1], stroke:'white', 'stroke-width':.003,
       });
+    } else {
       const shapes = [
         ...(state.settings.masks?.[maskIndex]?.shapes || []),
         ...(drag?.shape ? [drag.shape] : []),
@@ -546,6 +564,7 @@ export function createDevelopTools({
     finishGesture();
     const settings = get().settings;
     const previousPreview = settings && previewSettings(settings);
+    const wasCropping = mode === 'crop' || mode === 'straighten';
     const hadComparison = Boolean($('compare-mode').value);
     photoOffset = [0, 0];
     mode = value;
@@ -560,7 +579,8 @@ export function createDevelopTools({
     reference = null;
     $("compare-mode").value = "";
     // Switching tools alone must not reopen a photo on a disconnected drive.
-    if (settings && (hadComparison || JSON.stringify(previousPreview) !== JSON.stringify(previewSettings(settings)))) {
+    if (settings && (hadComparison || JSON.stringify(previousPreview) !== JSON.stringify(previewSettings(settings))
+        || (!wasCropping && selectedTool === 'crop' && settings.angle !== 0))) {
       refresh();
     }
     draw();
@@ -942,6 +962,18 @@ export function createDevelopTools({
       edit((s) => merge(s, patch), t("設定を貼り付け"));
     },
     previewSettings,
+    missingSurround(recipe: Settings) {
+      if ((mode !== 'crop' && mode !== 'straighten') || !recipe.angle) return null;
+      const source = {...recipe, angle: 0};
+      if (surround && JSON.stringify(surround.recipe) === JSON.stringify(source)) return null;
+      surround = null;
+      return source;
+    },
+    rememberSurround(recipe: Settings, result: DevelopedPreview) {
+      if (!recipe.angle && !recipe.constrain_crop && recipe.crop[2] === 1 && recipe.crop[3] === 1)
+        surround = {recipe, src: result.inline_image ?? convertFileSrc(result.path)};
+    },
+    displayed(recipe: Settings) { displayedAngle = recipe.angle; },
     comparison() {
       return $("compare-mode").value
         ? {
@@ -969,6 +1001,8 @@ export function createDevelopTools({
     select(id: number | null | undefined, old: Settings | null) {
       if (old) previous = copy(old);
       currentId = id ?? null;
+      surround = null;
+      displayedAngle = 0;
       ratioLocked = true; $('crop-ratio').value = 'original';
       maskIndex = -1;
       mode = "";

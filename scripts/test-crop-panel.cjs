@@ -25,11 +25,17 @@ module.exports = async function testCropPanel(page, url) {
   assert.equal(await page.locator('[data-level-grid]').count(), 2, 'show fine guides even when the normal overlay is off');
   await page.mouse.move(angleBox.x + angleBox.width * .6, angleBox.y + angleBox.height / 2);
   await page.waitForFunction(() => calls.some(c => c.command === 'develop_preview' && c.args.settings.angle !== 0));
+  const surround = page.locator('[data-crop-surround]');
+  await surround.waitFor({state:'attached'});
+  const shade = page.locator('[data-crop-shade]');
+  const shadedPoints = () => shade.evaluate(path => [[.02,.02],[.5,.5]].map(([x,y]) => path.isPointInFill(new DOMPoint(x,y))));
+  assert.deepEqual(await shadedPoints(), [true,false], 'only the discarded area of a square crop is shaded during rotation');
   assert.equal(await page.locator('[data-level-grid]').count(), 2, 'render updates must retain the guides while dragging');
   const grid = await page.locator('[data-level-grid]').first().getAttribute('d');
   assert.ok((grid.match(/M/g) || []).length > 10, 'fine grid must have more than thirds');
   assert.match(grid, /v/); assert.match(grid, /h/);
   await page.mouse.up();
+  assert.deepEqual(await shadedPoints(), [true,false]);
   assert.equal(await page.locator('[data-level-grid]').count(), 0);
   assert.equal(await page.locator('[data-crop-grid]').first().isVisible(), false, 'restore the previous overlay preference');
   await angleBar.focus(); await page.keyboard.down('ArrowRight');
@@ -59,15 +65,29 @@ module.exports = async function testCropPanel(page, url) {
   assert.equal(await page.inputValue('#develop-crop-2-value'), '100');
   await page.waitForFunction(() => document.querySelector('#develop-status').textContent.includes('保存済み'));
   await page.click('#crop-straighten');
+  assert.equal(await shade.count(), 1, 'keep the crop boundary in the ruler tool');
   const level = await page.locator('#develop-overlay').boundingBox();
   await page.mouse.move(level.x + level.width * .2, level.y + level.height * .4);
   await page.mouse.down();
   await page.mouse.move(level.x + level.width * .8, level.y + level.height * .45, {steps:5});
+  assert.equal(await shade.count(), 1, 'keep the shading while drawing the horizon');
   await page.mouse.up();
   const expectedAngle = -Math.atan2(level.height * .05, level.width * .6) * 180 / Math.PI;
   assert.ok(Math.abs(Number(await page.inputValue('#develop-angle-value')) - expectedAngle) < .1, 'manual level must correct the drawn line');
   assert.equal(await page.getAttribute('#crop-straighten', 'aria-pressed'), 'false', 'manual level must return to crop handles');
+  await surround.waitFor({state:'attached'});
+  assert.deepEqual(await shadedPoints(), [false,false], 'a full-frame crop only shades pixels beyond the original canvas');
+  await page.click('#crop-straighten');
+  assert.equal(await surround.count(), 1, 'rotated edges stay visible when switching tools');
+  const edge = {x:Math.floor(level.x) - 5, y:Math.floor(level.y + level.height / 2), width:3, height:3};
+  const paintedEdge = await page.screenshot({clip:edge});
+  const hiddenEdge = await page.addStyleTag({content:'[data-crop-surround] { visibility:hidden }'});
+  const bareBackground = await page.screenshot({clip:edge});
+  await hiddenEdge.evaluate(style => style.remove());
+  assert.notDeepEqual(paintedEdge, bareBackground, 'the actual photo must be painted outside a full-frame crop');
+  await page.click('#crop-straighten');
   await page.click('#crop-reset');
+  await surround.waitFor({state:'detached'});
   await page.waitForFunction(() => document.querySelector('#develop-status').textContent.includes('保存済み'));
   // Use the same visible-image path as the native tool, including canvas readback.
   async function showEdge(tilt) {
