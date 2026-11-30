@@ -84,14 +84,16 @@ async function setPhotoAttributes(attributes: Partial<Pick<Photo, 'rating' | 'fl
 }
 const develop = createDevelop({
   invoke, error: showError,
-  fitPreviewBound(size) {
+  fitPreviewBound(size, renderedBound = 1600) {
     if (zoom) return 0;
     const photo = size ?? $('full-image');
     if (!photo.width || !photo.height) return 0;
     const view = loupeViewport();
     const scale = Math.min(view.width / photo.width, view.height / photo.height) * window.devicePixelRatio;
-    const fits = size ? scale <= 1 : scale * Math.max(photo.width, photo.height) <= 1600;
-    return fits ? 1600 : 0;
+    if (size && scale <= 1) return renderedBound;
+    const needed = scale * (size ? renderedBound : Math.max(photo.width, photo.height));
+    if (needed <= 1600) return 1600;
+    return needed <= 4096 ? 4096 : 0;
   },
   photoInfo: photoJob,
   selectedKey: () => items[selected] ? itemKey(items[selected]) : null,

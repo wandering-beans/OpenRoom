@@ -641,7 +641,7 @@ pub fn run(import: bool) -> Result<()> {
             if import && !request.prepare && transferred.is_none() && request.bound == 1600 && engine::is_native_raw(&request.source) {
                 return engine::render_raw_display(&request.source, &request.settings, request.camera_saturation).map(Some);
             }
-            if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 0 | 384 | 1600)
+            if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 0 | 384 | 1600 | 4096)
                 && engine::is_native_raw(&request.source) {
                 resident = None;
                 return engine::RawPreviewStage::render(&mut raw_stage, &request.source, request.bound,

@@ -59,7 +59,7 @@ export function createDevelop({
   error: ErrorHandler;
   selectedIds(): number[];
   photoInfo(item: Photo): Promise<PhotoMetadata>;
-  fitPreviewBound(size?: {width: number; height: number}): 0 | 1600;
+  fitPreviewBound(size?: {width: number; height: number}, renderedBound?: 1600 | 4096): 0 | 1600 | 4096;
 }) {
   let active = false, item: Photo | null = null, settings: Settings | null = null, defaults: Settings | null = null, baseline: Settings | null = null, revision = 0;
   let loading = false, saving = false, exporting = false, before = false;
@@ -392,10 +392,13 @@ export function createDevelop({
     const current = () => running === flight && active && selection === epoch && token === renderToken && key === selectedKey();
     async function preview(recipe: Settings, size: number) {
       const args = {id, settings: recipe, bound: size};
-      const result = await invoke('develop_preview', args);
-      // A crop can leave fewer pixels than the initial long-edge estimate.
-      if (current() && bound === 'fit' && size === 1600 && fitPreviewBound(result.info) === 0) {
-        return invoke('develop_preview', {...args, bound: 0});
+      let result = await invoke('develop_preview', args);
+      // A crop can leave fewer pixels than the Fit view needs even at the next size.
+      while (current() && bound === 'fit' && (size === 1600 || size === 4096)) {
+        const next = fitPreviewBound(result.info, size);
+        if (next === size) break;
+        size = next;
+        result = await invoke('develop_preview', {...args, bound: size});
       }
       return result;
     }

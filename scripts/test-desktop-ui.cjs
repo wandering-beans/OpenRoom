@@ -403,7 +403,8 @@ async function run() {
               const inline_image = [384, 1600].includes(args.bound) ? window.__TAURI__.core.convertFileSrc(path) : undefined;
               if (held) window.originalLoadFinished = true;
               window.completedDevelopPreviews.push({id:args.id, bound:args.bound});
-              return { path: inline_image ? '' : path, inline_image, info: {...previewSize(1,args.bound === 384 ? 384 : 720),elapsed_ms:25,histogram:window.histogramFixture ?? Array.from({length:3},()=>Array(256).fill(100))}, base:{lens_profiles:window.lensFixture ?? [],auto_ca_supported:window.autoCaFixture === true,source_width:4000,source_height:6000,raster_wb_temperature:window.rasterTemperatureFixture ?? null,color_note:window.rawFixture ? 'Canon EOS 350D / Adobe Standard' : 'テスト用の線形sRGB',raw:window.rawFixture ? {as_shot:[4668.35,22.3]} : null} };
+              const fixtureBound = ({384: 384, 4096: 1843})[args.bound] ?? 720;
+              return { path: inline_image ? '' : path, inline_image, info: {...previewSize(1, fixtureBound),elapsed_ms:25,histogram:window.histogramFixture ?? Array.from({length:3},()=>Array(256).fill(100))}, base:{lens_profiles:window.lensFixture ?? [],auto_ca_supported:window.autoCaFixture === true,source_width:4000,source_height:6000,raster_wb_temperature:window.rasterTemperatureFixture ?? null,color_note:window.rawFixture ? 'Canon EOS 350D / Adobe Standard' : 'テスト用の線形sRGB',raw:window.rawFixture ? {as_shot:[4668.35,22.3]} : null} };
             }
             if (command === 'export_develop') return '/exports/edited.jpg';
             if (command === 'invalidate_library_preview') { jpegPreviews.add(args.id); return; }
@@ -1880,12 +1881,12 @@ async function run() {
     await page.locator('#navigator-fit').evaluate(button => button.click());
     await page.click('#develop-before');
     await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-1600'));
-    // The fixture returns a 720px final frame. If it would be enlarged, fetch original pixels.
+    // The 720px cropped result needs a larger source at Fit. Use the 4096 tier when it covers the viewport.
     await page.setViewportSize({width: 3000, height: 1350});
     const beforeFitFallback = await page.evaluate(() => calls.length);
     await page.click('#develop-before');
-    await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-0'));
-    assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview').map(c => c.args.bound), beforeFitFallback), [1600, 0]);
+    await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-4096'));
+    assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview').map(c => c.args.bound), beforeFitFallback), [1600, 4096]);
     await page.setViewportSize({width: 3000, height: 2500});
     const beforeLargeFit = await page.evaluate(() => calls.length);
     await page.click('#develop-before');

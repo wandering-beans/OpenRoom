@@ -671,7 +671,7 @@ async fn preview_inner(
                 };
                 // Keep the neutral RAW pixels inside the worker that applies the edits.
                 #[cfg(desktop_rtengine)]
-                let (rendered, mut info) = if matches!(bound, 0 | 1600) && uses_raw_worker(&request.source) {
+                let (rendered, mut info) = if matches!(bound, 0 | 1600 | 4096) && uses_raw_worker(&request.source) {
                     raw_frame(&request, &settings, bound, &cancelled)?
                 } else {
                     from_base()?
