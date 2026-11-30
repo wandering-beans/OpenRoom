@@ -47,7 +47,7 @@ const fields: Record<string, [NumericSetting, string, number, number, number?][]
   ],
 };
 export function createDevelop({
-  invoke, show, placeholder, showStored, selectedKey, compare, saved, error, selectedIds, photoInfo,
+  invoke, show, placeholder, showStored, selectedKey, compare, saved, error, selectedIds, photoInfo, fitPreviewBound,
 }: {
   invoke: Invoke;
   show(result: DevelopedPreview, interactive: boolean, current: () => boolean): Promise<boolean>;
@@ -59,9 +59,11 @@ export function createDevelop({
   error: ErrorHandler;
   selectedIds(): number[];
   photoInfo(item: Photo): Promise<PhotoMetadata>;
+  fitPreviewBound(size?: {width: number; height: number}): 0 | 1600;
 }) {
   let active = false, item: Photo | null = null, settings: Settings | null = null, defaults: Settings | null = null, baseline: Settings | null = null, revision = 0;
-  let loading = false, saving = false, exporting = false, before = false, bound = 1600;
+  let loading = false, saving = false, exporting = false, before = false;
+  let bound: 0 | 1600 | 'fit' = 1600;
   let epoch = 0, renderToken = 0, running: false | { bound: number } = false, pending = false, timer: ReturnType<typeof setTimeout> | undefined;
   let gestureTimer: ReturnType<typeof setTimeout> | undefined, saveTimer: ReturnType<typeof setTimeout> | undefined, saveTask: Promise<boolean> | null = null, saveFailed = false, syncFailed = false, leaving = false;
   let undo: Settings[] = [], redo: Settings[] = [], clipboard: SettingsPatch | null = null, gesture: Settings | null = null, gestureOwner: HTMLElement | null = null;
@@ -380,24 +382,34 @@ export function createDevelop({
     if (!active || !item || !settings || running || (!pending && !warmupPending)) return;
     // Prepare the independent RAW drag worker while the displayed photo is idle.
     const warming = !pending && warmupPending;
-    const previewBound = interacting || warming ? 384 : bound, gestureRender = interacting;
+    const finalBound = bound === 'fit' ? fitPreviewBound() : bound;
+    const previewBound = interacting || warming ? 384 : finalBound, gestureRender = interacting;
     if (previewBound === 384) warmupPending = false;
     const flight = {gestureRender, bound: previewBound};
     running = flight; pending = false;
-    const token = renderToken, selection = epoch, key = selectedKey();
+    const token = renderToken, selection = epoch, key = selectedKey(), id = item.id;
+    const current = () => running === flight && active && selection === epoch && token === renderToken && key === selectedKey();
+    async function preview(recipe: Settings, size: number) {
+      const args = {id, settings: recipe, bound: size};
+      const result = await invoke('develop_preview', args);
+      // A crop can leave fewer pixels than the initial long-edge estimate.
+      if (current() && bound === 'fit' && size === 1600 && fitPreviewBound(result.info) === 0) {
+        return invoke('develop_preview', {...args, bound: 0});
+      }
+      return result;
+    }
     if (!warming && !saveFailed) status(interacting ? t("編集中") : t("原本を読み込み・現像中…"));
     try {
-      const result = await invoke('develop_preview', { id: item.id, settings: tools.previewSettings(before ? defaults! : settings), bound: previewBound });
+      const result = await preview(tools.previewSettings(before ? defaults! : settings), previewBound);
       if (selection === epoch && running === flight) {
         if (previewBound === 384) interactivePrepared = true;
         else if (!interactivePrepared) warmupPending = true;
       }
-      const current = () => running === flight && active && selection === epoch && token === renderToken && key === selectedKey();
       if (!warming && current() && await show(result, gestureRender, current) && current()) {
         histogram(result); tools.update();
         const comparison=tools.comparison();
         if(comparison && !interacting){
-          const other=await invoke('develop_preview',{id:item.id,settings:comparison.settings,bound});
+          const other=await preview(comparison.settings,finalBound);
           if(token!==renderToken||selection!==epoch)return;
           compare(other,comparison.mode);
         }else if (!comparison) compare(null);
@@ -658,5 +670,6 @@ export function createDevelop({
       finally { leaving = false; buttons(); }
     },
     highQuality() { if (active && settings) { bound = 0; schedule(); } },
+    fitToView() { if (bound === 0) bound = 'fit'; },
   };
 }

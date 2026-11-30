@@ -1663,7 +1663,7 @@ async function run() {
       c.args.bound === 384 && c.args.settings.masks[0]?.amount > .5 && c.args.settings.masks[0]?.amount < .7), maskPreviewStart);
     await page.mouse.up();
     await page.waitForFunction(start => calls.slice(start).some(c => c.command === 'develop_preview' &&
-      c.args.bound === 0 && c.args.settings.masks[0]?.amount > .5 && c.args.settings.masks[0]?.amount < .7), maskPreviewStart);
+      c.args.bound === 1600 && c.args.settings.masks[0]?.amount > .5 && c.args.settings.masks[0]?.amount < .7), maskPreviewStart);
     await page.click('#mask-done');await page.click('#develop-save');
     await page.waitForFunction(()=>document.querySelector('#develop-save').disabled);
     const localRecipe=await page.evaluate(async()=> (await __TAURI__.core.invoke('get_develop',{id:1})).settings);
@@ -1873,6 +1873,25 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('#develop-save').disabled);
     assert.ok(await page.evaluate(() => gestureSources.some(src => src.endsWith('-384'))), 'gestures must render a lightweight preview');
     await page.evaluate(() => gestureObserver.disconnect());
+    // Returning from 1:1 keeps the next edit sharp at the physical size of the Fit view.
+    const fitViewport = page.viewportSize();
+    await page.setViewportSize({width: 3000, height: fitViewport.height});
+    await page.locator('#navigator-100').evaluate(button => button.click());
+    await page.locator('#navigator-fit').evaluate(button => button.click());
+    await page.click('#develop-before');
+    await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-1600'));
+    // The fixture returns a 720px final frame. If it would be enlarged, fetch original pixels.
+    await page.setViewportSize({width: 3000, height: 1350});
+    const beforeFitFallback = await page.evaluate(() => calls.length);
+    await page.click('#develop-before');
+    await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-0'));
+    assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview').map(c => c.args.bound), beforeFitFallback), [1600, 0]);
+    await page.setViewportSize({width: 3000, height: 2500});
+    const beforeLargeFit = await page.evaluate(() => calls.length);
+    await page.click('#develop-before');
+    await page.waitForFunction(start => calls.slice(start).some(c => c.command === 'develop_preview' && c.args.bound === 0), beforeLargeFit);
+    await page.setViewportSize(fitViewport);
+    await page.click('#develop-before');
     // Twelve gestures retain exactly ten undo operations, including after reopening the photo.
     const beforeUndoTest = await page.evaluate(()=>calls.length);
     await page.evaluate(()=>{

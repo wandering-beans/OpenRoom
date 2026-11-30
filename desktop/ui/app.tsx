@@ -84,6 +84,15 @@ async function setPhotoAttributes(attributes: Partial<Pick<Photo, 'rating' | 'fl
 }
 const develop = createDevelop({
   invoke, error: showError,
+  fitPreviewBound(size) {
+    if (zoom) return 0;
+    const photo = size ?? $('full-image');
+    if (!photo.width || !photo.height) return 0;
+    const view = loupeViewport();
+    const scale = Math.min(view.width / photo.width, view.height / photo.height) * window.devicePixelRatio;
+    const fits = size ? scale <= 1 : scale * Math.max(photo.width, photo.height) <= 1600;
+    return fits ? 1600 : 0;
+  },
   photoInfo: photoJob,
   selectedKey: () => items[selected] ? itemKey(items[selected]) : null,
   selectedIds:()=>selectedPhotos.size?[...selectedPhotos]:items[selected]?[items[selected].id]:[],
@@ -1217,15 +1226,19 @@ function updateNavigatorViewport() {
   });
   frame.hidden = false;
 }
-function applyZoom() {
-  zoomAnchor = null;
-  const image = $('full-image');
-  image.classList.toggle('can-pan', Boolean(zoom) && viewMode === 'loupe');
+function loupeViewport() {
   const area = $('image-area');
   const style = getComputedStyle(area);
   let width = area.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
   const height = area.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
   if (area.dataset.compare === 'side') width = (width - parseFloat(style.columnGap)) / 2;
+  return {width, height};
+}
+function applyZoom() {
+  zoomAnchor = null;
+  const image = $('full-image');
+  image.classList.toggle('can-pan', Boolean(zoom) && viewMode === 'loupe');
+  const {width, height} = loupeViewport();
   // Leave room to center any photo point even when the stored preview is narrower than the viewport.
   image.style.margin = zoom ? `${height / 2}px ${width / 2}px` : '0';
   for (const target of [image, $('compare-image')]) {
@@ -1248,7 +1261,11 @@ function updateZoomControls(value: number) {
 }
 function chooseZoom(value: number) {
   if (review.comparing) review.zoom(value);
-  else { zoom = value; applyZoom(); }
+  else {
+    zoom = value;
+    applyZoom();
+    if (!zoom) develop.fitToView();
+  }
 }
 function capturePhotoAnchor(at: Anchor | null = null) {
   if (!zoom || viewMode !== 'loupe') return null;
@@ -1449,6 +1466,7 @@ loupeImage.onclick = event => {
   const viewport = area.getBoundingClientRect();
   zoom = zoom ? 0 : 1;
   applyZoom();
+  if (!zoom) develop.fitToView();
   if (!zoom || !image.width || !image.height) return;
   positionZoomAnchor({
     x: (event.clientX - image.left) / image.width,
