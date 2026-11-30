@@ -1460,9 +1460,26 @@ loupeImage.onclick = event => {
 };
 initSidebar(() => { scheduleDraw(); updateNavigatorViewport(); });
 viewport.onscroll = filmstrip.onscroll = scheduleDraw;
+let filmWheelPixels = 0;
+let lastFilmWheel = -Infinity;
+filmstrip.addEventListener('click', () => {
+  if (!filmstrip.matches(':focus-within')) filmstrip.focus({ preventScroll: true });
+});
 filmstrip.addEventListener('wheel', event => {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
       Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+  if (filmstrip.matches(':focus-within')) {
+    event.preventDefault();
+    if (event.timeStamp - lastFilmWheel > 200 || Math.sign(event.deltaY) !== Math.sign(filmWheelPixels)) filmWheelPixels = 0;
+    lastFilmWheel = event.timeStamp;
+    filmWheelPixels += event.deltaY;
+    if (event.deltaMode === WheelEvent.DOM_DELTA_PIXEL && Math.abs(filmWheelPixels) < 32) return;
+    filmWheelPixels = 0;
+    // A virtualized thumbnail can disappear as selection moves. Keep focus on the strip.
+    filmstrip.focus({ preventScroll: true });
+    void navigate(Math.sign(event.deltaY)).catch(showError);
+    return;
+  }
   const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 :
     event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? filmstrip.clientWidth : 1;
   const previous = filmstrip.scrollLeft;

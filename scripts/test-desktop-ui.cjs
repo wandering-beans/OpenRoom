@@ -1054,7 +1054,21 @@ async function run() {
         }
       }
       await page.locator('#navigator-fit').evaluate(button => button.click());
-      console.log(`${module} arrow navigation preserves center and panned focus, including rapid navigation.`);
+      const start = await page.textContent('#view-title');
+      await page.locator('.film-tile.active-photo').click();
+      const titles = [start];
+      for (let step = 0; step < 2; step++) {
+        await page.mouse.wheel(0, 100);
+        await page.waitForFunction(previous => document.querySelector('#view-title').textContent !== previous, titles[step]);
+        titles.push(await page.textContent('#view-title'));
+      }
+      assert.equal(new Set(titles).size, 3);
+      for (const expected of titles.slice(0, 2).reverse()) {
+        await page.mouse.wheel(0, -100);
+        await page.waitForFunction(title => document.querySelector('#view-title').textContent === title, expected);
+      }
+      await ready();
+      console.log(`${module} arrow navigation preserves zoom and focus; focused filmstrip wheel advances and reverses photos.`);
     }
     await checkNavigationFocus('library');
     await checkNavigatorViewport('portrait');
