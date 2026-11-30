@@ -16,7 +16,7 @@ import { createCopySettings } from './components/CopySettings';
 // Preserve Lensfun's full lookup key in recipes, even when its model repeats the maker.
 const lensLabel = (name: string) => name.replace(/^(\S+) \1 /i, '$1 ');
 const clone = <T,>(value: T): T => structuredClone(value);
-const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const equal = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 const fields: Record<string, [NumericSetting, string, number, number, number?][]> = {
   basic: [
     ['raw_temperature', t("色温度（K）"), 2000, 60000], ['raw_tint', t("色かぶり補正"), -150, 150],
@@ -157,7 +157,7 @@ export function createDevelop({
       settings.crop[1] = Math.min(settings.crop[1], 1 - settings.crop[3]);
     }
   }
-  const dirty = () => Boolean(settings && (!equal(settings, baseline) || pendingStep));
+  const dirty = () => Boolean(settings && (pendingStep || !equal(settings, baseline)));
   function status(text: string) { $('develop-status').textContent = text; }
   function buttons() {
     const ready = Boolean(item && settings && !loading && !leaving && !exporting);
@@ -174,11 +174,12 @@ export function createDevelop({
     $('develop-history-list').inert = !ready;
     $('develop-history-more').disabled = !ready;
   }
-  function recordStep(previous: Settings | null, label?: string) {
-    if (!previous || !settings || equal(previous, settings)) return;
+  function recordStep(previous: Settings, label?: string) {
+    if (label) { pendingStep = { label }; return; }
+    if (!settings) return;
     const changedKeys = (Object.keys(settings) as SettingKey[]).filter(key => !equal(previous[key], settings![key]));
-    const labels = Object.values(fields).flat().filter(row => changedKeys.includes(row[0])).map(row => row[1]);
-    pendingStep = { label: label || (changedKeys.length === 1 && labels.length ? labels[0] : t("設定変更")) };
+    const field = changedKeys.length === 1 && Object.values(fields).flat().find(row => row[0] === changedKeys[0]);
+    pendingStep = { label: field ? field[1] : t("設定変更") };
   }
   function remember(previous: Settings, label?: string) {
     if (!equal(previous, settings)) { undo.push(previous); if (undo.length > 10) undo.shift(); redo = []; recordStep(previous, label); }
@@ -416,7 +417,7 @@ export function createDevelop({
       if (!warming && current() && await show(result, gestureRender, current) && current()) {
         tools.rememberSurround(recipe, result);
         tools.displayed(recipe);
-        histogram(result); tools.update();
+        histogram(result);
         const comparison=tools.comparison();
         if(comparison && !interacting){
           const other=await preview(comparison.settings,finalBound);
@@ -493,7 +494,6 @@ export function createDevelop({
           if (selection !== epoch || !settings) return false;
           if (dirty() && !interacting) {
             finishGesture();
-            if (!pendingStep) recordStep(baseline, t("現像設定"));
             const step = pendingStep;
             const snapshot = clone(settings);
             const steps = [{settings: snapshot, label: pendingStep?.label || t("現像設定")}];

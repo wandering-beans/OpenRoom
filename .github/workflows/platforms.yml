@@ -52,6 +52,7 @@ jobs:
       - run: npm ci --prefix desktop
       - run: npm --prefix desktop run build
       - run: python scripts/test-package-update.py
+      - run: python scripts/test-license-inventory.py
       - run: npm --prefix desktop run test:unit
       - name: Install UI test browser
         working-directory: desktop

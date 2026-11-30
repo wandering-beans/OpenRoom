@@ -201,7 +201,8 @@ fn is_original_entry(entry: &walkdir::DirEntry) -> bool {
 impl Catalog {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let conn = Connection::open(path)?;
+        let catalog = Self { conn: Connection::open(path)? };
+        let conn = &catalog.conn;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // Identify the format before any journal-mode change or migration.
         let application_id: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
@@ -226,46 +227,13 @@ impl Catalog {
             ensure!(version <= 3, "Unrecognized catalog format");
             conn.prepare("SELECT i.id,i.root_id,i.path,i.identity,i.rating,i.tags,i.memo,r.path,s.generation,t.tag FROM items i,roots r,state s,item_tags t LIMIT 0")?;
         }
-        if version > 0 && version < 8 {
+        for (migration, suffix) in [(8, ".before-previews.openroom"), (9, ".before-history-limit.openroom")] {
+            if version == 0 || version >= migration { continue; }
             let mut name = path.file_name().unwrap_or_default().to_os_string();
-            name.push(".before-previews.openroom");
+            name.push(suffix);
             let backup = path.with_file_name(name);
             if !backup.exists() {
-                let temporary = tempfile::NamedTempFile::new_in(
-                    path.parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(Path::new(".")),
-                )?;
-                conn.execute(
-                    "VACUUM INTO ?",
-                    [temporary
-                        .path()
-                        .to_str()
-                        .ok_or_else(|| anyhow::anyhow!("non-UTF8 catalog path"))?],
-                )?;
-                temporary.as_file().sync_all()?;
-                temporary.persist_noclobber(backup)?;
-            }
-        }
-        if version > 0 && version < 9 {
-            let mut name = path.file_name().unwrap_or_default().to_os_string();
-            name.push(".before-history-limit.openroom");
-            let backup = path.with_file_name(name);
-            if !backup.exists() {
-                let temporary = tempfile::NamedTempFile::new_in(
-                    path.parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or(Path::new(".")),
-                )?;
-                conn.execute(
-                    "VACUUM INTO ?",
-                    [temporary
-                        .path()
-                        .to_str()
-                        .ok_or_else(|| anyhow::anyhow!("non-UTF8 catalog path"))?],
-                )?;
-                temporary.as_file().sync_all()?;
-                temporary.persist_noclobber(backup)?;
+                catalog.backup(backup)?;
             }
         }
         conn.execute_batch(
@@ -347,10 +315,10 @@ CREATE TABLE IF NOT EXISTS develop_preview_updates(item_id INTEGER PRIMARY KEY R
 PRAGMA user_version=9; COMMIT;")?;
         }
         if version < 10 {
-            photo_colors::migrate(&conn)?;
+            photo_colors::migrate(conn)?;
         }
-        photo_colors::register(&conn)?;
-        Ok(Self { conn })
+        photo_colors::register(conn)?;
+        Ok(catalog)
     }
     /// A consistent, compact, standalone snapshot, including committed WAL changes.
     /// Includes preview records; desktop backup also copies their companion images.
@@ -1346,6 +1314,11 @@ mod development_tests {
             .unwrap();
         drop(legacy);
         let migrated = Catalog::open(&database).unwrap();
+        for suffix in ["before-previews.openroom", "before-history-limit.openroom"] {
+            let backup = directory.path().join(format!("catalog.db.{suffix}"));
+            let original = Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(original.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 3);
+        }
         let migrated_history = migrated.develop_history(id, None).unwrap();
         assert_eq!(migrated_history.len(), 1);
         assert_eq!(migrated_history[0].label, "移行時の設定");

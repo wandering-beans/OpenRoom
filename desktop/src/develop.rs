@@ -650,8 +650,15 @@ async fn preview_inner(
         copied.library.with_private_workspace(|| {
             pool.install(|| {
                 ensure!(!cancelled(), "現像対象が変更されました。");
-                Catalog::open(&copied.db)?.detail(id)?;
+                // A queued job can outlive a relink. Check the source key before returning
+                // a late cache hit and again before publishing newly rendered pixels.
+                let check_source = || -> Result<()> {
+                    let current = prepare_render(copied.db.clone(), copied.cache.clone(), copied.renderer.clone(), id, 4096)?;
+                    ensure!(current.image == request.source_key, "生成中に原本が変更されました。");
+                    Ok(())
+                };
                 if let Some(hit) = cached(&request) {
+                    check_source()?;
                     return Ok(hit);
                 }
                 let job = tempfile::Builder::new()
@@ -684,18 +691,7 @@ async fn preview_inner(
                 };
                 let metadata = job.path().join("preview.json");
                 std::fs::write(&metadata, serde_json::to_vec(&frame)?)?;
-                let current = self::request(
-                    copied.db.clone(),
-                    copied.cache.clone(),
-                    copied.renderer.clone(),
-                    id,
-                    &settings,
-                    bound,
-                )?;
-                ensure!(
-                    current.image == request.image,
-                    "生成中に原本が変更されました。"
-                );
+                check_source()?;
                 copied.library.publish_work(&copied, || {
                     ensure!(!cancelled(), "現像対象が変更されました。");
                     if staged_base.exists() {
@@ -1871,9 +1867,7 @@ mod tests {
             copy.library
                 .with_work_space(&copy, || {
                     locked_send.send(()).unwrap();
-                    release_receive
-                        .recv_timeout(std::time::Duration::from_secs(10))
-                        .unwrap();
+                    release_receive.recv().unwrap();
                     Ok(())
                 })
                 .unwrap()
@@ -1883,8 +1877,8 @@ mod tests {
         let copy = state.clone();
         let copied_develop = develop.clone();
         let renderer = std::thread::spawn(move || {
-            let result = (|| -> Result<()> {
-                for index in 0..24 {
+            for index in 0..24 {
+                let result = (|| -> Result<()> {
                     let bound = if index % 2 == 0 { 1600 } else { 384 };
                     let settings = Settings {
                         exposure: index as f32 * 0.05,
@@ -1914,18 +1908,23 @@ mod tests {
                         &resident.image
                     };
                     assert_eq!(pixels, engine::render(base, &settings, &|| false)?.image);
-                }
-                Ok(())
-            })();
-            send.send(result).unwrap();
+                    Ok(())
+                })();
+                let failed = result.is_err();
+                if send.send(result).is_err() || failed { break; }
+            }
         });
-        let result = receive.recv_timeout(std::time::Duration::from_secs(5));
+        // Detect a blocked frame while the writer owns the lock. Reference rendering and
+        // decoding all 24 frames also takes CPU time on a busy test runner.
+        let result = (0..24).try_for_each(|_| {
+            receive.recv_timeout(std::time::Duration::from_secs(5))
+                .context("interactive frame waited for the disk cache lock")?
+        });
+        drop(receive);
         release_send.send(()).unwrap();
         writer.join().unwrap();
         renderer.join().unwrap();
-        result
-            .expect("interactive frames waited for the disk cache lock")
-            .unwrap();
+        result.unwrap();
         assert_eq!(files(), before, "drag frames must not grow the disk cache");
         std::fs::remove_file(&request.source).unwrap();
         assert!(

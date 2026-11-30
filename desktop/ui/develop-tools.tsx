@@ -190,9 +190,10 @@ export function createDevelopTools({
     svg.style.display = state?.settings && mode ? "block" : "none";
     const image = $("full-image");
     if (!state?.settings || !cropping) photoOffset = [0, 0];
-    const size = image.getBoundingClientRect();
-    image.style.translate = photoOffset.some(value => value !== 0)
-      ? `${photoOffset[0] * size.width}px ${photoOffset[1] * size.height}px` : '';
+    if (photoOffset.some(value => value !== 0)) {
+      const size = image.getBoundingClientRect();
+      image.style.translate = `${photoOffset[0] * size.width}px ${photoOffset[1] * size.height}px`;
+    } else image.style.translate = '';
     if (!state?.settings || !mode) { overlayView.render(null); return; }
     const rect = image.getBoundingClientRect();
     Object.assign(svg.style, {
@@ -563,14 +564,13 @@ export function createDevelopTools({
   function setMode(value: string) {
     finishGesture();
     const settings = get().settings;
-    const previousPreview = settings && previewSettings(settings);
+    const changedCropPreview = Boolean(mode) !== Boolean(value) && settings &&
+      (settings.constrain_crop || settings.crop.some((component, index) => component !== (index < 2 ? 0 : 1)));
     const wasCropping = mode === 'crop' || mode === 'straighten';
     const hadComparison = Boolean($('compare-mode').value);
     photoOffset = [0, 0];
     mode = value;
     angleAdjusting = false;
-    sections[0].open = Boolean(value);
-    sections[1].open = Boolean(value && value !== "crop" && value !== "straighten");
     $("crop-feedback").hidden = true;
     $("photo-tool").value = value;
     const selectedTool = !value ? '' : ['crop', 'straighten'].includes(value) ? 'crop' : 'brush';
@@ -579,12 +579,12 @@ export function createDevelopTools({
     reference = null;
     $("compare-mode").value = "";
     // Switching tools alone must not reopen a photo on a disconnected drive.
-    if (settings && (hadComparison || JSON.stringify(previousPreview) !== JSON.stringify(previewSettings(settings))
+    if (settings && (hadComparison || changedCropPreview
         || (!wasCropping && selectedTool === 'crop' && settings.angle !== 0))) {
       refresh();
     }
-    draw();
     selectionChanged();
+    if (!settings) draw();
   }
   $("photo-tool").onchange = (event) => setMode((event.target as HTMLInputElement).value);
   $("tool-done").onclick = () => setMode("");
@@ -1018,9 +1018,6 @@ export function createDevelopTools({
     showLevelGrid(value: boolean) {
       if (angleAdjusting === value) return;
       angleAdjusting = value;
-      draw();
-    },
-    update() {
       draw();
     },
   };

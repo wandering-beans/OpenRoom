@@ -117,8 +117,9 @@ extern "C" bool openroom_d3d_color(
     float* pixels, size_t pixelBytes, const void* parameters, size_t parameterBytes,
     const float* tone, size_t toneBytes, const float* curves, size_t curveBytes,
     const float* transfer, size_t transferBytes, const char* source, size_t sourceBytes,
-    unsigned char* rgba, unsigned* histogram) {
-    if (!pixels || !parameters || !tone || !curves || !transfer || !source
+    const float* previewInput, unsigned char* rgba, unsigned* histogram) {
+    const float* input = rgba ? previewInput : pixels;
+    if (!input || !parameters || !tone || !curves || !transfer || !source
         || parameterBytes != 31 * 16 || pixelBytes == 0 || pixelBytes % 16
         || pixelBytes > 64000000ULL * 16 || toneBytes % 4 || curveBytes % 4
         || toneBytes < 4 || toneBytes > 4097 * 4 || curveBytes < 4 * 4097 * 4
@@ -149,7 +150,7 @@ extern "C" bool openroom_d3d_color(
     ComPtr<ID3D11ShaderResourceView> toneView, curveView;
     if (!gpu.table(tone, toneBytes, toneBuffer, toneView)
         || !gpu.table(curves, curveBytes, curveBuffer, curveView)) return false;
-    gpu.context->UpdateSubresource(image.image.Get(), 0, nullptr, pixels, 0, 0);
+    gpu.context->UpdateSubresource(image.image.Get(), 0, nullptr, input, 0, 0);
     gpu.context->UpdateSubresource(gpu.parameters.Get(), 0, nullptr, parameters, 0, 0);
     ID3D11ShaderResourceView* views[] = {toneView.Get(), curveView.Get(), gpu.transferView.Get()};
     ID3D11Buffer* constants[] = {gpu.parameters.Get()};

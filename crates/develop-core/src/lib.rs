@@ -617,7 +617,7 @@ fn process(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Rgba32FImage> {
     process_with(use_gpu, working, settings, cancelled, |pixels, transform, settings| {
-        finish_color(pixels, transform, settings, use_gpu, cancelled)
+        finish_color(pixels.into_owned(), transform, settings, use_gpu, cancelled)
     })
 }
 
@@ -626,7 +626,7 @@ fn process_with<T>(
     mut working: Cow<'_, WorkingImage>,
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
-    finish: impl FnOnce(Rgba32FImage, &color::ColorTransform, &Settings) -> Result<T>,
+    finish: impl FnOnce(Cow<'_, Rgba32FImage>, &color::ColorTransform, &Settings) -> Result<T>,
 ) -> Result<T> {
     #[cfg(all(desktop_rtengine, feature = "rtengine"))]
     if rtengine::required(&working, settings) {
@@ -671,11 +671,12 @@ fn process_with<T>(
         Cow::Borrowed(working) => Cow::Borrowed(&working.pixels),
         Cow::Owned(working) => Cow::Owned(working.pixels),
     };
-    let mut pixels = spatial(pixels, &info, settings, cancelled)?.into_owned();
+    let mut pixels = spatial(pixels, &info, settings, cancelled)?;
     for mask in settings.masks.iter().filter(|mask| {
         mask.enabled && mask.amount > 0. && mask.adjustments.values().any(|value| *value != 0.)
     }) {
         ensure!(!cancelled(), "現像対象が変更されました。");
+        let pixels = pixels.to_mut();
         let local = mask.settings()?;
         let local_transform = masks::transform(&local);
         #[cfg(any(
@@ -684,7 +685,7 @@ fn process_with<T>(
             all(target_os = "linux", feature = "vulkan")
         ))]
         if use_gpu && !needs_detail(&local)
-            && local_transform.apply_gpu_mask(&mut pixels, &local, mask, settings.crop, aspect)
+            && local_transform.apply_gpu_mask(pixels, &local, mask, settings.crop, aspect)
         {
             continue;
         }
@@ -693,7 +694,7 @@ fn process_with<T>(
         } else {
             None
         };
-        let weights = mask.weights(&pixels, settings.crop, aspect);
+        let weights = mask.weights(pixels, settings.crop, aspect);
         let (width, height) = pixels.dimensions();
         pixels
             .as_mut()
@@ -783,11 +784,12 @@ fn finish_color(
             })?;
     }
     ensure!(!cancelled(), "現像対象が変更されました。");
-    if settings.constrain_crop {
+    if settings.constrain_crop && !pixels.as_raw().par_chunks_exact(4).all(|pixel| pixel[3] >= 0.999) {
         // Fit the existing aspect ratio inside each opaque rectangle, including skewed borders.
         let (width, height) = pixels.dimensions();
         let mut heights = vec![0u32; width as usize + 1];
         let mut best = (0u64, 0u32, 0u32, 0u32, 0u32);
+        let mut stack = Vec::with_capacity(width as usize + 1);
         for y in 0..height {
             ensure!(!cancelled(), "現像対象が変更されました。");
             for x in 0..width {
@@ -797,7 +799,7 @@ fn finish_color(
                     0
                 };
             }
-            let mut stack: Vec<usize> = Vec::new();
+            stack.clear();
             for x in 0..=width as usize {
                 while stack.last().is_some_and(|&last| heights[last] > heights[x]) {
                     let h = heights[stack.pop().unwrap()];
@@ -832,6 +834,7 @@ fn finish_color(
         ensure!(best.0 > 0, "変形後に有効な画像領域がありません");
         pixels = imageops::crop_imm(&pixels, best.1, best.2, best.3, best.4).to_image();
     }
+    ensure!(!cancelled(), "現像対象が変更されました。");
     Ok(pixels)
 }
 
@@ -861,19 +864,17 @@ fn render_working(
     Ok(RenderedImage { image, info })
 }
 fn finish_preview(
-    pixels: Rgba32FImage,
+    pixels: Cow<'_, Rgba32FImage>,
     transform: &color::ColorTransform,
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(RgbaImage, [Vec<u32>; 3])> {
     #[cfg(all(target_os = "windows", feature = "direct3d"))]
-    let mut pixels = pixels;
-    #[cfg(all(target_os = "windows", feature = "direct3d"))]
-    if !settings.constrain_crop && let Some(frame) = transform.gpu_preview(&mut pixels, settings) {
+    if !settings.constrain_crop && let Some(frame) = transform.gpu_preview(&pixels, settings) {
         ensure!(!cancelled(), "現像対象が変更されました。");
         return Ok(frame);
     }
-    let processed = finish_color(pixels, transform, settings, true, cancelled)?;
+    let processed = finish_color(pixels.into_owned(), transform, settings, true, cancelled)?;
     let _stage = timing::start("preview-quantize-histogram");
     let image = preview_pixels(&processed);
     let bins = histogram(&image);

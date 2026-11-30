@@ -5,6 +5,7 @@ use advanced_explorer_develop::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -47,6 +48,14 @@ enum Response {
     Rendered(RenderedImage, Box<BaseInfo>),
 }
 type Frame = Result<Response>;
+
+fn sample_bytes(samples: &[f32]) -> Cow<'_, [u8]> {
+    #[cfg(target_endian = "little")]
+    { Cow::Borrowed(image::EncodableLayout::as_bytes(samples)) }
+    #[cfg(target_endian = "big")]
+    { Cow::Owned(samples.iter().flat_map(|sample| sample.to_le_bytes()).collect()) }
+}
+
 struct Worker {
     child: Child,
     input: WorkerInput,
@@ -216,14 +225,9 @@ impl Worker {
             self.loaded.as_ref() != Some(&key) && working.info.source_kind != "raw-rtengine-linear"
         }) {
             request.base = Some(working.info.clone());
-            working
-                .pixels
-                .as_raw()
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>()
+            sample_bytes(working.pixels.as_raw())
         } else {
-            Vec::new()
+            Cow::Borrowed(&[][..])
         };
         request.bytes = pixels.len();
         let started = std::time::Instant::now();
@@ -232,10 +236,10 @@ impl Worker {
         #[cfg(target_os = "windows")]
         {
             ensure!(!cancelled(), "現像対象が変更されました。");
-            self.input.send(header, pixels)?;
+            self.input.send(header, pixels.into_owned())?;
         }
         #[cfg(unix)]
-        for mut bytes in [header.as_slice(), pixels.as_slice()] {
+        for mut bytes in [header.as_slice(), pixels.as_ref()] {
             while !bytes.is_empty() {
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 ensure!(
@@ -689,10 +693,7 @@ pub fn run(import: bool) -> Result<()> {
                     },
                 )?;
                 output.write_all(b"\n")?;
-                for chunk in base.pixels.as_raw().chunks(4096) {
-                    let bytes: Vec<u8> = chunk.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    output.write_all(&bytes)?;
-                }
+                output.write_all(&sample_bytes(base.pixels.as_raw()))?;
                 output.flush()?;
                 continue;
             }

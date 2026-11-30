@@ -12,6 +12,12 @@ struct MaskParameters {
     target: [f32; 4],
 }
 
+enum Frame<'a> {
+    InPlace(&'a mut Rgba32FImage),
+    #[cfg(target_os = "windows")]
+    Preview(&'a Rgba32FImage, &'a mut image::RgbaImage, &'a mut [[u32; 256]; 3]),
+}
+
 #[repr(C, align(16))]
 struct Parameters {
     dimensions_flags: [u32; 4],
@@ -44,6 +50,7 @@ unsafe extern "C" {
         transfer_bytes: usize,
         source: *const u8,
         source_bytes: usize,
+        #[cfg(target_os = "windows")] preview_input: *const f32,
         #[cfg(target_os = "windows")] rgba: *mut u8,
         #[cfg(target_os = "windows")] histogram: *mut u32,
         #[cfg(target_os = "linux")] allow_test_cpu_device: bool,
@@ -56,11 +63,11 @@ fn padded(v: [f32; 3]) -> [f32; 4] {
 impl ColorTransform {
     pub(crate) fn apply_gpu(&self, pixels: &mut Rgba32FImage, settings: &Settings) -> bool {
         let _stage = crate::timing::start("gpu-color-float");
-        self.apply_gpu_color(pixels, settings, 0, MaskParameters::default(), None)
+        self.apply_gpu_color(Frame::InPlace(pixels), settings, 0, MaskParameters::default())
     }
 
     #[cfg(target_os = "windows")]
-    pub(crate) fn gpu_preview(&self, pixels: &mut Rgba32FImage, settings: &Settings)
+    pub(crate) fn gpu_preview(&self, pixels: &Rgba32FImage, settings: &Settings)
         -> Option<(image::RgbaImage, [Vec<u32>; 3])> {
         let (width, height) = pixels.dimensions();
         if u64::from(width) * u64::from(height) > 64_000_000 || !self.gpu_supported(pixels)
@@ -68,7 +75,7 @@ impl ColorTransform {
         let _stage = crate::timing::start("gpu-packed-preview");
         let mut image = image::RgbaImage::new(width, height);
         let mut histogram = [[0u32; 256]; 3];
-        self.apply_gpu_color(pixels, settings, 0, MaskParameters::default(), Some((image.as_mut(), &mut histogram)))
+        self.apply_gpu_color(Frame::Preview(pixels, &mut image, &mut histogram), settings, 0, MaskParameters::default())
             .then(|| (image, histogram.map(Vec::from)))
     }
 
@@ -105,17 +112,21 @@ impl ColorTransform {
             controls: [aspect, shape.feather, shape.opacity, mask.amount],
             target,
         };
-        self.apply_gpu_color(pixels, settings, flags, mask, None)
+        self.apply_gpu_color(Frame::InPlace(pixels), settings, flags, mask)
     }
 
     fn apply_gpu_color(
         &self,
-        pixels: &mut Rgba32FImage,
+        frame: Frame<'_>,
         settings: &Settings,
         mask_flags: u32,
         mask: MaskParameters,
-        _preview: Option<(&mut [u8], &mut [[u32; 256]; 3])>,
     ) -> bool {
+        let pixels = match &frame {
+            Frame::InPlace(image) => &**image,
+            #[cfg(target_os = "windows")]
+            Frame::Preview(image, ..) => *image,
+        };
         if !self.gpu_supported(pixels) {
             return false;
         }
@@ -225,17 +236,25 @@ impl ColorTransform {
         #[cfg(target_os = "linux")]
         let allow_test_cpu_device =
             cfg!(test) && std::env::var("OPENROOM_TEST_VULKAN_CPU").as_deref() == Ok("1");
-        // SAFETY: the bridge is synchronous, validates allocation sizes, and commits only a completed
-        // command. The mutable pixel slice is exclusive; every other pointer lives through the call.
+        let pixel_bytes = pixels.len() * 4;
         #[cfg(target_os = "windows")]
-        let (rgba, histogram) = _preview.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |(rgba, bins)| {
-            assert_eq!(rgba.len(), pixels.len());
-            (rgba.as_mut_ptr(), bins.as_mut_ptr().cast::<u32>())
-        });
+        let (in_place, preview_input, rgba, histogram) = match frame {
+            Frame::InPlace(image) => (image.as_mut_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()),
+            Frame::Preview(input, output, bins) => {
+                assert_eq!(output.dimensions(), input.dimensions());
+                (std::ptr::null_mut(), input.as_ptr(), output.as_mut_ptr(), bins.as_mut_ptr().cast::<u32>())
+            }
+        };
+        #[cfg(not(target_os = "windows"))]
+        let Frame::InPlace(in_place) = frame;
+        #[cfg(not(target_os = "windows"))]
+        let in_place = in_place.as_mut_ptr();
+        // SAFETY: the bridge is synchronous. Packed output has independent storage, and only
+        // the in-place path receives a writable float buffer.
         unsafe {
             openroom_gpu_color(
-                pixels.as_mut_ptr(),
-                pixels.len() * 4,
+                in_place,
+                pixel_bytes,
                 &params,
                 std::mem::size_of::<Parameters>(),
                 tone.as_ptr(),
@@ -246,6 +265,8 @@ impl ColorTransform {
                 transfer.len() * 4,
                 shader.as_ptr(),
                 shader.len(),
+                #[cfg(target_os = "windows")]
+                preview_input,
                 #[cfg(target_os = "windows")]
                 rgba,
                 #[cfg(target_os = "windows")]
@@ -272,16 +293,18 @@ mod tests {
     #[ignore = "requires a Direct3D device"]
     fn packed_preview_matches_float_readback_and_cpu_histogram() {
         use image::{Rgba, Rgba32FImage};
-        let mut input = Rgba32FImage::from_fn(1021, 683, |x,y| Rgba([
+        let input = Rgba32FImage::from_fn(1021, 683, |x,y| Rgba([
             x as f32 / 577. - 0.2, y as f32 / 549., ((x + y) % 256) as f32 / 255.,
             match x % 5 { 0 => 0., 1 => 0.5 / 255., 2 => f32::from_bits((0.5f32 / 255.).to_bits() - 1), 3 => 0.5, _ => 1. }
         ]));
+        let original = input.clone();
         for settings in [Settings::default(), Settings {contrast: 18., saturation: 22., ..Default::default()}] {
             let transform = ColorTransform::new(&settings);
             let mut reference = input.clone();
             assert!(transform.apply_gpu(&mut reference, &settings));
             let reference = crate::preview_pixels(&reference);
-            let (packed, bins) = transform.gpu_preview(&mut input, &settings).expect("GPU packing");
+            let (packed, bins) = transform.gpu_preview(&input, &settings).expect("GPU packing");
+            assert!(input.as_raw() == original.as_raw(), "the cached linear pixels must stay reusable");
             assert!(reference.as_raw() == packed.as_raw());
             assert_eq!(crate::histogram(&reference), bins);
         }
@@ -289,7 +312,7 @@ mod tests {
         let mut large = Rgba32FImage::from_pixel(4096, 4096, Rgba([0.2, 0.3, 0.4, 1.]));
         large.put_pixel(4095, 4095, Rgba([0.; 4]));
         let settings = Settings::default();
-        let (packed, bins) = ColorTransform::new(&settings).gpu_preview(&mut large, &settings).unwrap();
+        let (packed, bins) = ColorTransform::new(&settings).gpu_preview(&large, &settings).unwrap();
         assert_eq!(packed.get_pixel(4094, 4095), packed.get_pixel(0, 0));
         assert_eq!(packed.get_pixel(4095, 4095)[3], 0);
         for (channel, counts) in bins.iter().enumerate() {

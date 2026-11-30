@@ -14,7 +14,7 @@ import subprocess
 def worker(binary):
     process = subprocess.Popen(
         [str(binary.resolve()), '--rtengine-resident'], stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         env={**os.environ, 'OMP_NUM_THREADS': '4', 'OMP_MAX_ACTIVE_LEVELS': '1'},
     )
     try:
@@ -47,7 +47,7 @@ def render(process, source, bound, settings):
         timer.cancel()
         timer.join()
         if timed_out.is_set():
-            raise TimeoutError('Resident preview exceeded 120 seconds')
+            raise TimeoutError(f'Resident preview exceeded 120 seconds: {source.suffix}, bound={bound}, {settings}')
 
 
 def main():

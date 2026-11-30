@@ -14,9 +14,14 @@ export function AdjustmentSlider(props: Props) {
   const rangeKeys = useRef(new Set<string>());
   const adjustmentKeys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
   const [state, setState] = useState(props.state);
+  const shown = useRef(state);
   const [text, setText] = useState(String(state.value));
   useImperativeHandle(props.ref, () => ({ sync() {
-    const next = props.state(); setState(next);
+    const next = props.state(), last = shown.current;
+    if (next.value !== last.value || next.disabled !== last.disabled || next.hidden !== last.hidden || next.track !== last.track) {
+      shown.current = next;
+      setState(next);
+    }
     if (document.activeElement !== number.current) setText(props.angle ? next.value.toFixed(2) : String(next.value));
   } }), []);
   useEffect(() => {
