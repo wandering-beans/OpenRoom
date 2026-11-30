@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import threading
 import subprocess
+import sys
 
 
 @contextmanager
@@ -28,7 +29,14 @@ def render(process, source, bound, settings):
     timed_out = threading.Event()
     def timeout():
         timed_out.set()
-        process.kill()
+        try:
+            if debugger := os.environ.get('OPENROOM_TEST_DEBUGGER'):
+                subprocess.run([debugger, '-pv', '-p', str(process.pid), '-c', '~* k 12; q'],
+                               stdin=subprocess.DEVNULL, stdout=sys.stderr, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f'Could not capture worker stacks: {error}', file=sys.stderr)
+        finally:
+            process.kill()
     timer = threading.Timer(120, timeout)
     timer.start()
     try:
@@ -47,6 +55,10 @@ def render(process, source, bound, settings):
         timer.cancel()
         timer.join()
         if timed_out.is_set():
+            if directory := os.environ.get('AE_PREVIEW_TIMINGS'):
+                trace = Path(directory) / f'{process.pid}.csv'
+                if trace.is_file():
+                    print('Last completed worker stages:', *trace.read_text().splitlines()[-24:], file=sys.stderr)
             raise TimeoutError(f'Resident preview exceeded 120 seconds: {source.suffix}, bound={bound}, {settings}')
 
 
