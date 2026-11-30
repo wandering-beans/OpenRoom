@@ -129,14 +129,9 @@ jobs:
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
           & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install 'libheif[aom]:x64-windows-static-md'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Compile Direct3D color shader without requiring a GPU
-        run: |
           $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $fxc) { throw 'Windows SDK shader compiler is missing' }
-          # Compile the same in-memory source used by the Direct3D runtime.
-          Get-Content -LiteralPath crates/develop-core/native/mask_weight.h,crates/develop-core/native/color.hlsl | Set-Content -Encoding utf8NoBOM "$env:RUNNER_TEMP/color.hlsl"
-          & $fxc.FullName /T cs_5_0 /E correct_color /Gis /O3 /Fo "$env:RUNNER_TEMP/color.cso" "$env:RUNNER_TEMP/color.hlsl"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "FXC=$($fxc.FullName)" >> $env:GITHUB_ENV
       - run: python scripts/test-build-rtengine.py
       - run: cargo test --manifest-path crates/rtengine/Cargo.toml --locked
       - run: python scripts/test-rtengine-contract.py .tools/rtengine/build-windows-x86_64/openroom_rtengine.dll

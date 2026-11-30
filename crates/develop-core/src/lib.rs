@@ -612,21 +612,34 @@ fn spatial<'a>(
 
 fn process(
     use_gpu: bool,
-    mut working: Cow<'_, WorkingImage>,
+    working: Cow<'_, WorkingImage>,
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Rgba32FImage> {
+    process_with(use_gpu, working, settings, cancelled, |pixels, transform, settings| {
+        finish_color(pixels, transform, settings, use_gpu, cancelled)
+    })
+}
+
+fn process_with<T>(
+    use_gpu: bool,
+    mut working: Cow<'_, WorkingImage>,
+    settings: &Settings,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    finish: impl FnOnce(Rgba32FImage, &color::ColorTransform, &Settings) -> Result<T>,
+) -> Result<T> {
     #[cfg(all(desktop_rtengine, feature = "rtengine"))]
     if rtengine::required(&working, settings) {
         settings.validate()?;
         ensure!(!cancelled(), "現像対象が変更されました。");
         let base = rtengine::render(&working, settings)?;
         ensure!(!cancelled(), "現像対象が変更されました。");
-        return process(
+        return process_with(
             use_gpu,
             Cow::Owned(base),
             &rtengine::remaining(settings, working.info.raw.is_some()),
             cancelled,
+            finish,
         );
     }
     let raw_transform = working
@@ -724,6 +737,16 @@ fn process(
         color::ColorTransform::new(settings)
     }
     .with_camera_saturation(info.camera_saturation.unwrap_or(1.));
+    finish(pixels, &transform, settings)
+}
+
+fn finish_color(
+    mut pixels: Rgba32FImage,
+    transform: &color::ColorTransform,
+    settings: &Settings,
+    use_gpu: bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Rgba32FImage> {
     let (width, height) = pixels.dimensions();
     #[cfg(any(
         all(target_os = "macos", feature = "metal"),
@@ -824,9 +847,9 @@ fn render_working(
     working: Cow<'_, WorkingImage>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RenderedImage> {
     let start = Instant::now();
-    let processed = process(true, working, settings, cancelled)?;
-    let image = preview_pixels(&processed);
-    let histogram = histogram(&image);
+    let (image, histogram) = process_with(true, working, settings, cancelled, |pixels, transform, settings| {
+        finish_preview(pixels, transform, settings, cancelled)
+    })?;
     let info = RenderInfo {
         width: image.width(),
         height: image.height(),
@@ -836,6 +859,25 @@ fn render_working(
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.,
     };
     Ok(RenderedImage { image, info })
+}
+fn finish_preview(
+    pixels: Rgba32FImage,
+    transform: &color::ColorTransform,
+    settings: &Settings,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(RgbaImage, [Vec<u32>; 3])> {
+    #[cfg(all(target_os = "windows", feature = "direct3d"))]
+    let mut pixels = pixels;
+    #[cfg(all(target_os = "windows", feature = "direct3d"))]
+    if !settings.constrain_crop && let Some(frame) = transform.gpu_preview(&mut pixels, settings) {
+        ensure!(!cancelled(), "現像対象が変更されました。");
+        return Ok(frame);
+    }
+    let processed = finish_color(pixels, transform, settings, true, cancelled)?;
+    let _stage = timing::start("preview-quantize-histogram");
+    let image = preview_pixels(&processed);
+    let bins = histogram(&image);
+    Ok((image, bins))
 }
 fn preview_pixels(processed: &Rgba32FImage) -> RgbaImage {
     let mut image = RgbaImage::new(processed.width(), processed.height());

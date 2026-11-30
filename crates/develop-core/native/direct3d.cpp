@@ -8,6 +8,10 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#ifdef OPENROOM_PRECOMPILED_D3D
+#include "correct_color.h"
+#include "pack_preview.h"
+#endif
 
 using Microsoft::WRL::ComPtr;
 namespace {
@@ -22,13 +26,29 @@ struct ColorGPU {
     ComPtr<IDXGIDevice2> completion;
     HANDLE completed = nullptr;
     ~ColorGPU() { if (completed) CloseHandle(completed); }
-    ComPtr<ID3D11ComputeShader> shader;
+    ComPtr<ID3D11ComputeShader> shader, pack;
     ComPtr<ID3D11Buffer> transfer, parameters;
     ComPtr<ID3D11ShaderResourceView> transferView;
-    ImageBuffers preview;
+    ImageBuffers preview, packed;
     bool attempted = false;
     std::mutex mutex;
 
+    bool createShader(bool previewOutput, const char* source, size_t length, ID3D11ComputeShader** output) {
+#ifdef OPENROOM_PRECOMPILED_D3D
+        const BYTE* code = previewOutput ? pack_preview : correct_color;
+        const size_t bytes = previewOutput ? sizeof(pack_preview) : sizeof(correct_color);
+        return SUCCEEDED(device->CreateComputeShader(code, bytes, nullptr, output));
+#else
+        ComPtr<ID3DBlob> code, error;
+        const char* entry = previewOutput ? "pack_preview" : "correct_color";
+        if (FAILED(D3DCompile(source, length, "OpenRoom color.hlsl", nullptr, nullptr, entry, "cs_5_0",
+                              D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &error))) {
+            if (error) std::fprintf(stderr, "OpenRoom Direct3D shader: %s\n", static_cast<const char*>(error->GetBufferPointer()));
+            return false;
+        }
+        return SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, output));
+#endif
+    }
     bool table(const float* data, size_t bytes, ComPtr<ID3D11Buffer>& buffer,
                ComPtr<ID3D11ShaderResourceView>& view) {
         D3D11_BUFFER_DESC desc = {};
@@ -63,22 +83,15 @@ struct ColorGPU {
         if (!device || FAILED(device.As(&completion))) return false;
         completed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!completed) return false;
-        ComPtr<ID3DBlob> bytecode, errors;
-        if (FAILED(D3DCompile(source, length, "OpenRoom color.hlsl", nullptr, nullptr, "correct_color", "cs_5_0",
-                             D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytecode, &errors))) {
-            if (errors) std::fprintf(stderr, "OpenRoom Direct3D shader: %s\n",
-                                    static_cast<const char*>(errors->GetBufferPointer()));
-            return false;
-        }
         if (!table(tables, tableBytes, transfer, transferView)) return false;
         D3D11_BUFFER_DESC desc = {};
         desc.ByteWidth = 31 * 16;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         if (FAILED(device->CreateBuffer(&desc, nullptr, &parameters))) return false;
-        return SUCCEEDED(device->CreateComputeShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, &shader));
+        return createShader(false, source, length, &shader);
     }
-    bool allocate(ImageBuffers& buffers, UINT bytes) {
+    bool allocate(ImageBuffers& buffers, UINT bytes, UINT stride = 4 * sizeof(float)) {
         if (buffers.bytes == bytes) return true;
         buffers = {};
         D3D11_BUFFER_DESC desc = {};
@@ -86,7 +99,7 @@ struct ColorGPU {
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
         desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
-        desc.StructureByteStride = 4 * sizeof(float);
+        desc.StructureByteStride = stride;
         if (FAILED(device->CreateBuffer(&desc, nullptr, &buffers.image))
             || FAILED(device->CreateUnorderedAccessView(buffers.image.Get(), nullptr, &buffers.view))) return false;
         desc.Usage = D3D11_USAGE_STAGING;
@@ -103,13 +116,14 @@ struct ColorGPU {
 extern "C" bool openroom_d3d_color(
     float* pixels, size_t pixelBytes, const void* parameters, size_t parameterBytes,
     const float* tone, size_t toneBytes, const float* curves, size_t curveBytes,
-    const float* transfer, size_t transferBytes, const char* source, size_t sourceBytes) {
+    const float* transfer, size_t transferBytes, const char* source, size_t sourceBytes,
+    unsigned char* rgba, unsigned* histogram) {
     if (!pixels || !parameters || !tone || !curves || !transfer || !source
         || parameterBytes != 31 * 16 || pixelBytes == 0 || pixelBytes % 16
         || pixelBytes > 64000000ULL * 16 || toneBytes % 4 || curveBytes % 4
         || toneBytes < 4 || toneBytes > 4097 * 4 || curveBytes < 4 * 4097 * 4
         || curveBytes > 8 * 4097 * 4 || transferBytes != (4097 + 3 * 65537) * 4
-        || sourceBytes == 0) return false;
+        || sourceBytes == 0 || (rgba == nullptr) != (histogram == nullptr)) return false;
     UINT dimensions[4];
     std::memcpy(dimensions, parameters, sizeof(dimensions));
     if (dimensions[0] == 0 || dimensions[1] == 0
@@ -122,6 +136,13 @@ extern "C" bool openroom_d3d_color(
     // Retain only display-sized buffers; exports must release their large allocations.
     ImageBuffers full;
     ImageBuffers& image = pixelBytes <= 32 * 1024 * 1024 ? gpu.preview : full;
+    const UINT packedBytes = static_cast<UINT>(pixelBytes / 4);
+    constexpr UINT histogramBytes = 768 * sizeof(UINT);
+    if (rgba) {
+        if (std::max(dimensions[0], dimensions[1]) > 1600) return false;
+        if (!gpu.pack && !gpu.createShader(true, source, sourceBytes, &gpu.pack)) return false;
+        if (!gpu.allocate(gpu.packed, packedBytes + histogramBytes, sizeof(UINT))) return false;
+    }
     if (!gpu.allocate(image, static_cast<UINT>(pixelBytes))) return false;
     ComPtr<ID3D11Buffer> toneBuffer, curveBuffer;
     ComPtr<ID3D11ShaderResourceView> toneView, curveView;
@@ -138,12 +159,22 @@ extern "C" bool openroom_d3d_color(
     gpu.context->CSSetUnorderedAccessViews(0, 1, output, nullptr);
     const UINT groups = static_cast<UINT>((pixelBytes / 16 + 255) / 256);
     gpu.context->Dispatch(std::min(groups, 65535u), (groups + 65534) / 65535, 1);
+    if (rgba) {
+        const UINT zeros[768] = {};
+        const D3D11_BOX tail = {packedBytes, 0, 0, packedBytes + histogramBytes, 1, 1};
+        gpu.context->UpdateSubresource(gpu.packed.image.Get(), 0, &tail, zeros, 0, 0);
+        ID3D11UnorderedAccessView* packedView = gpu.packed.view.Get();
+        gpu.context->CSSetUnorderedAccessViews(1, 1, &packedView, nullptr);
+        gpu.context->CSSetShader(gpu.pack.Get(), nullptr, 0);
+        gpu.context->Dispatch(groups, 1, 1);
+    }
     // Unbind transient resources so the context does not retain full-resolution buffers.
-    ID3D11UnorderedAccessView* emptyOutput[] = {nullptr};
+    ID3D11UnorderedAccessView* emptyOutput[] = {nullptr, nullptr};
     ID3D11ShaderResourceView* emptyViews[] = {nullptr, nullptr, nullptr};
-    gpu.context->CSSetUnorderedAccessViews(0, 1, emptyOutput, nullptr);
+    gpu.context->CSSetUnorderedAccessViews(0, 2, emptyOutput, nullptr);
     gpu.context->CSSetShaderResources(0, 3, emptyViews);
-    gpu.context->CopyResource(image.readback.Get(), image.image.Get());
+    auto& resultBuffer = rgba ? gpu.packed : image;
+    gpu.context->CopyResource(resultBuffer.readback.Get(), resultBuffer.image.Get());
     // Driver completion events avoid timer-granularity delays and CPU polling.
     HRESULT result = gpu.completion->EnqueueSetEvent(gpu.completed);
     if (SUCCEEDED(result) && WaitForSingleObject(gpu.completed, 5000) != WAIT_OBJECT_0)
@@ -151,7 +182,7 @@ extern "C" bool openroom_d3d_color(
     if (SUCCEEDED(result)) result = gpu.device->GetDeviceRemovedReason();
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (SUCCEEDED(result))
-        result = gpu.context->Map(image.readback.Get(), 0, D3D11_MAP_READ,
+        result = gpu.context->Map(resultBuffer.readback.Get(), 0, D3D11_MAP_READ,
                                    0, &mapped);
     if (FAILED(result)) {
         std::fprintf(stderr, "OpenRoom Direct3D readback failed: 0x%08lx; using CPU\n", static_cast<unsigned long>(result));
@@ -159,9 +190,16 @@ extern "C" bool openroom_d3d_color(
         gpu.shader.Reset();
         gpu.context->ClearState();
         gpu.preview = {};
+        gpu.packed = {};
         return false;
     }
-    std::memcpy(pixels, mapped.pData, pixelBytes);
-    gpu.context->Unmap(image.readback.Get(), 0);
+    if (rgba) {
+        const auto bytes = static_cast<const unsigned char*>(mapped.pData);
+        std::memcpy(rgba, bytes, packedBytes);
+        std::memcpy(histogram, bytes + packedBytes, histogramBytes);
+    } else {
+        std::memcpy(pixels, mapped.pData, pixelBytes);
+    }
+    gpu.context->Unmap(resultBuffer.readback.Get(), 0);
     return true;
 }

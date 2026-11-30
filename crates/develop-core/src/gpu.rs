@@ -44,6 +44,8 @@ unsafe extern "C" {
         transfer_bytes: usize,
         source: *const u8,
         source_bytes: usize,
+        #[cfg(target_os = "windows")] rgba: *mut u8,
+        #[cfg(target_os = "windows")] histogram: *mut u32,
         #[cfg(target_os = "linux")] allow_test_cpu_device: bool,
     ) -> bool;
 }
@@ -53,7 +55,21 @@ fn padded(v: [f32; 3]) -> [f32; 4] {
 
 impl ColorTransform {
     pub(crate) fn apply_gpu(&self, pixels: &mut Rgba32FImage, settings: &Settings) -> bool {
-        self.apply_gpu_color(pixels, settings, 0, MaskParameters::default())
+        let _stage = crate::timing::start("gpu-color-float");
+        self.apply_gpu_color(pixels, settings, 0, MaskParameters::default(), None)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn gpu_preview(&self, pixels: &mut Rgba32FImage, settings: &Settings)
+        -> Option<(image::RgbaImage, [Vec<u32>; 3])> {
+        let (width, height) = pixels.dimensions();
+        if width.max(height) > 1600 || !self.gpu_supported(pixels)
+            || std::env::var_os("AE_BENCH_FLOAT_PREVIEW").is_some() { return None; }
+        let _stage = crate::timing::start("gpu-packed-preview");
+        let mut image = image::RgbaImage::new(width, height);
+        let mut histogram = [[0u32; 256]; 3];
+        self.apply_gpu_color(pixels, settings, 0, MaskParameters::default(), Some((image.as_mut(), &mut histogram)))
+            .then(|| (image, histogram.map(Vec::from)))
     }
 
     pub(crate) fn apply_gpu_mask(
@@ -89,7 +105,7 @@ impl ColorTransform {
             controls: [aspect, shape.feather, shape.opacity, mask.amount],
             target,
         };
-        self.apply_gpu_color(pixels, settings, flags, mask)
+        self.apply_gpu_color(pixels, settings, flags, mask, None)
     }
 
     fn apply_gpu_color(
@@ -98,14 +114,9 @@ impl ColorTransform {
         settings: &Settings,
         mask_flags: u32,
         mask: MaskParameters,
+        _preview: Option<(&mut [u8], &mut [[u32; 256]; 3])>,
     ) -> bool {
-        // Small drag previews are already faster on CPU than a GPU submission and readback.
-        // Legacy sensor calibration remains on CPU until it has a verified GPU implementation.
-        static DISABLED: OnceLock<bool> = OnceLock::new();
-        if pixels.len() / 4 < 512 * 512
-            || self.raw.is_some()
-            || *DISABLED.get_or_init(|| std::env::var("OPENROOM_DISABLE_GPU").as_deref() == Ok("1"))
-        {
+        if !self.gpu_supported(pixels) {
             return false;
         }
         let flags = mask_flags
@@ -205,7 +216,9 @@ impl ColorTransform {
         let shader = concat!(
             include_str!("../native/mask_weight.h"),
             "\n",
-            include_str!("../native/color.hlsl")
+            include_str!("../native/color.hlsl"),
+            "\n",
+            include_str!("../native/preview.hlsl")
         );
         #[cfg(target_os = "linux")]
         let shader = include_bytes!(concat!(env!("OUT_DIR"), "/color.spv"));
@@ -214,6 +227,11 @@ impl ColorTransform {
             cfg!(test) && std::env::var("OPENROOM_TEST_VULKAN_CPU").as_deref() == Ok("1");
         // SAFETY: the bridge is synchronous, validates allocation sizes, and commits only a completed
         // command. The mutable pixel slice is exclusive; every other pointer lives through the call.
+        #[cfg(target_os = "windows")]
+        let (rgba, histogram) = _preview.map_or((std::ptr::null_mut(), std::ptr::null_mut()), |(rgba, bins)| {
+            assert_eq!(rgba.len(), pixels.len());
+            (rgba.as_mut_ptr(), bins.as_mut_ptr().cast::<u32>())
+        });
         unsafe {
             openroom_gpu_color(
                 pixels.as_mut_ptr(),
@@ -228,16 +246,46 @@ impl ColorTransform {
                 transfer.len() * 4,
                 shader.as_ptr(),
                 shader.len(),
+                #[cfg(target_os = "windows")]
+                rgba,
+                #[cfg(target_os = "windows")]
+                histogram,
                 #[cfg(target_os = "linux")]
                 allow_test_cpu_device,
             )
         }
+    }
+
+    fn gpu_supported(&self, pixels: &Rgba32FImage) -> bool {
+        // Small previews are cheaper on CPU. Legacy sensor calibration also uses the CPU path.
+        static DISABLED: OnceLock<bool> = OnceLock::new();
+        pixels.len() / 4 >= 512 * 512 && self.raw.is_none()
+            && !*DISABLED.get_or_init(|| std::env::var("OPENROOM_DISABLE_GPU").as_deref() == Ok("1"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires a Direct3D device"]
+    fn packed_preview_matches_float_readback_and_cpu_histogram() {
+        use image::{Rgba, Rgba32FImage};
+        let mut input = Rgba32FImage::from_fn(1021, 683, |x,y| Rgba([
+            x as f32 / 577. - 0.2, y as f32 / 549., ((x + y) % 256) as f32 / 255.,
+            match x % 5 { 0 => 0., 1 => 0.5 / 255., 2 => f32::from_bits((0.5f32 / 255.).to_bits() - 1), 3 => 0.5, _ => 1. }
+        ]));
+        for settings in [Settings::default(), Settings {contrast: 18., saturation: 22., ..Default::default()}] {
+            let transform = ColorTransform::new(&settings);
+            let mut reference = input.clone();
+            assert!(transform.apply_gpu(&mut reference, &settings));
+            let reference = crate::preview_pixels(&reference);
+            let (packed, bins) = transform.gpu_preview(&mut input, &settings).expect("GPU packing");
+            assert!(reference.as_raw() == packed.as_raw());
+            assert_eq!(crate::histogram(&reference), bins);
+        }
+    }
     use image::Rgba;
     use rayon::prelude::*;
     use std::time::Instant;

@@ -1,3 +1,30 @@
+use std::{env, path::PathBuf, process::Command};
+
+// Use the Windows SDK compiler when available. Cross builds without it retain runtime compilation.
+fn precompile_direct3d(build: &mut cc::Build) {
+    println!("cargo:rerun-if-env-changed=FXC");
+    println!("cargo:rerun-if-changed=native/color.hlsl");
+    println!("cargo:rerun-if-changed=native/preview.hlsl");
+    let compiler = env::var_os("FXC").map(PathBuf::from).or_else(|| {
+        let bin = PathBuf::from(env::var_os("ProgramFiles(x86)")?).join("Windows Kits/10/bin");
+        let mut versions: Vec<_> = bin.read_dir().ok()?.flatten().map(|entry| entry.path()).collect();
+        versions.sort();
+        versions.into_iter().rev().map(|dir| dir.join("x64/fxc.exe")).find(|file| file.is_file())
+    });
+    let Some(compiler) = compiler else { return };
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let source = out.join("direct3d-preview.hlsl");
+    std::fs::write(&source, concat!(include_str!("native/mask_weight.h"), "\n",
+        include_str!("native/color.hlsl"), "\n", include_str!("native/preview.hlsl"))).unwrap();
+    for entry in ["correct_color", "pack_preview"] {
+        let status = Command::new(&compiler).args(["/nologo", "/Gis", "/O3", "/T", "cs_5_0", "/E", entry,
+                "/Vn", entry, "/Fh"]).arg(out.join(format!("{entry}.h"))).arg(&source)
+            .status().expect("Run Windows SDK HLSL compiler");
+        assert!(status.success(), "Could not compile {entry}");
+    }
+    build.include(out).define("OPENROOM_PRECOMPILED_D3D", None);
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=native/mask_weight.h");
     println!("cargo:rerun-if-changed=../../native/rtengine/lensfun/sha256.txt");
@@ -34,7 +61,9 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var_os("CARGO_FEATURE_DIRECT3D").is_some()
     {
-        cc::Build::new()
+        let mut build = cc::Build::new();
+        precompile_direct3d(&mut build);
+        build
             .cpp(true)
             .file("native/direct3d.cpp")
             .std("c++17")

@@ -117,6 +117,7 @@ fn native(
         });
     }
     let cached = cached.as_mut().unwrap();
+    let _render = crate::timing::start("native-render");
     let rendered = cached.session.render(adjustments)?;
     cached.source_edge = rendered.source_width.max(rendered.source_height);
     if cached.key.3 >= cached.source_edge {
