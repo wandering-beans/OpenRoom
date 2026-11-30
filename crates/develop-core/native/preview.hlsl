@@ -10,12 +10,13 @@ uint preview_byte(float value) {
 [numthreads(256, 1, 1)]
 void pack_preview(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
     uint count = p.dimensions_flags.x * p.dimensions_flags.y;
+    uint index = thread.x + thread.y * (65535u * 256u);
     bins[lane] = bins[256 + lane] = bins[512 + lane] = 0;
     GroupMemoryBarrierWithGroupSync();
-    if (thread.x < count) {
-        float4 v = pixels[thread.x];
+    if (index < count) {
+        float4 v = pixels[index];
         uint4 q = uint4(preview_byte(v.r), preview_byte(v.g), preview_byte(v.b), preview_byte(v.a));
-        preview[thread.x] = q.r | (q.g << 8) | (q.b << 16) | (q.a << 24);
+        preview[index] = q.r | (q.g << 8) | (q.b << 16) | (q.a << 24);
         if (q.a != 0) {
             InterlockedAdd(bins[q.r], 1);
             InterlockedAdd(bins[256 + q.g], 1);

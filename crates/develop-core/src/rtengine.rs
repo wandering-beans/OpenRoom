@@ -158,7 +158,7 @@ impl RawPreviewStage {
         cached: &mut Option<Self>, source: &Path, bound: u32, settings: &Settings, gain: Option<f32>,
     ) -> Result<(crate::RenderedImage, BaseInfo)> {
         let start = std::time::Instant::now();
-        ensure!(matches!(bound, 384 | 1600), "Invalid RAW preview size");
+        ensure!(matches!(bound, 0 | 384 | 1600), "Invalid RAW preview size");
         settings.validate()?;
         let metadata = source.metadata()?;
         let key = (source.to_owned(), metadata.len(), metadata.modified()?, bound);
@@ -395,7 +395,7 @@ mod tests {
     #[ignore = "requires AE_PREVIEW_PHOTO pointing to a supported RAW"]
     fn cold_and_reused_raw_stages_match_the_edit_pipeline() {
         let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
-        for bound in [384, 1600] {
+        for bound in [384, 1600, 0] {
             let mut stage = None;
             let mut settings = Settings { exposure: 0.5, lens_profile: false, ..Default::default() };
             let working = prepare_raw(&source, bound, None).unwrap();

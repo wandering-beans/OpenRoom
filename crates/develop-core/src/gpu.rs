@@ -63,7 +63,7 @@ impl ColorTransform {
     pub(crate) fn gpu_preview(&self, pixels: &mut Rgba32FImage, settings: &Settings)
         -> Option<(image::RgbaImage, [Vec<u32>; 3])> {
         let (width, height) = pixels.dimensions();
-        if width.max(height) > 1600 || !self.gpu_supported(pixels)
+        if u64::from(width) * u64::from(height) > 64_000_000 || !self.gpu_supported(pixels)
             || std::env::var_os("AE_BENCH_FLOAT_PREVIEW").is_some() { return None; }
         let _stage = crate::timing::start("gpu-packed-preview");
         let mut image = image::RgbaImage::new(width, height);
@@ -284,6 +284,16 @@ mod tests {
             let (packed, bins) = transform.gpu_preview(&mut input, &settings).expect("GPU packing");
             assert!(reference.as_raw() == packed.as_raw());
             assert_eq!(crate::histogram(&reference), bins);
+        }
+        // A 4096-square original crosses Direct3D's 65535-group X limit by one group.
+        let mut large = Rgba32FImage::from_pixel(4096, 4096, Rgba([0.2, 0.3, 0.4, 1.]));
+        large.put_pixel(4095, 4095, Rgba([0.; 4]));
+        let settings = Settings::default();
+        let (packed, bins) = ColorTransform::new(&settings).gpu_preview(&mut large, &settings).unwrap();
+        assert_eq!(packed.get_pixel(4094, 4095), packed.get_pixel(0, 0));
+        assert_eq!(packed.get_pixel(4095, 4095)[3], 0);
+        for (channel, counts) in bins.iter().enumerate() {
+            assert_eq!(counts[packed.get_pixel(0, 0)[channel] as usize], 4096 * 4096 - 1);
         }
     }
     use image::Rgba;

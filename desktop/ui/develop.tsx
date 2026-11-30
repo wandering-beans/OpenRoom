@@ -188,6 +188,7 @@ export function createDevelop({
     gesture = null; gestureOwner = null;
     if (interacting) {
       interacting = false;
+      if (running && running.bound === 384) running = false;
       schedule();
       if (dirty()) saveTimer = setTimeout(save, 600);
     }

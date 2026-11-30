@@ -46,25 +46,31 @@ fn render_frame(
 pub struct DevelopState {
     prefetch: Arc<prefetch::Prefetch>,
     generation: Arc<AtomicUsize>,
+    draft_generation: Arc<AtomicUsize>,
     jobs: Arc<tokio::sync::Semaphore>,
     resident: Arc<Mutex<Option<Resident>>>,
     pool: Arc<rayon::ThreadPool>,
 }
 impl DevelopState {
-    pub async fn discard_previews(&self) {
+    fn cancel(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.draft_generation.fetch_add(1, Ordering::SeqCst);
+    }
+    pub async fn discard_previews(&self) {
+        self.cancel();
         self.prefetch.shutdown().await;
         let _permit = self.jobs.acquire().await;
         *self.resident.lock().unwrap() = None;
     }
     pub fn shutdown(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.cancel();
         tauri::async_runtime::block_on(self.prefetch.shutdown());
     }
     pub fn new() -> Result<Self> {
         Ok(Self {
             prefetch: Arc::new(prefetch::Prefetch::default()),
             generation: Arc::new(AtomicUsize::new(0)),
+            draft_generation: Arc::new(AtomicUsize::new(0)),
             jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             resident: Arc::new(Mutex::new(None)),
             pool: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build()?),
@@ -199,7 +205,7 @@ pub async fn history_settings(
 }
 #[tauri::command]
 pub fn cancel_develop_preview(develop: State<'_, DevelopState>) {
-    develop.generation.fetch_add(1, Ordering::SeqCst);
+    develop.cancel();
 }
 #[derive(Clone, Serialize, serde::Deserialize)]
 pub struct DevelopedPreview {
@@ -379,11 +385,17 @@ fn remember_base(
     let image = Arc::new(image);
     if retain {
         let mut resident = resident.lock().unwrap();
+        ensure!(!cancelled(), "現像対象が変更されました。");
+        if bound == 384 && let Some(larger) = resident.as_mut().filter(|entry|
+            entry.source_key == request.source_key && (entry.bound == 0 || entry.bound > bound)
+        ) {
+            larger.interactive = Some(image.clone());
+            return Ok(image);
+        }
         let interactive = resident
             .as_ref()
             .filter(|previous| previous.source_key == request.source_key)
             .and_then(|previous| previous.interactive.clone());
-        ensure!(!cancelled(), "現像対象が変更されました。");
         *resident = Some(Resident {
             key: request.base.clone(),
             source_key: request.source_key.clone(),
@@ -499,7 +511,8 @@ async fn preview_inner(
     bound: u32,
 ) -> Reply<DevelopedPreview> {
     let _foreground = state.library.updates.foreground();
-    let generation = develop.generation.clone();
+    // Releasing a slider can start the final frame while its last draft is still rendering.
+    let generation = if bound == 384 { &develop.draft_generation } else { &develop.generation }.clone();
     let version = generation.fetch_add(1, Ordering::SeqCst) + 1;
     let (db, cache, renderer) = (
         state.db.clone(),
@@ -565,10 +578,21 @@ async fn preview_inner(
         if let Ok(permit) = develop.jobs.clone().try_acquire_owned() {
             let resident = develop.resident.clone();
             let pool = develop.pool.clone();
+            #[cfg(desktop_rtengine)]
+            let selection = develop.prefetch.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let _permit = permit;
                 let cancelled = || generation.load(Ordering::SeqCst) != version;
-                pool.install(|| cached_base(&request, bound, &resident, true, &cancelled))
+                #[cfg(desktop_rtengine)]
+                if bound == 1600 && uses_raw_worker(&request.source) {
+                    let obsolete = || !selection.selected(id);
+                    if !obsolete() && !crate::rtengine_worker::display_loaded(&request.source) {
+                        let gain = request.camera_match().and_then(|m| m.gain);
+                        let _ = crate::rtengine_worker::try_prefetch_selected(&request.source, gain, &settings, &obsolete);
+                    }
+                    return;
+                }
+                let _ = pool.install(|| cached_base(&request, bound, &resident, true, &cancelled));
             });
         }
         return Ok(hit);
@@ -640,7 +664,7 @@ async fn preview_inner(
                 };
                 // Keep the neutral RAW pixels inside the worker that applies the edits.
                 #[cfg(desktop_rtengine)]
-                let (rendered, mut info) = if bound == 1600 && uses_raw_worker(&request.source) {
+                let (rendered, mut info) = if matches!(bound, 0 | 1600) && uses_raw_worker(&request.source) {
                     raw_frame(&request, &settings, bound, &cancelled)?
                 } else {
                     from_base()?

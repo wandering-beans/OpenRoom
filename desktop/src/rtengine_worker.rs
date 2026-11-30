@@ -473,13 +473,26 @@ pub(super) fn raw_preview(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(RenderedImage, BaseInfo)> {
     let mut input = raw_request(source.canonicalize()?, bound, camera_saturation, settings);
-    match request(&mut input, None, cancelled)? {
+    raw_result(request(&mut input, None, cancelled)?, &input.source)
+}
+
+fn raw_result(response: Response, source: &Path) -> Result<(RenderedImage, BaseInfo)> {
+    match response {
         Response::Rendered(frame, base) => {
-            ensure!(base.native_source.as_ref() == Some(&input.source), "Unexpected RAW source");
+            ensure!(base.native_source.as_deref() == Some(source), "Unexpected RAW source");
             Ok((frame, *base))
         }
         Response::Prepared(_) => anyhow::bail!("Expected rendered RAW frame"),
     }
+}
+
+// Only the selected photo may occupy the editor's display worker during prefetch.
+pub(super) fn try_prefetch_selected(
+    source: &Path, gain: Option<f32>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<(RenderedImage, BaseInfo)>> {
+    let Ok(mut workers) = FULL.try_lock() else { return Ok(None) };
+    let mut input = raw_request(source.canonicalize()?, 1600, gain, settings);
+    raw_result(exchange(&mut workers.current, false, &mut input, None, cancelled)?, &input.source).map(Some)
 }
 
 // Each batch thread owns its decoder and drops it when the batch ends.
@@ -624,7 +637,7 @@ pub fn run(import: bool) -> Result<()> {
             if import && !request.prepare && transferred.is_none() && request.bound == 1600 && engine::is_native_raw(&request.source) {
                 return engine::render_raw_display(&request.source, &request.settings, request.camera_saturation).map(Some);
             }
-            if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 384 | 1600)
+            if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 0 | 384 | 1600)
                 && engine::is_native_raw(&request.source) {
                 resident = None;
                 return engine::RawPreviewStage::render(&mut raw_stage, &request.source, request.bound,

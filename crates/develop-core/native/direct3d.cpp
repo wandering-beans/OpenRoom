@@ -91,7 +91,7 @@ struct ColorGPU {
         if (FAILED(device->CreateBuffer(&desc, nullptr, &parameters))) return false;
         return createShader(false, source, length, &shader);
     }
-    bool allocate(ImageBuffers& buffers, UINT bytes, UINT stride = 4 * sizeof(float)) {
+    bool allocate(ImageBuffers& buffers, UINT bytes, UINT stride = 4 * sizeof(float), bool readback = true) {
         if (buffers.bytes == bytes) return true;
         buffers = {};
         D3D11_BUFFER_DESC desc = {};
@@ -107,7 +107,7 @@ struct ColorGPU {
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         desc.MiscFlags = 0;
         desc.StructureByteStride = 0;
-        if (FAILED(device->CreateBuffer(&desc, nullptr, &buffers.readback))) return false;
+        if (readback && FAILED(device->CreateBuffer(&desc, nullptr, &buffers.readback))) return false;
         buffers.bytes = bytes;
         return true;
     }
@@ -134,16 +134,17 @@ extern "C" bool openroom_d3d_color(
     std::lock_guard<std::mutex> lock(gpu.mutex);
     if (!gpu.initialize(source, sourceBytes, transfer, transferBytes)) return false;
     // Retain only display-sized buffers; exports must release their large allocations.
-    ImageBuffers full;
-    ImageBuffers& image = pixelBytes <= 32 * 1024 * 1024 ? gpu.preview : full;
+    ImageBuffers full, fullPacked;
+    const bool retain = pixelBytes <= 32 * 1024 * 1024;
+    ImageBuffers& image = retain ? gpu.preview : full;
+    ImageBuffers& packed = retain ? gpu.packed : fullPacked;
     const UINT packedBytes = static_cast<UINT>(pixelBytes / 4);
     constexpr UINT histogramBytes = 768 * sizeof(UINT);
     if (rgba) {
-        if (std::max(dimensions[0], dimensions[1]) > 1600) return false;
         if (!gpu.pack && !gpu.createShader(true, source, sourceBytes, &gpu.pack)) return false;
-        if (!gpu.allocate(gpu.packed, packedBytes + histogramBytes, sizeof(UINT))) return false;
+        if (!gpu.allocate(packed, packedBytes + histogramBytes, sizeof(UINT))) return false;
     }
-    if (!gpu.allocate(image, static_cast<UINT>(pixelBytes))) return false;
+    if (!gpu.allocate(image, static_cast<UINT>(pixelBytes), 4 * sizeof(float), retain || !rgba)) return false;
     ComPtr<ID3D11Buffer> toneBuffer, curveBuffer;
     ComPtr<ID3D11ShaderResourceView> toneView, curveView;
     if (!gpu.table(tone, toneBytes, toneBuffer, toneView)
@@ -162,18 +163,18 @@ extern "C" bool openroom_d3d_color(
     if (rgba) {
         const UINT zeros[768] = {};
         const D3D11_BOX tail = {packedBytes, 0, 0, packedBytes + histogramBytes, 1, 1};
-        gpu.context->UpdateSubresource(gpu.packed.image.Get(), 0, &tail, zeros, 0, 0);
-        ID3D11UnorderedAccessView* packedView = gpu.packed.view.Get();
+        gpu.context->UpdateSubresource(packed.image.Get(), 0, &tail, zeros, 0, 0);
+        ID3D11UnorderedAccessView* packedView = packed.view.Get();
         gpu.context->CSSetUnorderedAccessViews(1, 1, &packedView, nullptr);
         gpu.context->CSSetShader(gpu.pack.Get(), nullptr, 0);
-        gpu.context->Dispatch(groups, 1, 1);
+        gpu.context->Dispatch(std::min(groups, 65535u), (groups + 65534) / 65535, 1);
     }
     // Unbind transient resources so the context does not retain full-resolution buffers.
     ID3D11UnorderedAccessView* emptyOutput[] = {nullptr, nullptr};
     ID3D11ShaderResourceView* emptyViews[] = {nullptr, nullptr, nullptr};
     gpu.context->CSSetUnorderedAccessViews(0, 2, emptyOutput, nullptr);
     gpu.context->CSSetShaderResources(0, 3, emptyViews);
-    auto& resultBuffer = rgba ? gpu.packed : image;
+    auto& resultBuffer = rgba ? packed : image;
     gpu.context->CopyResource(resultBuffer.readback.Get(), resultBuffer.image.Get());
     // Driver completion events avoid timer-granularity delays and CPU polling.
     HRESULT result = gpu.completion->EnqueueSetEvent(gpu.completed);

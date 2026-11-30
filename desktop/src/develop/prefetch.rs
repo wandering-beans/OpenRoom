@@ -44,6 +44,9 @@ impl Drop for Entry {
 }
 
 impl Prefetch {
+    pub(super) fn selected(&self, id: i64) -> bool {
+        self.selection.lock().unwrap().ids.first() == Some(&id)
+    }
     pub(super) async fn shutdown(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.replace(Vec::new());
@@ -184,7 +187,7 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
             let _warm = selected.warm_job.lock().await;
             let selection = selected.clone();
             let _ = work(move || {
-                let obsolete = || selection.selection.lock().unwrap().ids.first() != Some(&id);
+                let obsolete = || !selection.selected(id);
                 if obsolete() { return Ok(()); }
                 let catalog = Catalog::open(&db)?;
                 let source = catalog.source_path(id)?;
@@ -247,14 +250,16 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                     if cache.generation.load(Ordering::SeqCst) != version {
                         return Ok(());
                     }
-                    let cancelled = || flight.removed.load(Ordering::SeqCst);
+                    let is_selected = Some(id) == selected;
+                    let cancelled = || flight.removed.load(Ordering::SeqCst)
+                        || (is_selected && !cache.selected(id));
                     // Import is producing the same display-size photo. Leave the
                     // interactive worker warm, but let an actual Develop request
                     // decide whether another 1600px render is needed.
                     let display_needed = copied.library.batch.try_lock().is_ok()
                         && cache.get(id, &request).is_none() && cached(&request).is_none();
                     if display_needed {
-                        match prepare(&copied, &request, &settings, &cancelled) {
+                        match prepare(&copied, &request, &settings, is_selected, &cancelled) {
                             Ok(entry) => cache.publish(id, &flight, entry),
                             Err(error) if !cancelled() => {
                                 *flight.error.lock().unwrap() = Some(format!("{error:#}"))
@@ -284,6 +289,7 @@ fn prepare(
     state: &AppState,
     request: &Request,
     settings: &Settings,
+    selected: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Entry> {
     let (directory, frame) = state.library.with_private_workspace(|| {
@@ -295,7 +301,15 @@ fn prepare(
         std::fs::write(&recipe, serde_json::to_vec(settings)?)?;
         let matched = request.camera_match();
         let gain = matched.as_ref().and_then(|m| m.gain);
-        let frame = if cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none() {
+        #[cfg(desktop_rtengine)]
+        let editable = if selected && uses_raw_worker(&request.source) {
+            crate::rtengine_worker::try_prefetch_selected(&request.source, gain, settings, cancelled)?
+        } else { None };
+        #[cfg(not(desktop_rtengine))]
+        let editable = { let _ = selected; None };
+        let frame = if let Some((rendered, info)) = editable {
+            write_frame(directory.path(), rendered, info)?
+        } else if cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none() {
             render_worker(&request.source, directory.path(), settings, gain)?
         } else {
             let mut command = std::process::Command::new(media::worker_executable()?);
@@ -339,13 +353,17 @@ pub(super) fn render_worker(
         Ok((rendered, base.info))
     };
     #[cfg(desktop_rtengine)]
-    let (rendered, mut info) = if engine::is_native_raw(source) {
+    let (rendered, info) = if engine::is_native_raw(source) {
         engine::render_raw_display(source, settings, gain)?
     } else {
         with_tiff()?
     };
     #[cfg(not(desktop_rtengine))]
-    let (rendered, mut info) = with_tiff()?;
+    let (rendered, info) = with_tiff()?;
+    write_frame(directory, rendered, info)
+}
+
+fn write_frame(directory: &Path, rendered: engine::RenderedImage, mut info: BaseInfo) -> Result<DevelopedPreview> {
     let output = directory.join("preview.png");
     advanced_explorer_media::write_preview(&output, &rendered.image)?;
     engine::refresh_raw_profile(&mut info);
@@ -419,15 +437,18 @@ mod tests {
         .unwrap();
         let cancelled_at = std::time::Instant::now();
         assert!(
-            prepare(&state, &request, &settings, &|| cancelled_at.elapsed()
+            prepare(&state, &request, &settings, false, &|| cancelled_at.elapsed()
                 > Duration::from_millis(50))
             .is_err()
         );
         assert!(cancelled_at.elapsed() < Duration::from_secs(5));
         develop.prefetch.replace(vec![id]).unwrap();
-        let entry = prepare(&state, &request, &settings, &|| false).unwrap();
+        let entry = prepare(&state, &request, &settings, true, &|| false).unwrap();
         #[cfg(desktop_rtengine)]
-        assert!(!entry.directory.path().join("base.tif").exists());
+        {
+            assert!(!entry.directory.path().join("base.tif").exists());
+            assert!(crate::rtengine_worker::display_loaded(&request.source));
+        }
         develop
             .prefetch
             .publish(id, &develop.prefetch.flight(id, &request), entry);
@@ -538,7 +559,7 @@ mod tests {
         let request = make_request(&settings);
         let original = std::fs::read(&request.source).unwrap();
         develop.prefetch.replace(vec![id]).unwrap();
-        let entry = prepare(&state, &request, &settings, &|| false).unwrap();
+        let entry = prepare(&state, &request, &settings, true, &|| false).unwrap();
         let expected = std::fs::read(entry.directory.path().join("preview.png")).unwrap();
         let temporary = entry.directory.path().to_owned();
         // A damaged editable TIFF must not hide an otherwise valid prefetched PNG.
@@ -583,7 +604,7 @@ mod tests {
                 .get(id, &make_request(&Settings::default()))
                 .is_none()
         );
-        let entry = prepare(&state, &request, &settings, &|| false).unwrap();
+        let entry = prepare(&state, &request, &settings, true, &|| false).unwrap();
         develop
             .prefetch
             .publish(id, &develop.prefetch.flight(id, &request), entry);
@@ -668,7 +689,7 @@ mod tests {
                     .await
                     .is_err()
             );
-            let entry = prepare(&state, &request, &settings, &|| false).unwrap();
+            let entry = prepare(&state, &request, &settings, true, &|| false).unwrap();
             develop
                 .prefetch
                 .publish(id, &develop.prefetch.flight(id, &request), entry);
@@ -701,7 +722,7 @@ mod tests {
         .unwrap();
         cache.replace(vec![id]).unwrap();
         let flight = cache.flight(id, &request);
-        let entry = prepare(&state, &request, &settings, &|| false).unwrap();
+        let entry = prepare(&state, &request, &settings, true, &|| false).unwrap();
         let directory = entry.directory.path().to_owned();
         cache.publish(id, &flight, entry);
         assert!(cache.replace(vec![id]).is_none());
@@ -712,13 +733,13 @@ mod tests {
         );
         cache.replace(vec![id + 1]);
         assert!(!directory.exists(), "out-of-window data must be deleted");
-        let late = prepare(&state, &request, &settings, &|| false).unwrap();
+        let late = prepare(&state, &request, &settings, true, &|| false).unwrap();
         let late_directory = late.directory.path().to_owned();
         cache.replace(vec![id]);
         cache.publish(id, &flight, late);
         assert!(!late_directory.exists());
         assert!(cache.get(id, &request).is_none());
-        assert!(prepare(&state, &request, &settings, &|| true).is_err());
+        assert!(prepare(&state, &request, &settings, true, &|| true).is_err());
         assert!(!std::fs::read_dir(&state.cache).unwrap().any(|entry| {
             entry
                 .unwrap()

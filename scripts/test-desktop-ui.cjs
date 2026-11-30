@@ -1859,9 +1859,15 @@ async function run() {
     assert.equal(await page.textContent('#develop-status'), '編集中');
     const sliderDraft = await page.locator('#full-image').boundingBox();
     assert.ok(Math.abs(sliderDraft.width - sliderDisplay.width) < 1 && Math.abs(sliderDraft.height - sliderDisplay.height) < 1, 'slider gestures retain zoom and image dimensions');
+    await page.evaluate(() => { window.holdDevelopPreview = true; });
+    await page.mouse.move(sliderBox.x + sliderBox.width * .75, sliderBox.y + sliderBox.height / 2);
+    await page.waitForFunction(() => typeof window.releaseDevelopPreview === 'function');
+    await page.evaluate(() => { window.holdDevelopPreview = false; });
     await page.mouse.up();
     await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-0'));
+    await page.evaluate(() => window.releaseDevelopPreview());
     await page.waitForFunction(() => document.querySelector('#develop-status').textContent === '保存済み');
+    assert.ok((await page.locator('#full-image').getAttribute('src')).endsWith('-0'), 'late drag frame must not replace the final image');
     await page.click('#develop-undo');
     await page.waitForFunction(value => document.querySelector('#develop-exposure-value').value === value, exposureBeforeSlider);
     await page.waitForFunction(() => document.querySelector('#develop-save').disabled);

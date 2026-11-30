@@ -91,11 +91,24 @@ module.exports = async function measure(page, previews, addBatchRoot, avifSuppor
         await wait(4000);
       }
       const slider = page.locator('#develop-exposure');
-      await slider.evaluate(el => {
+      await slider.evaluate((el, measureSettle) => {
         for (let p=el.parentElement;p;p=p.parentElement) if (p.tagName==='DETAILS') p.open=true;
         el.scrollIntoView({block:'center'});
         const img = document.querySelector('#full-image');
         const src = img.src;
+        if (measureSettle) {
+          const width = img.naturalWidth, height = img.naturalHeight;
+          document.addEventListener('pointerup', () => {
+            const released = performance.now();
+            function observe() {
+              if (img.complete && img.checkVisibility() && img.naturalWidth === width && img.naturalHeight === height &&
+                  document.querySelector('#develop-histogram').getAttribute('title')?.includes(`\n${width} × ${height}`)) {
+                window.benchFrame.settle = performance.now() - released;
+              } else requestAnimationFrame(observe);
+            }
+            requestAnimationFrame(observe);
+          }, {capture:true, once:true});
+        }
         el.addEventListener('input', () => {
           const start = performance.now();
           window.benchFrame.inputValue = el.value;
@@ -109,7 +122,7 @@ module.exports = async function measure(page, previews, addBatchRoot, avifSuppor
           }
           requestAnimationFrame(observe);
         }, {once:true});
-      });
+      }, condition === 'open');
       const box = await slider.boundingBox();
       assert(box, 'Exposure is not visible');
       // Give repeated visits a new exposure so an old finished frame cannot satisfy the measurement.
@@ -127,6 +140,7 @@ module.exports = async function measure(page, previews, addBatchRoot, avifSuppor
         throw new Error(`No edited frame for ${photo.name} (${condition}): ${JSON.stringify(state)}`,{cause:error});
       }
       finally { await page.mouse.up(); }
+      if (condition === 'open') await page.waitForFunction(() => window.benchFrame.settle != null);
       const value = await page.evaluate(() => ({...window.benchFrame, exposure:document.querySelector('#develop-exposure').value}));
       if (condition !== 'return' || visit >= 2) {
         results.push({condition,immediate,photo:photo.name,...value});
@@ -148,6 +162,7 @@ module.exports = async function measure(page, previews, addBatchRoot, avifSuppor
       return {mean:sorted.reduce((a,b)=>a+b,0)/sorted.length,p95:sorted[Math.ceil(.95*sorted.length)-1]};
     };
     console.log(JSON.stringify({condition,immediate,n:values.length,image:stat('image'),controls:stat('controls'),input:stat('input'),
-      ready:stat('ready'),full:condition === 'open' ? stat('full') : undefined}));
+      ready:stat('ready'),full:condition === 'open' ? stat('full') : undefined,
+      settle:condition === 'open' ? stat('settle') : undefined}));
   }
 };
