@@ -43,6 +43,8 @@ export function Workspace() {
               <button type="button" data-film-look="" aria-pressed="true">なし</button>
               {Object.entries(filmLooks).map(([id, name]) =>
                 <button key={id} type="button" data-film-look={id} aria-pressed="false">{name}</button>)}
+              <div id="develop-film" hidden></div>
+              <p id="film-grain-override" className="panel-note" hidden>「効果」の粒子の適用量を0にすると、フィルムの粒を調整できます。</p>
             </fieldset><div id="develop-left-panels"></div></fieldset>
           <details id="develop-history-panel" className="panel" open hidden><summary>ヒストリー</summary><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
           <details id="folder-panel" className="panel folder-panel" open>

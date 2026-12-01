@@ -25,12 +25,12 @@ pub use settings::Settings;
 use std::{borrow::Cow, io::Write, path::Path, time::Instant};
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub const RENDER_VERSION: &str = "develop-rtengine-5.13-19241791-v13";
+pub const RENDER_VERSION: &str = "develop-rtengine-5.13-19241791-v14";
 #[cfg(not(all(desktop_rtengine, feature = "rtengine")))]
-pub const RENDER_VERSION: &str = "develop-v10";
+pub const RENDER_VERSION: &str = "develop-v11";
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub const RAW_RENDER_VERSION: &str = concat!("develop-rtengine-5.13-19241791-v16-", env!("OPENROOM_LENS_DB_VERSION"));
+pub const RAW_RENDER_VERSION: &str = concat!("develop-rtengine-5.13-19241791-v17-", env!("OPENROOM_LENS_DB_VERSION"));
 #[cfg(not(all(desktop_rtengine, feature = "rtengine")))]
 pub const RAW_RENDER_VERSION: &str = RENDER_VERSION;
 

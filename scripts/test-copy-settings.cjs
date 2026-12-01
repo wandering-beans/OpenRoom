@@ -6,7 +6,7 @@ module.exports = async function testCopySettings(page) {
   const original = await page.evaluate(async () => {
     const read = id => __TAURI__.core.invoke('get_develop', {id});
     const source = await read(1), destination = await read(2);
-    Object.assign(source.settings, {exposure:1.75, saturation:135, distortion:12, angle:15, crop:[.1,.1,.8,.8],
+    Object.assign(source.settings, {film_look:"portra-400-v1", film_grain:15, exposure:1.75, saturation:135, distortion:12, angle:15, crop:[.1,.1,.8,.8],
       masks:[{name:'Source mask',enabled:true,invert:false,amount:1,shapes:[],adjustments:{exposure:1}}]});
     source.settings.point_curves[1] = [[0,.05],[.36,.58],[.73,.8],[1,.97]];
     source.settings.curves[2] = [0,.15,.6,.85,1];

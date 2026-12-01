@@ -49,11 +49,25 @@ fn film_looks_round_trip_and_follow_the_photo() {
             ..legacy.clone()
         };
         let pixels = render(&settings);
+        let render_grain = |amount| render(&Settings { film_grain: amount, ..settings.clone() });
+        let zero = render_grain(0.);
+        let full = render_grain(100.);
+        assert_eq!(settings.film_grain, 35.);
+        assert_ne!(zero, full);
+        for ((base, weak), strong) in zero.as_raw().iter().zip(pixels.as_raw()).zip(full.as_raw()) {
+            // Allow one level of rounding and exclude saturated endpoints.
+            if *base > 0 && *base < 255 && *strong > 0 && *strong < 255 {
+                let expected = f32::from(*base) * 0.65 + f32::from(*strong) * 0.35;
+                assert!((f32::from(*weak) - expected).abs() <= 1.01);
+            }
+        }
         assert!(!images.contains(&pixels));
         if id == "tri-x-400-v1" {
             assert!(pixels.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
         }
-        let saved = serde_json::from_str(&settings.catalog_recipe().unwrap()).unwrap();
+        let recipe = settings.catalog_recipe().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&recipe).unwrap()["film_grain"], 35.);
+        let saved = serde_json::from_str(&recipe).unwrap();
         assert_eq!(pixels, render(&saved));
         assert_eq!(
             image::imageops::rotate90(&pixels),

@@ -279,6 +279,8 @@ export const english = {
   "ブルー": "Blue",
   "ブレンディング": "Blending",
   "フィルムルック": "Film Look",
+  "粒の強さ（%）": "Grain strength (%)",
+  "「効果」の粒子の適用量を0にすると、フィルムの粒を調整できます。": "Set Grain Amount in Effects to zero to adjust film grain.",
   "フィルムルック：{0}": "Film Look: {0}",
   "プリセット": "Presets",
   "プリセットを選択": "Select a preset",

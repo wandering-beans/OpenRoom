@@ -19,6 +19,7 @@ const lensLabel = (name: string) => name.replace(/^(\S+) \1 /i, '$1 ');
 const clone = <T,>(value: T): T => structuredClone(value);
 const equal = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 const fields: Record<string, [NumericSetting, string, number, number, number?][]> = {
+  film: [['film_grain', t('粒の強さ（%）'), 0, 100]],
   basic: [
     ['raw_temperature', t("色温度（K）"), 2000, 60000], ['raw_tint', t("色かぶり補正"), -150, 150],
     ['exposure', t("露光量"), -5, 5, .05], ['contrast', t("コントラスト"), -100, 100],
@@ -208,6 +209,8 @@ export function createDevelop({
     for (const button of $('film-looks').querySelectorAll<HTMLButtonElement>('button[data-film-look]')) {
       button.setAttribute('aria-pressed', String(button.dataset.filmLook === (settings.film_look ?? '')));
     }
+    $('develop-film').hidden = !settings.film_look;
+    $('film-grain-override').hidden = !settings.film_look || settings.grain === 0;
     $('develop-mono').checked = settings.monochrome;
     const profile = settings.lens_model ? lensProfiles.find(([name]) => name === settings!.lens_model)
       : lensProfiles.length === 1 ? lensProfiles[0] : lensProfiles.find(([, flags]) => (flags & 8) !== 0);
@@ -286,7 +289,7 @@ export function createDevelop({
     }
     return <AdjustmentSlider key={key} ref={handle => { if (handle) controls.push(handle); }} id={local ? key : `develop-${key}`} label={label} title={title}
       min={min} max={max} step={step} kelvin={kelvin} local={local} angle={key === 'angle'}
-      state={() => ({ value: Number((get(path) * factor).toFixed(path[0].startsWith('raw_') ? 0 : 3)), disabled: (local && !tools.selectedMask()) || (path[0].startsWith('defringe_') && !settings?.defringe), hidden: path[0].startsWith('raw_') && !whiteBalanceReady, track: track() })}
+      state={() => ({ value: Number((get(path) * factor).toFixed(path[0].startsWith('raw_') ? 0 : 3)), disabled: (local && !tools.selectedMask()) || (key === 'film_grain' && !!settings?.grain) || (path[0].startsWith('defringe_') && !settings?.defringe), hidden: path[0].startsWith('raw_') && !whiteBalanceReady, track: track() })}
       prepare={prepareGesture} input={(value, input, numeric) => {
         if (!settings || leaving || exporting || (local && !tools.selectedMask())) return;
         beginGesture(input); put(path, value / factor);
@@ -685,7 +688,10 @@ export function createDevelop({
     if (!button || !settings) return;
     const id = (button.dataset.filmLook || null) as Settings['film_look'];
     if ((settings.film_look ?? null) === id) return;
-    edit(s => { s.film_look = id; }, t('フィルムルック：{0}', id ? filmLooks[id] : t('なし')));
+    edit(s => {
+      s.film_look = id;
+      if (!id && defaults) s.film_grain = defaults.film_grain;
+    }, t('フィルムルック：{0}', id ? filmLooks[id] : t('なし')));
   };
   $('develop-preset').onchange = event => {
     const preset = (event.target as HTMLSelectElement).value; if (!preset) return;

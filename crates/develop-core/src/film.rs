@@ -110,6 +110,7 @@ impl FilmLook {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
         let p = self.profile();
+        let grain_amount = p.grain * (settings.film_grain / 100.);
         let (width, height) = pixels.dimensions();
         let sw = info.source_width.max(1) as f32;
         let sh = info.source_height.max(1) as f32;
@@ -153,7 +154,7 @@ impl FilmLook {
                     let tone = lut[i] + (pos - i as f32) * (lut[i + 1] - lut[i]);
                     let shadow = (1. - tone).powi(2);
                     let light = tone * tone;
-                    let noise = if settings.grain == 0. {
+                    let noise = if grain_amount > 0. && settings.grain == 0. {
                         let mut u = cx * rw + (x as f32 + 0.5) * dx;
                         let mut v = cy * rh + (y as f32 + 0.5) * dy;
                         let (dx, dy) = if let Some(map) = &map {
@@ -181,7 +182,7 @@ impl FilmLook {
                         };
                         let n = grain(sx, sy, fx, fy, cell, shift)
                             + 0.45 * grain(sy, -sx, fy, fx, cell * 0.63, shift);
-                        n * p.grain * (0.30 + 2.8 * tone * (1. - tone))
+                        n * grain_amount * (0.30 + 2.8 * tone * (1. - tone))
                     } else {
                         0.
                     };

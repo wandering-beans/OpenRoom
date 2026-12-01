@@ -26,6 +26,7 @@ export const filmLooks = {
 } as const;
 export interface Settings {
   film_look: keyof typeof filmLooks | null;
+  film_grain: number;
   version: number;
   masks: Mask[];
   aspect: number;
