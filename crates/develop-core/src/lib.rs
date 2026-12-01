@@ -404,9 +404,10 @@ fn geometry_mapping(
     } else {
         (cosine.abs() + sine.abs() * pixel_aspect.max(1. / pixel_aspect)) * 1.000001
     };
+    let aspect_scale = 2f32.powf(settings.aspect / 100.);
     Some(move |x, y| {
-        let nx = ((x + 0.5 - width * 0.5) / (width * 0.5) - settings.offset_x / 100.)
-            / 2f32.powf(settings.aspect / 100.);
+        let nx =
+            ((x + 0.5 - width * 0.5) / (width * 0.5) - settings.offset_x / 100.) / aspect_scale;
         let ny = (y + 0.5 - height * 0.5) / (height * 0.5) - settings.offset_y / 100.;
         let denominator =
             1. + settings.perspective_h / 250. * nx + settings.perspective_v / 250. * ny;
@@ -423,7 +424,44 @@ fn geometry_mapping(
     })
 }
 
-fn geometry<'a>(source: Cow<'a, Rgba32FImage>, settings: &Settings) -> Cow<'a, Rgba32FImage> {
+fn geometry<'a>(mut source: Cow<'a, Rgba32FImage>, settings: &Settings) -> Cow<'a, Rgba32FImage> {
+    let (sw, sh) = source.dimensions();
+    let (canvas_width, canvas_height) = if matches!(settings.quarter_turns, 1 | 3) {
+        (sh, sw)
+    } else {
+        (sw, sh)
+    };
+    let (x, y, width, height) = if settings.crop == [0., 0., 1., 1.] {
+        (0, 0, canvas_width, canvas_height)
+    } else {
+        let [x, y, width, height] = settings.crop;
+        let x = (x * canvas_width as f32).floor() as u32;
+        let y = (y * canvas_height as f32).floor() as u32;
+        let width = ((width * canvas_width as f32).round() as u32).clamp(1, canvas_width - x);
+        let height = ((height * canvas_height as f32).round() as u32).clamp(1, canvas_height - y);
+        (x, y, width, height)
+    };
+    let mapping = geometry_mapping(settings, canvas_width as f32, canvas_height as f32);
+    if mapping.is_none() && (width, height) != (canvas_width, canvas_height) {
+        // Reverse the flips and integer rotation to copy just the retained source rectangle.
+        let left = if settings.flip_h {
+            canvas_width - x - width
+        } else {
+            x
+        };
+        let top = if settings.flip_v {
+            canvas_height - y - height
+        } else {
+            y
+        };
+        let (sx, sy, w, h) = match settings.quarter_turns {
+            1 => (top, sh - left - width, height, width),
+            2 => (sw - left - width, sh - top - height, width, height),
+            3 => (sw - top - height, left, height, width),
+            _ => (left, top, width, height),
+        };
+        source = Cow::Owned(imageops::crop_imm(source.as_ref(), sx, sy, w, h).to_image());
+    }
     let mut pixels = match settings.quarter_turns {
         1 => Cow::Owned(imageops::rotate90(source.as_ref())),
         2 => Cow::Owned(imageops::rotate180(source.as_ref())),
@@ -436,23 +474,18 @@ fn geometry<'a>(source: Cow<'a, Rgba32FImage>, settings: &Settings) -> Cow<'a, R
     if settings.flip_v {
         imageops::flip_vertical_in_place(pixels.to_mut());
     }
-    if let Some(map) = geometry_mapping(settings, pixels.width() as f32, pixels.height() as f32) {
-        use imageproc::geometric_transformations::{Border, Interpolation, warp_with};
-        pixels = Cow::Owned(warp_with(
+    if let Some(map) = mapping {
+        use imageproc::geometric_transformations::{Border, Interpolation, warp_into_with};
+        let mut output = Rgba32FImage::new(width, height);
+        // The inverse transform uses the full canvas, but only retained pixels need sampling.
+        warp_into_with(
             pixels.as_ref(),
-            map,
+            |dx, dy| map(dx + x as f32, dy + y as f32),
             Interpolation::Bilinear,
-            Border::Constant(Rgba([0., 0., 0., 0.])),
-        ));
-    }
-    let [x, y, width, height] = settings.crop;
-    if settings.crop != [0., 0., 1., 1.] {
-        let x = (x * pixels.width() as f32).floor() as u32;
-        let y = (y * pixels.height() as f32).floor() as u32;
-        let width = ((width * pixels.width() as f32).round() as u32).clamp(1, pixels.width() - x);
-        let height =
-            ((height * pixels.height() as f32).round() as u32).clamp(1, pixels.height() - y);
-        pixels = Cow::Owned(imageops::crop_imm(pixels.as_ref(), x, y, width, height).to_image());
+            Border::Constant(Rgba([0.; 4])),
+            &mut output,
+        );
+        return Cow::Owned(output);
     }
     pixels
 }
@@ -1214,6 +1247,47 @@ fn add_export_border(
 #[cfg(test)]
 mod regressions {
     use super::*;
+
+    #[test]
+    fn cropped_transform_matches_full_canvas_pixels() {
+        let source = Rgba32FImage::from_fn(119, 73, |x, y| {
+            Rgba([
+                x as f32 / 90.,
+                y as f32 / 80.,
+                (x ^ y) as f32 / 100.,
+                (x % 4) as f32 / 3.,
+            ])
+        });
+        for quarter_turns in 0..4 {
+            for (flip_h, flip_v) in [(false, false), (true, false), (false, true), (true, true)] {
+                for angle in [0., 17.3] {
+                    let mut s = Settings {
+                        quarter_turns,
+                        flip_h,
+                        flip_v,
+                        angle,
+                        ..Settings::default()
+                    };
+                    if angle != 0. {
+                        s.perspective_v = -12.;
+                        s.aspect = 8.;
+                        s.offset_x = 19.;
+                    }
+                    let full = geometry(Cow::Borrowed(&source), &s).into_owned();
+                    let (w, h) = full.dimensions();
+                    for crop in [[0.13, 0.15, 0.61, 0.33], [0.97, 0.96, 0.03, 0.04]] {
+                        s.crop = crop;
+                        let x = (crop[0] * w as f32).floor() as u32;
+                        let y = (crop[1] * h as f32).floor() as u32;
+                        let width = ((crop[2] * w as f32).round() as u32).clamp(1, w - x);
+                        let height = ((crop[3] * h as f32).round() as u32).clamp(1, h - y);
+                        let expected = imageops::crop_imm(&full, x, y, width, height).to_image();
+                        assert_eq!(geometry(Cow::Borrowed(&source), &s).as_ref(), &expected);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn parallel_preview_conversion_matches_image_for_extended_values_and_rounding() {

@@ -80,11 +80,26 @@ module.exports = async function testCropPanel(page, url) {
   await page.click('#crop-straighten');
   assert.equal(await surround.count(), 1, 'rotated edges stay visible when switching tools');
   const edge = {x:Math.floor(level.x) - 5, y:Math.floor(level.y + level.height / 2), width:3, height:3};
-  const paintedEdge = await page.screenshot({clip:edge});
+  // WebKit's clipped screenshot can omit composited layers. Sample the actual viewport.
+  const sampleEdge = async () => {
+    const screenshot = await page.screenshot({scale:'css'});
+    return page.evaluate(async ({png, edge}) => {
+      const image = new Image();
+      image.src = 'data:image/png;base64,' + png;
+      await image.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = edge.width; canvas.height = edge.height;
+      const context = canvas.getContext('2d');
+      context.drawImage(image, -edge.x, -edge.y);
+      return Array.from(context.getImageData(0, 0, edge.width, edge.height).data);
+    }, {png:screenshot.toString('base64'), edge});
+  };
+  const paintedEdge = await sampleEdge();
   const hiddenEdge = await page.addStyleTag({content:'[data-crop-surround] { visibility:hidden }'});
-  const bareBackground = await page.screenshot({clip:edge});
+  const bareBackground = await sampleEdge();
   await hiddenEdge.evaluate(style => style.remove());
   assert.notDeepEqual(paintedEdge, bareBackground, 'the actual photo must be painted outside a full-frame crop');
+  if (!process.env.AE_UI_PHOTO) assert.ok(paintedEdge.slice(0,3).every(channel => channel <= 120), 'the discarded area must be dimmed');
   await page.click('#crop-straighten');
   await page.click('#crop-reset');
   await surround.waitFor({state:'detached'});

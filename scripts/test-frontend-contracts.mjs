@@ -4,12 +4,14 @@ import { readFile, readdir } from 'node:fs/promises';
 const calls = [];
 const listeners = new Map();
 let failure;
+let previewResponse;
 const response = { completed: 1, total: 1, cancelled: false, errors: [], folder: '/test-exports' };
 globalThis.window = { __TAURI__: {
   core: {
     async invoke(name, args) {
       calls.push({ name, args });
       if (failure) throw failure;
+      if (name === 'develop_preview') return previewResponse;
       return name === 'get_language' ? 'en' : response;
     },
     convertFileSrc: path => `asset:${path}`,
@@ -19,7 +21,7 @@ globalThis.window = { __TAURI__: {
   },
 } };
 
-const { command, invoke, listen, convertFileSrc } = await import('../desktop/ui/backend.ts');
+const { command, invoke, listen, convertFileSrc, PreviewSource } = await import('../desktop/ui/backend.ts');
 const request = { ids: [1], folder: '/test-exports', naming: '{name}-edited', format: 'jpeg',
   options: { quality: 85, long_edge: 2048, max_bytes: 512000 } };
 assert.equal(await command('export_develop_batch', { request }), response);
@@ -38,6 +40,33 @@ assert.equal(progress, response);
 stop();
 assert.equal(listeners.size, 0);
 assert.equal(convertFileSrc('/test-cache/preview.jpg'), 'asset:/test-cache/preview.jpg');
+
+const photoArgs = { id: 1, settings: {}, bound: 1600 };
+const png = Uint8Array.of(137, 80, 78, 71);
+const metadata = {path:'', image_bytes:png.length, source_version:'写真-1'};
+const json = new TextEncoder().encode(JSON.stringify(metadata));
+const packet = new Uint8Array(png.length + json.length + 4);
+packet.set(png); packet.set(json, png.length);
+new DataView(packet.buffer).setUint32(packet.length - 4, json.length, true);
+const viewer = new PreviewSource(), reference = new PreviewSource();
+for (previewResponse of [packet.buffer, Array.from(packet)]) {
+  const frame = await invoke('develop_preview', photoArgs);
+  assert.deepEqual(calls.pop().args, {...photoArgs, binary:true});
+  assert.equal(frame.source_version, metadata.source_version);
+  assert.deepEqual(new Uint8Array(await frame.blob.arrayBuffer()), png);
+  const url = viewer.get(frame), other = reference.get(frame);
+  assert.equal(viewer.get(frame), url);
+  viewer.clear();
+  await assert.rejects(fetch(url));
+  assert.deepEqual(new Uint8Array(await (await fetch(other)).arrayBuffer()), png);
+}
+reference.clear();
+previewResponse = {path:'/disk.png'};
+assert.equal(viewer.get(await invoke('develop_preview', photoArgs)), 'asset:/disk.png');
+previewResponse = packet.buffer.slice(1);
+await assert.rejects(invoke('develop_preview', photoArgs), /Incomplete preview/);
+previewResponse = packet.buffer.slice(0, 3);
+await assert.rejects(invoke('develop_preview', photoArgs), /Invalid preview/);
 
 const { t, errorText, metadataValue } = await import('../desktop/ui/i18n.ts');
 const { english } = await import('../desktop/ui/translations.ts');

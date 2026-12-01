@@ -214,12 +214,44 @@ pub struct DevelopedPreview {
     pub path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     source_version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline_image: Option<String>,
+    #[serde(skip)]
+    png: Vec<u8>,
     #[serde(default)]
     pub image_bytes: u64,
     pub info: RenderInfo,
     pub base: BaseInfo,
+}
+
+impl DevelopedPreview {
+    fn response(mut self, binary: bool) -> Result<tauri::ipc::InvokeResponseBody> {
+        if self.png.is_empty() {
+            return Ok(serde_json::to_string(&self)?.into());
+        }
+        let mut png = std::mem::take(&mut self.png);
+        if !binary {
+            // Older callers expect an ordinary JSON frame with a data URL.
+            #[derive(Serialize)]
+            struct InlinePreview {
+                #[serde(flatten)]
+                frame: DevelopedPreview,
+                inline_image: String,
+            }
+            let mut inline_image = String::from("data:image/png;base64,");
+            base64::engine::general_purpose::STANDARD.encode_string(png, &mut inline_image);
+            return Ok(serde_json::to_string(&InlinePreview {
+                frame: self,
+                inline_image,
+            })?
+            .into());
+        }
+        // Keep the PNG allocation. The trailing length locates the small JSON metadata.
+        let meta = serde_json::to_vec(&self)?;
+        let len = u32::try_from(meta.len())?;
+        png.reserve_exact(meta.len() + 4);
+        png.extend_from_slice(&meta);
+        png.extend_from_slice(&len.to_le_bytes());
+        Ok(png.into())
+    }
 }
 
 #[derive(Clone)]
@@ -516,12 +548,13 @@ fn ready_frame(
     Ok(Some((render_frame(&base, settings, bound, cancelled)?, base.info.clone())))
 }
 
-async fn preview_inner(
+async fn render_preview(
     state: &AppState,
     develop: &DevelopState,
     id: i64,
     settings: Settings,
     bound: u32,
+    binary: bool,
 ) -> Reply<DevelopedPreview> {
     let _foreground = state.library.updates.foreground();
     // Releasing a slider can start the final frame while its last draft is still rendering.
@@ -624,8 +657,21 @@ async fn preview_inner(
                 let Some((rendered, mut info)) = ready_frame(&request, &settings, bound, &resident, &cancelled)? else {
                     return Ok(None);
                 };
+                ensure!(!cancelled(), "現像対象が変更されました。");
                 let mut png = Vec::new();
-                advanced_explorer_media::encode_preview(&mut png, &rendered.image)?;
+                if binary {
+                    // Transient frames travel locally and are never stored in the disk cache.
+                    use image::ImageEncoder;
+                    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+                    let image = &rendered.image;
+                    png.reserve(image.as_raw().len() + image.height() as usize + 16 * 1024);
+                    let encoder = PngEncoder::new_with_quality(
+                        &mut png, CompressionType::Uncompressed, FilterType::NoFilter,
+                    );
+                    encoder.write_image(image, image.width(), image.height(), image::ExtendedColorType::Rgba8)?;
+                } else {
+                    advanced_explorer_media::encode_preview(&mut png, &rendered.image)?;
+                }
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 engine::refresh_raw_profile(&mut info);
                 let source_version = request.source_version();
@@ -637,11 +683,8 @@ async fn preview_inner(
                 Ok(Some(DevelopedPreview {
                     path: String::new(),
                     source_version,
-                    inline_image: Some(format!(
-                        "data:image/png;base64,{}",
-                        base64::engine::general_purpose::STANDARD.encode(&png)
-                    )),
                     image_bytes: png.len() as u64,
+                    png,
                     info: rendered.info,
                     base: info,
                 }))
@@ -701,7 +744,7 @@ async fn preview_inner(
                 let frame = DevelopedPreview {
                     path: request.image.to_string_lossy().into_owned(),
                     source_version: request.source_version(),
-                    inline_image: None,
+                    png: Vec::new(),
                     image_bytes: std::fs::metadata(&png)?.len(),
                     info: rendered.info,
                     base: info,
@@ -774,8 +817,23 @@ pub async fn develop_preview(
     id: i64,
     settings: Settings,
     bound: u32,
+    binary: Option<bool>,
+) -> Reply<tauri::ipc::InvokeResponseBody> {
+    let binary = binary.unwrap_or(false);
+    render_preview(&state, &develop, id, settings, bound, binary)
+        .await?
+        .response(binary)
+        .map_err(|e| e.to_string())
+}
+#[cfg(test)]
+async fn preview_inner(
+    state: &AppState,
+    develop: &DevelopState,
+    id: i64,
+    settings: Settings,
+    bound: u32,
 ) -> Reply<DevelopedPreview> {
-    preview_inner(&state, &develop, id, settings, bound).await
+    render_preview(state, develop, id, settings, bound, true).await
 }
 // One finished full-display frame can pass to the library without a PNG round-trip.
 pub(super) struct DisplayHandoff {
@@ -1296,12 +1354,57 @@ mod tests {
     }
 
     fn preview_bytes(preview: &DevelopedPreview) -> Vec<u8> {
-        match &preview.inline_image {
-            Some(data) => base64::engine::general_purpose::STANDARD
-                .decode(data.strip_prefix("data:image/png;base64,").unwrap())
-                .unwrap(),
-            None => std::fs::read(&preview.path).unwrap(),
+        if preview.png.is_empty() {
+            std::fs::read(&preview.path).unwrap()
+        } else {
+            preview.png.clone()
         }
+    }
+
+    #[test]
+    fn binary_and_legacy_preview_responses_preserve_the_frame() {
+        use tauri::ipc::InvokeResponseBody::{Json, Raw};
+        let (_dir, state, id) = fixture();
+        let develop = DevelopState::new().unwrap();
+        let frame = tauri::async_runtime::block_on(preview_inner(
+            &state,
+            &develop,
+            id,
+            Settings::default(),
+            1600,
+        ))
+        .unwrap();
+        assert!(!frame.png.is_empty());
+        let Raw(bytes) = frame.clone().response(true).unwrap() else {
+            panic!("expected PNG packet")
+        };
+        let end = bytes.len() - 4;
+        let length = u32::from_le_bytes(bytes[end..].try_into().unwrap()) as usize;
+        let (png, metadata) = bytes[..end].split_at(end - length);
+        let metadata: serde_json::Value = serde_json::from_slice(metadata).unwrap();
+        assert_eq!(png, frame.png);
+        assert_eq!(metadata, serde_json::to_value(&frame).unwrap());
+        let Json(json) = frame.response(false).unwrap() else {
+            panic!("expected JSON")
+        };
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let data = legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("inline_image")
+            .unwrap();
+        let base64 = data
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/png;base64,")
+            .unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(base64)
+                .unwrap(),
+            png
+        );
+        assert_eq!(legacy, metadata);
     }
 
     pub(super) fn fixture() -> (tempfile::TempDir, Arc<AppState>, i64) {
@@ -1355,7 +1458,7 @@ mod tests {
         let frame = tauri::async_runtime::block_on(preview_inner(&state, &DevelopState::new().unwrap(), id, settings.clone(), 1600)).unwrap();
         let bytes = preview_bytes(&frame);
         let expected = image::load_from_memory(&bytes).unwrap().into_rgb8();
-        assert!(frame.inline_image.is_some());
+        assert!(!frame.png.is_empty());
         assert!(state.library.last_develop.lock().unwrap().is_some());
         assert_eq!(library_pixels(&state, id, &settings, &|| false).unwrap().0, expected);
         assert!(state.library.last_develop.lock().unwrap().is_none());
@@ -1962,14 +2065,7 @@ mod tests {
                         bound,
                     ))
                     .map_err(anyhow::Error::msg)?;
-                    let png = base64::engine::general_purpose::STANDARD.decode(
-                        frame
-                            .inline_image
-                            .unwrap()
-                            .strip_prefix("data:image/png;base64,")
-                            .unwrap(),
-                    )?;
-                    let pixels = image::load_from_memory(&png)?.into_rgba8();
+                    let pixels = image::load_from_memory(&frame.png)?.into_rgba8();
                     let resident = copied_develop.resident.lock().unwrap();
                     let resident = resident.as_ref().unwrap();
                     let base = if bound == 384 {

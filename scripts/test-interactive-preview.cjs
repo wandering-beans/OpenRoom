@@ -9,6 +9,8 @@ module.exports = async function testInteractivePreview(page) {
   await page.click('#module-develop');
   await page.waitForFunction(() => document.getElementById('full-image').src.includes('develop-1-0-1600'));
   await page.waitForFunction(() => calls.some(c => c.command === 'warm_develop_preview'));
+  assert.equal(await page.evaluate(() => calls.some(c => c.command === 'develop_history' ||
+    c.command === 'develop_workflow' && c.args.request.action === 'list')), false, 'hidden sidebar lists wait until opened');
   const metadataReads = () => page.evaluate(() => calls.filter(c => c.command === 'photo_metadata' && c.args.id === 1).length);
   assert.equal(await metadataReads(), 1, 'Develop joins the pending library metadata read');
   await page.evaluate(() => window.releasePhotoMetadata());
@@ -88,8 +90,11 @@ module.exports = async function testInteractivePreview(page) {
   await page.waitForFunction(() => document.getElementById('full-image').src.includes('develop-1-1-0'));
   // Comparing the same fixed reference across edits needs only the edited full-size frame.
   if (!await page.locator('#sidebar').isVisible()) await page.click('#toggle-sidebar');
+  await page.waitForFunction(() => calls.some(c => c.command === 'develop_history'));
   await page.waitForFunction(() => document.getElementById('navigator-image').src === document.getElementById('full-image').src);
   await page.click('#snapshots-panel > summary');
+  await page.waitForFunction(() => calls.some(c => c.command === 'develop_workflow' && c.args.request.action === 'list' && c.args.request.item_id === 1));
+  assert.equal(await page.evaluate(() => calls.some(c => c.command === 'develop_workflow' && c.args.request.action === 'list' && c.args.request.item_id == null)), false);
   await page.selectOption('#compare-mode', 'side');
   await page.waitForFunction(() => document.getElementById('compare-image').src.endsWith('develop-1-0-0'));
   const reference = await page.locator('#compare-image').getAttribute('src');
@@ -120,7 +125,16 @@ module.exports = async function testInteractivePreview(page) {
   await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('develop-1-0-1600'));
   assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview').map(c => c.args.bound), fitStart),
     [1600], 'an original smaller than the Fit view cannot gain detail at a higher tier');
-  await page.evaluate(() => { window.smallDevelopSource = false; });
+  await page.evaluate(() => {
+    window.smallDevelopSource = false;
+    window.holdFitUpgrade = new Promise(resolve => { window.releaseFitUpgrade = resolve; });
+  });
+  const fitEdit = await page.inputValue('#develop-exposure-value');
+  await page.click('#develop-before');
+  await page.waitForFunction(value => calls.filter(c => c.command === 'develop_preview').at(-1)?.args.bound === 4096 &&
+    document.getElementById('full-image').src.endsWith(`develop-1-${value}-1600`), fitEdit);
+  await page.evaluate(() => { window.holdFitUpgrade = null; window.releaseFitUpgrade(); });
+  await page.waitForFunction(value => document.getElementById('full-image').src.endsWith(`develop-1-${value}-4096`), fitEdit);
   await page.setViewportSize(viewport);
   // A warmup finishing after leaving Develop must not change the library image or show an error.
   await page.click('#module-library');
@@ -150,5 +164,23 @@ module.exports = async function testInteractivePreview(page) {
   await page.evaluate(() => window.releasePhotoMetadata());
   await page.waitForFunction(() => document.querySelector('#photo-details').textContent.includes('Camera 2'));
   assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'photo_metadata').map(c => c.args.id), start), [2,3,2]);
+  const scroll = await page.evaluate(() => {
+    const strip = document.getElementById('filmstrip');
+    window.thumbnailGate = new Promise(resolve => { window.releaseThumbnails = resolve; });
+    const start = calls.length;
+    strip.scrollLeft = Math.floor(strip.scrollWidth / 2);
+    return {start, first:Math.floor(strip.scrollLeft / 83) + 1, last:Math.ceil((strip.scrollLeft + strip.clientWidth) / 83)};
+  });
+  await page.waitForFunction(({start}) => calls.slice(start).filter(c => c.command === 'preview' && !c.args.large).length === 8, scroll);
+  const newThumbnails = () => page.evaluate(({start}) => calls.slice(start).filter(c => c.command === 'preview' && !c.args.large).map(c => c.args.id), scroll);
+  const visible = await newThumbnails();
+  assert.ok(visible.every(id => id >= scroll.first && id <= scroll.last), 'the first workers must serve photos inside the viewport');
+  await page.click('#toggle-filmstrip');
+  await page.evaluate(() => { window.thumbnailGate = null; window.releaseThumbnails(); });
+  await page.waitForTimeout(100);
+  assert.deepEqual(await newThumbnails(), visible, 'hiding the strip drops queued offscreen reads');
+  await page.click('#toggle-filmstrip');
+  await page.waitForFunction(() => [...document.querySelectorAll('.film-tile')].length > 8 &&
+    [...document.querySelectorAll('.film-tile')].every(tile => tile.querySelector('img')?.naturalWidth));
   console.log('Interactive preview: lightweight drag, final quality, stable zoom, and superseded render checks passed.');
 };

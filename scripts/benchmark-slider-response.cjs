@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const {writeFile} = require('node:fs/promises');
 async function measure(page) {
   await page.click('#module-develop');
-  const idle = () => page.waitForFunction(() => realPreviewPending === 0 && document.querySelector('#full-image').src.startsWith('data:image/png') && document.querySelector('#full-image').complete, null, {timeout:120000});
+  const idle = () => page.waitForFunction(() => realPreviewPending === 0 && /^(?:data:image\/png|blob:)/.test(document.querySelector('#full-image').src) && document.querySelector('#full-image').complete, null, {timeout:120000});
   await idle();
   await page.waitForTimeout(2500);
   const results = [];
@@ -45,7 +45,7 @@ async function measure(page) {
         release_to_last_frame_ms:Math.max(0,m.frames.at(-1)-released),input_duration_ms:released,
         final_value:Number(document.getElementById(`develop-${field}-value`).value),
         final_rendered:requests.at(-1)?.args.settings[field], final_bound:requests.at(-1)?.args.bound,
-        bounds:requests.map(r=>r.args.bound),requests:requests.map(r=>({bound:r.args.bound,start:r.start-m.started,end:r.end-m.started})),events:m.events};
+        bounds:requests.map(r=>r.args.bound),requests:requests.map(r=>({bound:r.args.bound,start:r.start-m.started,end:r.end-m.started,render_ms:r.render_ms})),events:m.events};
     }, {field,released});
     assert.ok(result.inputs>10, 'Native pointer drag must generate inputs');
     assert.equal(result.final_bound,1600, 'Release must restore display quality');

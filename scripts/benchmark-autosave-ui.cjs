@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const {writeFile} = require('node:fs/promises');
 module.exports.measure = async page => {
   await page.click('#module-develop');
-  await page.waitForFunction(()=>document.querySelector('#full-image').src.startsWith('data:image/png') && realPreviewPending===0, null, {timeout:120000});
+  await page.waitForFunction(()=>/^(?:data:image\/png|blob:)/.test(document.querySelector('#full-image').src) && realPreviewPending===0, null, {timeout:120000});
   const results=[];
   for(const bound of [1600,0]) {
     if(bound===0) await page.click('#high-quality');

@@ -4,7 +4,7 @@ import type { CatalogRemoval } from '../backend';
 import type { Photo, Preview, Root, PhotoMetadata } from '../models';
 
 export interface ThumbnailLoader {
-  (photo: Photo, complete: (preview: Preview) => void, failed: (error: unknown) => void, alive: () => boolean, repair: boolean): void;
+  (photo: Photo, complete: (preview: Preview) => void, failed: (error: unknown) => void, alive: () => boolean, visible: () => boolean, repair: boolean): void;
 }
 export function PhotoRotationButtons({ grid, disabled, rotate }: {
   grid?: boolean; disabled?: boolean; rotate?(turns: number): void;
@@ -20,19 +20,21 @@ export function PhotoRotationButtons({ grid, disabled, rotate }: {
   });
 }
 interface TileProps {
-  photo: Photo; index: number; film: boolean; selected: boolean; active: boolean; adjusted: boolean; style?: CSSProperties;
+  photo: Photo; index: number; film: boolean; visible: boolean; selected: boolean; active: boolean; adjusted: boolean; style?: CSSProperties;
   source(path: string): string; load: ThumbnailLoader; sizeLabel: string;
   select(event?: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }): Promise<boolean>;
   menu(event: MouseEvent | KeyboardEvent): void; open(): Promise<void>;
   element(node: HTMLButtonElement | null): void;
 }
-export function PhotoTile({ photo, index, film, selected, active, adjusted, style, source, load, sizeLabel, select, menu, open, element }: TileProps) {
+export function PhotoTile({ photo, index, film, visible, selected, active, adjusted, style, source, load, sizeLabel, select, menu, open, element }: TileProps) {
   const flagLabel = photo.flag === -1 ? t('除外') : photo.flag === 1 ? t('採用') : '';
   const ratingLabel = photo.rating ? `${t('評価')} ${photo.rating}/5` : '';
   const [preview, setPreview] = useState<Preview | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [failure, setFailure] = useState('');
   const [attempt, setAttempt] = useState(0);
+  const inViewport = useRef(visible);
+  inViewport.current = visible;
   const thumb = useRef<HTMLDivElement>(null), image = useRef<HTMLImageElement>(null), badge = useRef<SVGSVGElement>(null);
   useLayoutEffect(() => {
     if (!adjusted || !loaded) return;
@@ -55,7 +57,7 @@ export function PhotoTile({ photo, index, film, selected, active, adjusted, styl
       setPreview(previous => previous?.inline_image ? null : previous);
       setFailure(String(error));
       if (!attempt) setAttempt(1);
-    }, () => mounted, attempt > 0);
+    }, () => mounted, () => inViewport.current, attempt > 0);
     return () => { mounted = false; };
   }, [photo.id, photo.modified, photo.size, attempt, load]);
   return <button ref={element} className={`${film ? 'film-tile' : 'tile'}${selected ? ' selected' : ''}${active ? ' active-photo' : ''}${photo.flag === -1 ? ' rejected' : ''}`}

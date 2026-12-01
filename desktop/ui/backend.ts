@@ -134,7 +134,46 @@ export function command<K extends keyof Commands>(
   name: K,
   ...args: Commands[K]['args'] extends undefined ? [] : [Commands[K]['args']]
 ): Promise<Commands[K]['result']> {
+  if (name === 'develop_preview') {
+    return window.__TAURI__.core.invoke<DevelopedPreview | ArrayBuffer | number[]>(name, {...args[0], binary:true})
+      .then(decodePreview) as Promise<Commands[K]['result']>;
+  }
   return window.__TAURI__.core.invoke(name, args[0]);
+}
+
+function decodePreview(value: DevelopedPreview | ArrayBuffer | number[]): DevelopedPreview {
+  if (!(value instanceof ArrayBuffer) && !Array.isArray(value)) return value;
+  const buffer = Array.isArray(value) ? Uint8Array.from(value).buffer : value;
+  const end = buffer.byteLength - 4;
+  if (end < 1) throw new Error('Invalid preview response');
+  const metadataSize = new DataView(buffer).getUint32(end, true);
+  const imageSize = end - metadataSize;
+  if (imageSize <= 0 || !metadataSize) throw new Error('Invalid preview size');
+  const frame: DevelopedPreview = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, imageSize, metadataSize)));
+  if (frame.image_bytes !== imageSize) throw new Error('Incomplete preview image');
+  frame.blob = new Blob([new Uint8Array(buffer, 0, imageSize)], {type:'image/png'});
+  return frame;
+}
+
+// Each displayed view owns at most one object URL. A pending decoder owns its own until it commits.
+export class PreviewSource {
+  private blob?: Blob;
+  private url = '';
+  get(frame: DevelopedPreview) {
+    if (this.blob !== frame.blob) {
+      this.clear();
+      if (frame.blob) {
+        this.url = URL.createObjectURL(frame.blob);
+        this.blob = frame.blob;
+      }
+    }
+    return this.url || frame.inline_image || convertFileSrc(frame.path);
+  }
+  clear() {
+    if (this.url) URL.revokeObjectURL(this.url);
+    this.url = '';
+    this.blob = undefined;
+  }
 }
 
 export type Invoke = typeof command;

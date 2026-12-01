@@ -1,7 +1,7 @@
 import { createView } from './components/view';
 import { DevelopToolsLayout } from './components/DevelopToolsLayout';
 import { createElement, type ReactNode } from 'react';
-import { convertFileSrc, workflow as nativeWorkflow } from './backend';
+import { PreviewSource, workflow as nativeWorkflow } from './backend';
 import type { Invoke } from './backend';
 import type { Settings, SettingsPatch, SettingKey, Mask, Shape, Point, Crop, Edit, ErrorHandler, SavedRecipe, WorkflowRequest, DevelopedPreview } from './models';
 interface ToolOptions { invoke: Invoke; get(): { settings: Settings | null; defaults: Settings | null }; edit: Edit; interact(change: (settings: Settings) => void): void; finishGesture(): void; refresh(): void; error: ErrorHandler; selectedIds(): number[]; selectionChanged(): void; save(): Promise<boolean>; busy(value?: boolean): boolean; rendering(): boolean; status(text: string): void; saved(id: number): void }
@@ -38,7 +38,8 @@ export function createDevelopTools({
     reference: Settings | null = null;
   let ratioLocked = true;
   let angleAdjusting = false;
-  let surround: {recipe: Settings; src: string} | null = null;
+  const surroundSource = new PreviewSource();
+  let surround: {recipe: Settings; frame: DevelopedPreview} | null = null;
   let displayedAngle = 0;
   let photoOffset: Point = [0, 0];
   const maskImages = new Map<string, string>();
@@ -223,9 +224,14 @@ export function createDevelopTools({
         const a = scale * Math.cos(radians), b = scale * Math.sin(radians) * aspect, c = -scale * Math.sin(radians) / aspect;
         const extent = 1 + Math.max(Math.abs(a) + Math.abs(c), Math.abs(b) + Math.abs(a));
         overlay.push(<g key="crop-surround" pointerEvents="none">
-          <defs><clipPath id="crop-outside-canvas"><path clipRule="evenodd" d={`M${-extent} ${-extent}H${extent}V${extent}H${-extent}Z M0 0V1H1V0Z`} /></clipPath></defs>
-          <g clipPath="url(#crop-outside-canvas)"><image data-crop-surround="" href={surround.src} width="1" height="1" preserveAspectRatio="none"
-            transform={`matrix(${a} ${b} ${c} ${a} ${(1-a-c)/2} ${(1-b-a)/2})`} /></g>
+          <defs>
+            <clipPath id="crop-outside-canvas"><path clipRule="evenodd" d={`M${-extent} ${-extent}H${extent}V${extent}H${-extent}Z M0 0V1H1V0Z`} /></clipPath>
+            <filter id="crop-surround-dim" colorInterpolationFilters="sRGB">
+              <feColorMatrix values=".4667 0 0 0 0  0 .4667 0 0 0  0 0 .4667 0 0  0 0 0 1 0" />
+            </filter>
+          </defs>
+          <g clipPath="url(#crop-outside-canvas)"><image data-crop-surround="" href={surroundSource.get(surround.frame)} width="1" height="1" preserveAspectRatio="none"
+            filter="url(#crop-surround-dim)" transform={`matrix(${a} ${b} ${c} ${a} ${(1-a-c)/2} ${(1-b-a)/2})`} /></g>
         </g>);
       }
       const ratio = currentCropRatio();
@@ -802,21 +808,23 @@ export function createDevelopTools({
     draw();
   }
 
-  async function loadLists() {
+  type ListKind = 'preset' | 'snapshot';
+  const listVersions = {preset:0, snapshot:0};
+  async function loadList(kind: ListKind) {
     const id = currentId;
+    const version = ++listVersions[kind];
+    const select = $(kind === 'preset' ? 'user-presets' : 'snapshot-list');
+    if (!id || $('sidebar').hidden || !select.closest('details')?.open) return;
     try {
-      const values = await Promise.all([
-        workflow({ action: "list", item_id: null }),
-        workflow({ action: "list", item_id: id }),
-      ]);
-      if (id !== currentId) return;
-      [presets, snapshots] = values;
-      options($("user-presets"), presets, t("プリセットを選択"));
-      options($("snapshot-list"), snapshots, t("スナップショットを選択"));
+      const rows = await workflow({ action: 'list', item_id: kind === 'preset' ? null : id });
+      if (id !== currentId || version !== listVersions[kind]) return;
+      if (kind === 'preset') presets = rows; else snapshots = rows;
+      options(select, rows, kind === 'preset' ? t("プリセットを選択") : t("スナップショットを選択"));
     } catch (failure) {
-      error(failure);
+      if (id === currentId && version === listVersions[kind]) error(failure);
     }
   }
+  function loadVisibleLists() { void loadList('preset'); void loadList('snapshot'); }
   function name() {
     const value = $("recipe-name").value.trim();
     if (!value) throw new Error(t("保存名を入力してください"));
@@ -838,7 +846,9 @@ export function createDevelopTools({
         $(kind === "preset" ? "user-presets" : "snapshot-list").value,
     );
   }
-  for (const kind of ["preset", "snapshot"]) {
+  for (const kind of ["preset", "snapshot"] as const) {
+    const panel = $(kind === 'preset' ? 'user-presets' : 'snapshot-list').closest('details')!;
+    panel.addEventListener('toggle', () => { if (panel.open) void loadList(kind); });
     action(`${kind}-save`, async () => {
       await workflow({
         action: "store",
@@ -847,20 +857,20 @@ export function createDevelopTools({
         settings: get().settings!,
         fields: fields(),
       });
-      await loadLists();
+      await loadList(kind);
     });
     action(`${kind}-rename`, async () => {
       const value = row(kind);
       if (value) {
         await workflow({ action: "rename", id: value.id, name: name() });
-        await loadLists();
+        await loadList(kind);
       }
     });
     action(`${kind}-delete`, async () => {
       const value = row(kind);
       if (value) {
         await workflow({ action: "delete", id: value.id });
-        await loadLists();
+        await loadList(kind);
       }
     });
   }
@@ -909,7 +919,7 @@ export function createDevelopTools({
         settings: { ...copy(get().defaults!), ...value },
         fields: Object.keys(value).filter((key) => key !== "version"),
       });
-      await loadLists();
+      await loadList('preset');
     }
   });
   $("fields-modified").onclick = () => {
@@ -977,12 +987,15 @@ export function createDevelopTools({
       if ((mode !== 'crop' && mode !== 'straighten') || !recipe.angle) return null;
       const source = {...recipe, angle: 0};
       if (surround && JSON.stringify(surround.recipe) === JSON.stringify(source)) return null;
+      surroundSource.clear();
       surround = null;
       return source;
     },
     rememberSurround(recipe: Settings, result: DevelopedPreview) {
-      if (!recipe.angle && !recipe.constrain_crop && recipe.crop[2] === 1 && recipe.crop[3] === 1)
-        surround = {recipe, src: result.inline_image ?? convertFileSrc(result.path)};
+      if (!recipe.angle && !recipe.constrain_crop && recipe.crop[2] === 1 && recipe.crop[3] === 1) {
+        surroundSource.clear();
+        surround = {recipe, frame:result};
+      }
     },
     displayed(recipe: Settings) {
       displayedAngle = recipe.angle;
@@ -1016,6 +1029,11 @@ export function createDevelopTools({
     select(id: number | null | undefined, old: Settings | null) {
       if (old) previous = copy(old);
       currentId = id ?? null;
+      if (snapshots.length) {
+        snapshots = [];
+        options($("snapshot-list"), snapshots, t("スナップショットを選択"));
+      }
+      surroundSource.clear();
       surround = null;
       displayedAngle = 0;
       ratioLocked = true; $('crop-ratio').value = 'original';
@@ -1028,8 +1046,9 @@ export function createDevelopTools({
       $("compare-mode").value = "";
       $("auto-sync").checked = false;
       draw();
-      if (id) loadLists();
+      if (id) loadVisibleLists();
     },
+    loadVisibleLists,
     showLevelGrid(value: boolean) {
       if (angleAdjusting === value) return;
       angleAdjusting = value;

@@ -163,10 +163,15 @@ async function run() {
               window.realPreviewPending++;
               try {
                 const endpoint = command === 'warm_develop_preview' ? developEndpoint + '/warm' : developEndpoint;
-                const result = await fetch(endpoint, {method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify(args)}).then(response => response.json());
+                const response = await fetch(endpoint, {method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify(args)});
+                const binary = response.headers.get('Content-Type') === 'application/octet-stream';
+                const result = binary ? await response.arrayBuffer() : await response.json();
                 if (result?.error) throw Error(result.error);
                 if (command === 'warm_develop_preview') return;
-                call.end = performance.now(); call.render_ms = result.info.elapsed_ms;
+                call.end = performance.now();
+                const metaLength = binary && new DataView(result).getUint32(result.byteLength - 4, true);
+                const frame = binary ? JSON.parse(new TextDecoder().decode(new Uint8Array(result, result.byteLength - 4 - metaLength, metaLength))) : result;
+                call.render_ms = frame.info.elapsed_ms;
                 window.realRenderedExposure = args.settings.exposure;
                 return result;
               } finally { window.realPreviewPending--; }
@@ -346,6 +351,7 @@ async function run() {
               return { 'カメラ': `Camera ${args.id}`, 'ISO': '400', '絞り': 'f/2.8', ...(args.id === 1 ? {'焦点距離':'24 mm', 'シャッター速度':'1/250 秒'} : {}) };
             }
             if (command === 'preview') {
+              if (!args.large && window.thumbnailGate) await window.thumbnailGate;
               if (location.search.includes('cameraThumbnail') && !args.large && args.id === 1) {
                 if (args.cameraFirst) return {path:'', inline_image:window.__TAURI__.core.convertFileSrc('camera-image'),
                   width:384,height:256,render_width:384,render_height:256};
@@ -400,6 +406,7 @@ async function run() {
             }
             if (command === 'develop_preview') {
               if (window.failDevelopPreview) throw Error('Injected preview failure');
+              if (window.holdFitUpgrade && [4096,0].includes(args.bound)) await window.holdFitUpgrade;
               if (window.holdDevelopPreview) await new Promise(resolve => {
                 window.releaseDevelopPreview = () => { window.releaseDevelopPreview = null; resolve(); };
               });

@@ -30,5 +30,20 @@ module.exports = async function testHistogram(page, url) {
   assert.equal(await page.getAttribute('#develop-clip-shadows', 'aria-label'), '黒つぶれ：なし');
   assert.equal(await page.locator('#develop-clip-highlights').evaluate(node => node.style.color), 'rgb(220, 35, 35)');
   assert.ok((await page.getAttribute('#develop-hist-common', 'points')).split(' ').every(point => point.endsWith(',90')), 'empty shared channel must stay on the baseline');
+  await page.click('.histogram-panel summary');
+  await page.evaluate(() => {
+    window.histogramWrites = 0;
+    new MutationObserver(records => window.histogramWrites += records.length)
+      .observe(document.querySelector('#develop-hist-common'), {attributes:true,attributeFilter:['points']});
+    window.histogramFixture = Array.from({length:3}, () => Array.from({length:256}, (_, i) => i === 120 ? 100 : 0));
+    const slider = document.querySelector('#develop-exposure');
+    slider.value = '0.75'; slider.dispatchEvent(new Event('input', {bubbles:true})); slider.dispatchEvent(new Event('change', {bubbles:true}));
+  });
+  await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-2-0.75-1600'));
+  assert.equal(await page.evaluate(() => histogramWrites), 0);
+  const requests = await page.evaluate(() => calls.filter(c => c.command === 'develop_preview').length);
+  await page.click('.histogram-panel summary');
+  await page.waitForFunction(() => document.querySelector('#develop-hist-common').getAttribute('points').includes('120,5 '));
+  assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'develop_preview').length), requests);
   console.log('Histogram: RGB overlap, clipping indicators, four metadata fields, missing values and collapse passed.');
 };

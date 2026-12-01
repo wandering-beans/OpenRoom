@@ -5,7 +5,7 @@ const adaptive = process.env.AE_ADAPTIVE_PREVIEW !== '0';
 
 async function measure(page) {
   await page.click('#module-develop');
-  await page.waitForFunction(() => document.querySelector('#full-image').src.startsWith('data:image/png') && document.querySelector('#full-image').naturalWidth > 0, null, {timeout:120000});
+  await page.waitForFunction(() => /^(?:data:image\/png|blob:)/.test(document.querySelector('#full-image').src) && document.querySelector('#full-image').naturalWidth > 0, null, {timeout:120000});
   if (process.env.AE_CONTINUOUS) return measureContinuous(page);
   const results = [];
   for (const bound of [1600, 0]) {

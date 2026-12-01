@@ -82,6 +82,7 @@ export function createDevelop({
     if (handle) controls.set(key, handle); else controls.delete(key);
   };
   const historyView = createView($('develop-history-list'));
+  let historyNeedsRefresh = false;
   let rawInfo: RawInfo | null = null, rasterTemperature: number | null = null, whiteBalanceReady = false;
   let lensProfiles: [string, number][] = [];
   let autoCaSupported = false;
@@ -394,6 +395,12 @@ export function createDevelop({
       indicator.setAttribute('aria-label', description);
     }
   }
+  let pendingHistogram: DevelopedPreview['info']['histogram'] | null = null;
+  let histogramVisible = false;
+  new IntersectionObserver(([entry]) => {
+    histogramVisible = entry.isIntersecting;
+    drawHistogram();
+  }).observe($('develop-histogram'));
   function histogram(result: DevelopedPreview) {
     const base = result.base, profiles = base.lens_profiles ?? [];
     const controlsChanged = !whiteBalanceReady || Boolean(rawInfo) !== Boolean(base.raw)
@@ -406,17 +413,24 @@ export function createDevelop({
     const colorNote = result.base.color_note.split(' / ').map(part => t(part)).join(' / ');
     $('raw-profile-name').textContent = colorNote.split(" / ").slice(1).join(" / ");
     if (controlsChanged) { setLensProfiles(profiles); sync(); }
-    const [red, green, blue] = result.info.histogram;
+    $('develop-histogram').setAttribute('title', t("{0}\n{1} × {2}・描画 {3} ms", colorNote, result.info.width, result.info.height, Math.round(result.info.elapsed_ms)));
+    pendingHistogram = result.info.histogram;
+    drawHistogram();
+  }
+  function drawHistogram() {
+    if (!histogramVisible || !pendingHistogram) return;
+    const binsByChannel = pendingHistogram;
+    pendingHistogram = null;
+    const [red, green, blue] = binsByChannel;
     const maximum = Math.sqrt(Math.max(1, ...red, ...green, ...blue));
     const point = (value: number, i: number) => `${i},${90 - Math.sqrt(value) / maximum * 85}`;
-    for (const [channel, bins] of result.info.histogram.entries()) {
+    for (const [channel, bins] of binsByChannel.entries()) {
       const points = bins.map(point).join(' ');
       $(`develop-hist-${channel}`).setAttribute('points', `0,90 ${points} 255,90`);
     }
     const common = red.map((value, i) => point(Math.min(value, green[i], blue[i]), i)).join(' ');
     $('develop-hist-common').setAttribute('points', `0,90 ${common} 255,90`);
-    clippingIndicators(result.info.histogram);
-    $('develop-histogram').setAttribute('title', t("{0}\n{1} × {2}・描画 {3} ms", colorNote, result.info.width, result.info.height, Math.round(result.info.elapsed_ms)));
+    clippingIndicators(binsByChannel);
   }
   function schedule(continuous = false) {
     pending = true;
@@ -438,14 +452,23 @@ export function createDevelop({
           || Math.max(result.base.source_width, result.base.source_height) <= size) return size;
       return fitPreviewBound(result.info, size);
     }
-    async function preview(recipe: Settings, size: number) {
+    async function display(recipe: Settings, result: DevelopedPreview) {
+      if (!current() || !await show(result, gestureRender, current) || !current()) return false;
+      tools.rememberSurround(recipe, result);
+      tools.displayed(recipe);
+      histogram(result);
+      return true;
+    }
+    async function preview(recipe: Settings, size: number, main = false) {
       const args = {id, settings: recipe, bound: size};
       let result = await invoke('develop_preview', args);
       while (current()) {
         const next = nextSize(result, size);
         if (next === size) break;
         size = next;
-        result = await invoke('develop_preview', {...args, bound: size});
+        // Fit can need another tier after cropping. Show the available pixels during that render.
+        const upgrade = invoke('develop_preview', {...args, bound: size});
+        [result] = await Promise.all([upgrade, main && display(recipe, result)]);
       }
       return {result, size};
     }
@@ -453,22 +476,13 @@ export function createDevelop({
     try {
       const recipe = tools.previewSettings(before ? defaults! : settings);
       const source = tools.missingSurround(recipe);
-      if (source) {
-        // A missing context frame must not prevent the main photo from rendering.
-        const context = await invoke('develop_preview', {id, settings: source, bound: 384}).catch(() => null);
-        if (!current()) return;
-        if (context) tools.rememberSurround(source, context);
-      }
-      const frame = await preview(recipe, previewBound);
+      const frame = await preview(recipe, previewBound, true);
       const {result} = frame;
-      if (current() && await show(result, gestureRender, current) && current()) {
+      if (await display(recipe, result) && current()) {
         if (!interactivePrepared) {
           interactivePrepared = true;
           if (!gestureRender) void invoke('warm_develop_preview', {id, settings:recipe}).catch(() => {});
         }
-        tools.rememberSurround(recipe, result);
-        tools.displayed(recipe);
-        histogram(result);
         const comparison=tools.comparison();
         if (comparison && !interacting) {
           let cached = comparisonFrame;
@@ -482,6 +496,11 @@ export function createDevelop({
           compare(cached.result, comparison.mode);
         } else if (!comparison) { comparisonFrame = null; compare(null); }
 
+        if (source && !pending) {
+          const context = await invoke('develop_preview', {id, settings: source, bound: 384}).catch(() => null);
+          if (!current()) return;
+          if (context) { tools.rememberSurround(source, context); tools.displayed(recipe); }
+        }
         if (!saveFailed) status(before ? t("変更前を表示中") : interacting || dirty() ? t("編集中") : t("保存済み"));
       }
     } catch (failure) {
@@ -509,11 +528,12 @@ export function createDevelop({
     rasterTemperature = null;
     whiteBalanceReady = false;
     placeholder(next ?? null);
+    pendingHistogram = null;
     $('develop-histogram').removeAttribute('title');
     for (const channel of [0, 1, 2, 'common']) $(`develop-hist-${channel}`).setAttribute('points','0,90 255,90');
     clippingIndicators(null);
     item = next ?? null; settings = baseline = null; undo = []; redo = []; gesture = null; gestureOwner = null; interacting = false; before = false; bound = 1600;
-    conflict = null; pendingStep = null; historyRows = []; ++historyToken;
+    conflict = null; pendingStep = null; historyRows = []; ++historyToken; historyNeedsRefresh = false;
     historyView.render(null); $('develop-history-more').hidden = true;
     $('develop-history-empty').hidden = false;
     $('develop-ai-denoise').hidden = true;
@@ -590,6 +610,8 @@ export function createDevelop({
   }
   async function refreshHistory(more = false) {
     if (!item) return;
+    historyNeedsRefresh = Boolean($('sidebar').hidden) || !$('develop-history-panel').open;
+    if (historyNeedsRefresh) return;
     const token = ++historyToken, selection = epoch, id = item.id;
     try {
       const rows = await invoke('develop_history', { id, before: more ? historyRows.at(-1)?.id ?? null : null });
@@ -602,6 +624,8 @@ export function createDevelop({
       $('develop-history-empty').hidden = historyRows.length > 0;
     } catch (failure) { if (selection === epoch && token === historyToken) error(failure); }
   }
+  function revealHistory() { if (active && historyNeedsRefresh) void refreshHistory(); }
+  $('develop-history-panel').addEventListener('toggle', revealHistory);
   async function restoreHistory(row: HistoryRow) {
     if (!item || !settings || loading || leaving || exporting) return;
     leaving = true; buttons();
@@ -780,6 +804,7 @@ export function createDevelop({
     get dirty() { return dirty(); },
     get busy() { return loading || saving || exporting || leaving || Boolean(gesture); },
     select,
+    revealSidebar() { if (active) { revealHistory(); tools.loadVisibleLists(); } },
     copySettings,
     pasteSettings,
     rotate(turns: number) { if (active && settings) edit(value => { value.quarter_turns = (value.quarter_turns + turns + 4) % 4; }); },

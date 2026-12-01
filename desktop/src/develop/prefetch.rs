@@ -145,13 +145,9 @@ impl Entry {
                     == (self.frame.info.width, self.frame.info.height),
             "Invalid prefetched image"
         );
-        let png = std::fs::read(path)?;
         // The UI may finish loading after navigation has already deleted this entry.
         frame.path.clear();
-        frame.inline_image = Some(format!(
-            "data:image/png;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(png)
-        ));
+        frame.png = std::fs::read(path)?;
         Ok(frame)
     }
 }
@@ -371,7 +367,7 @@ fn write_frame(directory: &Path, rendered: engine::RenderedImage, mut info: Base
     Ok(DevelopedPreview {
         source_version: String::new(), // The parent attaches its validated source key on delivery.
         path: output.to_string_lossy().into_owned(),
-        inline_image: None,
+        png: Vec::new(),
         image_bytes: std::fs::metadata(output)?.len(),
         info: rendered.info,
         base: info,
@@ -460,14 +456,7 @@ mod tests {
             tauri::async_runtime::block_on(preview_inner(&state, &develop, id, settings, 1600))
                 .unwrap();
         let warm_ms = started.elapsed().as_secs_f64() * 1000.;
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(
-                warm.inline_image
-                    .unwrap()
-                    .strip_prefix("data:image/png;base64,")
-                    .unwrap(),
-            )
-            .unwrap();
+        let png = warm.png;
         assert_eq!(
             image::load_from_memory(&png).unwrap().into_rgba8(),
             expected
@@ -579,15 +568,7 @@ mod tests {
             1600,
         ))
         .unwrap();
-        let png = base64::engine::general_purpose::STANDARD
-            .decode(
-                frame
-                    .inline_image
-                    .unwrap()
-                    .strip_prefix("data:image/png;base64,")
-                    .unwrap(),
-            )
-            .unwrap();
+        let png = frame.png;
         assert_eq!(png, expected);
         assert_eq!(
             image::load_from_memory(&png).unwrap().into_rgba8(),
@@ -697,12 +678,12 @@ mod tests {
                 .publish(id, &develop.prefetch.flight(id, &request), entry);
             drop(owner);
             assert!(
-                tokio::time::timeout(Duration::from_secs(2), consumer)
+                !tokio::time::timeout(Duration::from_secs(2), consumer)
                     .await
                     .unwrap()
                     .unwrap()
-                    .inline_image
-                    .is_some()
+                    .png
+                    .is_empty()
             );
         });
         develop.shutdown();

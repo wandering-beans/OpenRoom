@@ -5,7 +5,7 @@ import type { ReactNode, CSSProperties } from 'react';
 import type { CatalogRemoval, Commands, TrashPlan } from './backend';
 import type { Detail, Photo, Root, Folder, Cursor, Preview, PhotoMetadata, ViewMode, Module, Focus, Query, UiState, PreviewProgress, ScanProgress, Recipe } from './models';
 interface Anchor extends Focus { clientX: number; clientY: number }
-interface ThumbnailJob { item: Photo; key: string; token: number; alive(): boolean; complete(result: Preview): void; failed(error: unknown): void; repair: boolean }
+interface ThumbnailJob { item: Photo; key: string; token: number; alive(): boolean; visible(): boolean; complete(result: Preview): void; failed(error: unknown): void; repair: boolean }
 import { element as $ } from './dom';
 import { t, language, errorText } from './i18n';
 import { createLibraryFilters } from "./library-filters";
@@ -15,7 +15,7 @@ import { startMcp } from "./mcp";
 import { createPreferences } from "./components/Preferences";
 import { initSidebar } from "./sidebar";
 import { createReview } from "./review";
-import { invoke as nativeInvoke, convertFileSrc, listen } from './backend';
+import { invoke as nativeInvoke, convertFileSrc, listen, PreviewSource } from './backend';
 function invoke<K extends keyof Commands>(name: K, ...args: Commands[K]['args'] extends undefined ? [] : [Commands[K]['args']]): Promise<Commands[K]['result']> {
   return nativeInvoke(name, ...args).catch(error => Promise.reject(errorText(error)));
 }
@@ -54,6 +54,7 @@ let pendingPhotoKey: string | null = null;
 const gridTiles = new Map<number, HTMLButtonElement>(), filmTiles = new Map<number, HTMLButtonElement>();
 const thumbnailJobs: ThumbnailJob[] = [];
 let thumbnailWorkers = 0;
+let thumbnailPumpScheduled = false;
 let preparingPreviews = false;
 const previewBatches: { rootId: number | null; pendingOnly: boolean }[] = [];
 let previewProgress = '';
@@ -83,6 +84,8 @@ async function setPhotoAttributes(attributes: Partial<Pick<Photo, 'rating' | 'fl
     else libraryFilters.refresh();
   } catch (failure) {showError(failure);}
 }
+let visibleDevelopSource = new PreviewSource();
+const comparisonSource = new PreviewSource();
 const develop = createDevelop({
   async addedPhoto(id) {
     await loadFolders();
@@ -107,7 +110,8 @@ const develop = createDevelop({
   compare(result,mode){
     const image=$('compare-image');
     if (!result && image.hidden) return;
-    const src = result && (result.inline_image ?? convertFileSrc(result.path));
+    const src = result && comparisonSource.get(result);
+    if (!result) comparisonSource.clear();
     if (src && !image.hidden && image.getAttribute('src') === src && $('image-area').dataset.compare === mode) return;
     image.hidden=!result; $('image-area').dataset.compare=result?mode:'';
     if (result && src) {
@@ -122,6 +126,7 @@ const develop = createDevelop({
     const image = $('full-image');
     image.onload = image.onerror = null;
     if (key && key === libraryImageKey && !image.hidden) return;
+    visibleDevelopSource.clear();
     currentPreview = null;
     const preview = key && (largePreviews.get(`${key}:1600`) || readyThumbnails.get(key));
     if (preview && item) {
@@ -146,21 +151,26 @@ const develop = createDevelop({
     decoded.src = src;
     await decoded.decode();
     if (!current()) return;
+    visibleDevelopSource.clear();
     currentPreview = {...preview, bound:1600};
     setPreviewImage(currentPreview, itemKey(item));
     image.alt = item.name;
     $('view-message').hidden = true;
   },
   async show(result, interactive, current) {
+    const candidate = new PreviewSource();
+    const src = candidate.get(result);
     const decoded = new Image();
     decoded.crossOrigin = 'anonymous';
-    decoded.src = result.inline_image ?? convertFileSrc(result.path);
-    await decoded.decode();
-    if (!current()) return false;
+    decoded.src = src;
+    try { await decoded.decode(); } catch (error) { candidate.clear(); throw error; }
+    if (!current()) { candidate.clear(); return false; }
+    visibleDevelopSource.clear();
+    visibleDevelopSource = candidate;
     // Changing preview resolution must not shrink a photo viewed at 100% while dragging.
     const displayScale = interactive && currentPreview
       ? Math.max(currentPreview.render_width, currentPreview.render_height) / Math.max(result.info.width, result.info.height) : 1;
-    currentPreview = { path: result.path, inline_image: result.inline_image, width: result.info.width, height: result.info.height,
+    currentPreview = { path: result.path, inline_image: src, width: result.info.width, height: result.info.height,
       render_width: Math.round(result.info.width * displayScale), render_height: Math.round(result.info.height * displayScale), bound: 1600 };
     const image = $('full-image');
     image.alt = items[selected]?.name || t("現像プレビュー");
@@ -168,7 +178,7 @@ const develop = createDevelop({
     image.onload = () => { $('view-message').hidden = true; };
     image.onerror = () => { $('view-message').textContent = t("現像画像を読み込めません"); $('view-message').hidden = false; };
     setPreviewImage(currentPreview);
-    if (!$('sidebar').hidden) showDevelopNavigator();
+    showDevelopNavigator();
     return true;
   },
   saved(id, refreshPreview = true, recipe) {
@@ -391,7 +401,7 @@ async function setModule(name: Module) {
   $('sidebar').hidden = !sidebarVisible[name];
   updatePanelButton('sidebar');
   ++viewEpoch; ++qualityEpoch;
-  if (!isDevelop) $('full-image').hidden = true;
+  if (!isDevelop) { $('full-image').hidden = true; visibleDevelopSource.clear(); }
   $('library-inspector').hidden = true;
   document.body.classList.toggle('develop-mode', isDevelop);
   for (const module of ['library', 'develop']) {
@@ -685,22 +695,28 @@ function clearTiles() {
   gridTiles.clear(); filmTiles.clear();
 }
 function scheduleDraw() {
-  cancelAnimationFrame(drawFrame);
-  drawFrame = requestAnimationFrame(draw);
+  if (!drawFrame) drawFrame = requestAnimationFrame(() => { drawFrame = 0; draw(); });
 }
 function draw() {
   if (viewMode === 'grid') drawGrid();
   if (!filmstrip.hidden) drawFilmstrip();
-  pumpThumbnails();
+  if (thumbnailJobs.length && !thumbnailPumpScheduled) pumpThumbnails();
 }
-const loadThumbnail: ThumbnailLoader = (item, complete, failed, alive, repair) => {
-  thumbnailJobs.push({ item, key: itemKey(item), token: epoch, complete, failed, alive, repair });
-  pumpThumbnails();
+const loadThumbnail: ThumbnailLoader = (item, complete, failed, alive, visible, repair) => {
+  const key = itemKey(item);
+  const cached = !repair && readyThumbnails.get(key);
+  if (cached) { complete(cached); return; }
+  thumbnailJobs.push({ item, key, token: epoch, complete, failed, alive, visible, repair });
+  // Both views enqueue their tiles during the same draw.
+  if (!thumbnailPumpScheduled) {
+    thumbnailPumpScheduled = true;
+    queueMicrotask(() => { thumbnailPumpScheduled = false; pumpThumbnails(); });
+  }
 };
-function photoTile(index: number, film: boolean, style: CSSProperties) {
+function photoTile(index: number, film: boolean, visible: boolean, style: CSSProperties) {
   const item = items[index], tiles = film ? filmTiles : gridTiles;
   const tile = <PhotoTile key={itemKey(item)} photo={item} index={index} film={film} selected={selectedPhotos.has(item.id)} active={selected === index}
-    adjusted={adjustedPhotos.has(item.id)}
+    adjusted={adjustedPhotos.has(item.id)} visible={visible}
     style={film ? style : undefined} source={convertFileSrc} load={loadThumbnail} sizeLabel={bytes(item.size)}
     element={node => { if (node) tiles.set(index, node); else tiles.delete(index); }}
     select={event => selectPhoto(index, event)} menu={event => { photoMenu(index, event).catch(showError); }}
@@ -720,10 +736,11 @@ function drawGrid() {
   const rowHeight = Math.max(170, Math.round(width));
   grid.style.setProperty('--thumb-height', `${rowHeight - 90}px`);
   grid.style.height = `${Math.ceil(items.length / columns) * rowHeight}px`;
-  const first = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - 2) * columns;
-  const end = Math.min(items.length, (Math.ceil((viewport.scrollTop + viewport.clientHeight) / rowHeight) + 2) * columns);
+  const visibleStart = Math.floor(viewport.scrollTop / rowHeight) * columns;
+  const visibleEnd = Math.ceil((viewport.scrollTop + viewport.clientHeight) / rowHeight) * columns;
+  const first = Math.max(0, visibleStart - 2 * columns), end = Math.min(items.length, visibleEnd + 2 * columns);
   const tiles: ReactNode[] = [];
-  for (let index = first; index < end; index++) tiles.push(photoTile(index, false, {
+  for (let index = first; index < end; index++) tiles.push(photoTile(index, false, index >= visibleStart && index < visibleEnd, {
     width: `${width}px`, height: `${rowHeight}px`, left: `${index % columns * width}px`, top: `${Math.floor(index / columns) * rowHeight}px`,
   }));
   gridView.render(tiles);
@@ -731,10 +748,11 @@ function drawGrid() {
 }
 function drawFilmstrip() {
   filmTrack.style.width = `${items.length * FILM_TILE_WIDTH}px`;
-  const first = Math.max(0, Math.floor(filmstrip.scrollLeft / FILM_TILE_WIDTH) - 2);
-  const end = Math.min(items.length, Math.ceil((filmstrip.scrollLeft + filmstrip.clientWidth) / FILM_TILE_WIDTH) + 2);
+  const visibleStart = Math.floor(filmstrip.scrollLeft / FILM_TILE_WIDTH);
+  const visibleEnd = Math.ceil((filmstrip.scrollLeft + filmstrip.clientWidth) / FILM_TILE_WIDTH);
+  const first = Math.max(0, visibleStart - 2), end = Math.min(items.length, visibleEnd + 2);
   const tiles: ReactNode[] = [];
-  for (let index = first; index < end; index++) tiles.push(photoTile(index, true, { left: `${index * FILM_TILE_WIDTH}px` }));
+  for (let index = first; index < end; index++) tiles.push(photoTile(index, true, index >= visibleStart && index < visibleEnd, { left: `${index * FILM_TILE_WIDTH}px` }));
   filmView.render(tiles);
   if (hasMore && !loading && filmstrip.scrollLeft + filmstrip.clientWidth > filmTrack.offsetWidth - 350) more();
 }
@@ -773,7 +791,10 @@ function thumbnail(item: Photo, repair = false, showCamera?: (preview: Preview) 
 }
 function pumpThumbnails() {
   while (thumbnailWorkers < 8 && thumbnailJobs.length) {
-    const job = thumbnailJobs.shift()!;
+    const firstVisible = thumbnailJobs.findIndex(job => job.visible() && job.alive());
+    // Keep spare slots for newly visible photos when only the scroll margins need work.
+    if (firstVisible < 0 && thumbnailWorkers >= 2) return;
+    const [job] = thumbnailJobs.splice(Math.max(0, firstVisible), 1);
     const current = () => job.token === epoch && job.alive() && job.key === itemKey(job.item);
     if (!current()) continue;
     const cached = !job.repair && readyThumbnails.get(job.key);
@@ -1045,8 +1066,9 @@ function updateSelection() {
   if (!$('library-inspector').hidden) loadPhotoInfo(item, token);
 }
 function showLibraryNavigator(item: Photo) {
+  if (!navigatorVisible()) return;
   const token = selectionEpoch, key = itemKey(item);
-  const current = () => token === selectionEpoch && !develop.active && key === itemKey(item);
+  const current = () => token === selectionEpoch && !develop.active && navigatorVisible() && key === itemKey(item);
   thumbnail(item).then(preview => {
     if (!current()) return;
     const image = $('navigator-image');
@@ -1058,6 +1080,7 @@ function showLibraryNavigator(item: Photo) {
   }).catch(() => {});
 }
 function showDevelopNavigator() {
+  if (!navigatorVisible()) return;
   const image = $('full-image'), navigator = $('navigator-image');
   const src = image.getAttribute('src');
   if (image.hidden || !src) return;
@@ -1065,6 +1088,12 @@ function showDevelopNavigator() {
   if (navigator.getAttribute('src') !== src) navigator.src = src;
   navigator.hidden = false;
 }
+function navigatorVisible() { return !$('sidebar').hidden && $('navigator-panel').open; }
+function refreshNavigator() {
+  if (develop.active) showDevelopNavigator();
+  else if (items[selected]) showLibraryNavigator(items[selected]);
+}
+$('navigator-panel').addEventListener('toggle', refreshNavigator);
 function updatePhotoAttributes() {
   const item = items[selected];
   $('photo-label').value = item?.label || '';
@@ -1135,6 +1164,7 @@ async function setViewMode(mode: ViewMode, changeAllowed = false) {
       if (other) selectedPhotos.add(other.id);
     }
   }
+  if (viewMode === 'grid' && mode !== 'grid') { gridView.render(null); gridTiles.clear(); }
   viewMode = mode;
   $('viewport').hidden = mode !== 'grid';
   $('viewer').hidden = mode !== 'loupe';
@@ -1239,7 +1269,7 @@ function updateNavigatorViewport() {
   const image = $('full-image');
   const thumbnail = $('navigator-image');
   frame.hidden = true;
-  if (!zoom || viewMode !== 'loupe' || image.hidden || thumbnail.hidden || !thumbnail.complete || !thumbnail.naturalWidth) return;
+  if (!zoom || viewMode !== 'loupe' || !navigatorVisible() || image.hidden || thumbnail.hidden || !thumbnail.complete || !thumbnail.naturalWidth) return;
   const photo = image.getBoundingClientRect();
   const area = $('image-area');
   const viewport = area.getBoundingClientRect();
@@ -1285,6 +1315,7 @@ function applyZoom() {
   // Leave room to center any photo point even when the stored preview is narrower than the viewport.
   image.style.margin = zoom ? `${height / 2}px ${width / 2}px` : '0';
   for (const target of [image, $('compare-image')]) {
+    if (target !== image && target.hidden) continue;
     const sourceWidth = Number(target.getAttribute('width'));
     const sourceHeight = Number(target.getAttribute('height'));
     if (!sourceWidth || !sourceHeight) continue;
@@ -1398,7 +1429,7 @@ function toggleFilters(show = $('filter-panel').hidden) {
 }
 function togglePanel(id: string) {
   $(id).hidden = !$(id).hidden;
-  if (id === 'sidebar' && !$(id).hidden && develop.active) showDevelopNavigator();
+  if (id === 'sidebar' && !$(id).hidden) { refreshNavigator(); develop.revealSidebar(); }
   if(id==='library-inspector'&&!$(id).hidden&&items[selected])loadPhotoInfo(items[selected]);
   updatePanelButton(id);
   scheduleDraw();
@@ -1439,6 +1470,7 @@ $('toggle-modulebar').onclick = () => {
 $('toggle-filters').onclick = () => toggleFilters();
 $('toggle-filmstrip').onclick = () => {
   filmstrip.hidden = !filmstrip.hidden;
+  if (filmstrip.hidden) { filmView.render(null); filmTiles.clear(); }
   $('toggle-filmstrip').setAttribute('aria-expanded', String(!filmstrip.hidden));
   $('toggle-filmstrip').textContent = filmstrip.hidden ? '▴' : '▾';
   scheduleDraw();

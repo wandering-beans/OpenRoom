@@ -3,6 +3,7 @@
 #[ignore = "requires AE_PREVIEW_PHOTO, AE_TEST_EXECUTABLE, and AE_BENCH_ADDRESS_FILE"]
 fn frontend_benchmark_server() {
     use std::io::{BufRead, Read, Write};
+    use tauri::ipc::InvokeResponseBody;
     let (_directory, state, _) = fixture();
     let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap())
         .canonicalize()
@@ -63,6 +64,10 @@ fn frontend_benchmark_server() {
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
         let handle = std::thread::spawn(move || {
+            let mut respond = |mime: &str, bytes: &[u8]| {
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                stream.write_all(bytes).unwrap();
+            };
             let result = if stop {
                 serde_json::json!({"stopped":true})
             } else if state_request {
@@ -104,33 +109,33 @@ fn frontend_benchmark_server() {
                 struct Input {
                     settings: Settings,
                     bound: u32,
+                    #[serde(default)]
+                    binary: bool,
                 }
                 let input: Input = serde_json::from_slice(&body).unwrap();
-                let result = tauri::async_runtime::block_on(preview_inner(
+                let result = tauri::async_runtime::block_on(render_preview(
                     &state,
                     &develop,
                     id,
                     input.settings,
                     input.bound,
+                    input.binary,
                 ));
                 match result {
                     Ok(mut frame) => {
-                        if frame.inline_image.is_none() {
-                            frame.inline_image = Some(format!(
-                                "data:image/png;base64,{}",
-                                base64::engine::general_purpose::STANDARD
-                                    .encode(std::fs::read(&frame.path).unwrap())
-                            ));
+                        if frame.png.is_empty() {
+                            frame.png = std::fs::read(&frame.path).unwrap();
                             frame.path.clear();
                         }
-                        serde_json::to_value(frame).unwrap()
+                        return match frame.response(input.binary).unwrap() {
+                            InvokeResponseBody::Raw(bytes) => respond("application/octet-stream", &bytes),
+                            InvokeResponseBody::Json(json) => respond("application/json", json.as_bytes()),
+                        };
                     }
                     Err(error) => serde_json::json!({"error":error}),
                 }
             };
-            let bytes = serde_json::to_vec(&result).unwrap();
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
-            stream.write_all(&bytes).unwrap();
+            respond("application/json", &serde_json::to_vec(&result).unwrap());
         });
         if stop {
             handle.join().unwrap();

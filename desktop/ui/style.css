@@ -302,7 +302,6 @@ footer { height: 17px; flex: none; padding: 0 20px; background: #080808; display
 /* Direct manipulation stays aligned to the displayed image, including zoom/scroll. */
 #develop-overlay { position:fixed; z-index:5; touch-action:none; cursor:crosshair; display:none; }
 #develop-overlay:has([data-crop-surround]) { overflow: visible; }
-#develop-overlay [data-crop-surround] { filter: brightness(46.67%); }
 .tool-options { padding:8px; display:grid; gap:7px; }
 .crop-options { display: grid; gap: 7px; }
 .crop-ratio-row select { flex: 1; min-width: 0; }
