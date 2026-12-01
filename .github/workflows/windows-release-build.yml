@@ -16,6 +16,7 @@ jobs:
       VCPKGRS_TRIPLET: x64-windows-static-md
       VCPKG_MAX_CONCURRENCY: 4
       VCPKG_COMMIT: 661e42cd1600603016ced1d76a15359e7dade9f5
+      VCPKG_TOOL_SHA256: 191ee64b0887af80aad3eff6c5e888ab733d3ef2182885ed4747b4574c201834
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
@@ -46,8 +47,12 @@ jobs:
           git -C $root fetch --depth=1 https://github.com/microsoft/vcpkg.git $env:VCPKG_COMMIT
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           git -C $root checkout --detach FETCH_HEAD
-          & "$root/bootstrap-vcpkg.bat" -disableMetrics
+          $metadata = ConvertFrom-StringData (Get-Content "$root/scripts/vcpkg-tool-metadata.txt" -Raw)
+          $tool = "https://github.com/microsoft/vcpkg-tool/releases/download/$($metadata.VCPKG_TOOL_RELEASE_TAG)/vcpkg.exe"
+          curl.exe -fsSL --retry 3 --retry-all-errors --max-time 120 "${tool}?run=$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" -o "$root/vcpkg.exe"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash "$root/vcpkg.exe" -Algorithm SHA256).Hash -ne $env:VCPKG_TOOL_SHA256) { throw 'Unexpected vcpkg tool digest' }
+          Set-Content "$root/vcpkg.disable-metrics" ''
           & "$root/vcpkg.exe" install 'libheif[aom]:x64-windows-static-md'
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
@@ -57,7 +62,8 @@ jobs:
           "FXC=$($fxc.FullName)" >> $env:GITHUB_ENV
       - run: npm ci --prefix desktop
       - run: python scripts/privacy-check.py --tracked
-      - run: python scripts/build-windows.py
+      - id: installer
+        run: python scripts/build-windows.py
       - name: Record the source packages for the shipped native DLLs
         shell: msys2 {0}
         run: |
@@ -88,6 +94,7 @@ jobs:
             if (-not $app.HasExited) { Stop-Process $app.Id }
           }
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
         with:
           name: windows-release
           path: |
