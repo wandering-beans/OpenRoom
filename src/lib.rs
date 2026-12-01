@@ -1,3 +1,4 @@
+mod derived;
 pub mod library;
 pub mod photo_colors;
 pub mod previews;
@@ -406,7 +407,7 @@ PRAGMA user_version=9; COMMIT;")?;
         steps: &[HistoryEdit],
         expected_revision: i64,
     ) -> Result<i64> {
-        self.write_develop_steps(id, steps, expected_revision, false)
+        Self::write_develop_steps(self.conn.savepoint()?, id, steps, expected_revision, false)
     }
     /// Replace the bounded undo chain and current state in the same revision commit.
     pub fn save_develop_undo(
@@ -419,10 +420,10 @@ PRAGMA user_version=9; COMMIT;")?;
             !states.is_empty() && states.len() <= 11,
             "Invalid undo history"
         );
-        self.write_develop_steps(id, states, expected_revision, true)
+        Self::write_develop_steps(self.conn.savepoint()?, id, states, expected_revision, true)
     }
     fn write_develop_steps(
-        &mut self,
+        transaction: rusqlite::Savepoint<'_>,
         id: i64,
         steps: &[HistoryEdit],
         expected_revision: i64,
@@ -449,12 +450,11 @@ PRAGMA user_version=9; COMMIT;")?;
             "Invalid recipe revision"
         );
         ensure!(
-            self.conn
+            transaction
                 .query_row("SELECT EXISTS(SELECT 1 FROM items WHERE id=?)", [id], |r| r
                     .get::<_, bool>(0))?,
             "Photo is not in this catalog"
         );
-        let transaction = self.conn.savepoint()?;
         // Ordinary callers retain the pre-edit state; UI callers supply their complete undo chain.
         if !replace {
             transaction.execute("INSERT INTO develop_history(item_id,recipe,label,created) SELECT ?,coalesce((SELECT recipe FROM develop_edits WHERE item_id=?),'{\"version\":1}'),'編集開始時の設定',? WHERE NOT EXISTS(SELECT 1 FROM develop_history WHERE item_id=?)",params![id,id,now(),id])?;
@@ -593,6 +593,8 @@ PRAGMA user_version=9; COMMIT;")?;
                 report.cancelled = true;
                 break;
             }
+            // A derived photo can be published while WalkDir is enumerating this root.
+            let last_id: i64 = self.conn.query_row("SELECT coalesce(max(id),0) FROM items", [], |r| r.get(0))?;
             let errors_before = report.errors.len();
             let mut files = Vec::new();
             for entry in WalkDir::new(&root.path)
@@ -679,11 +681,10 @@ PRAGMA user_version=9; COMMIT;")?;
                     }
                     id
                 } else {
-                    tx.prepare_cached("INSERT INTO items(root_id,path,name,name_norm,extension,size,modified,added,identity) VALUES(?,?,?,?,?,?,?,?,?)")?
-                        .execute(params![root.id,f.path,f.name,normalize(&f.name),f.extension,f.size,f.modified,now(),f.identity])?;
+                    let id = insert_file(&tx, root.id, &f)?;
                     report.indexed += 1;
                     changed = true;
-                    tx.last_insert_rowid()
+                    id
                 };
                 tx.prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?
                     .execute([id])?;
@@ -700,7 +701,7 @@ PRAGMA user_version=9; COMMIT;")?;
                 break;
             }
             if complete {
-                let n=tx.execute("UPDATE items SET missing=1 WHERE root_id=? AND missing=0 AND id NOT IN(SELECT id FROM seen)",[root.id])?;
+                let n=tx.execute("UPDATE items SET missing=1 WHERE root_id=? AND id<=? AND missing=0 AND id NOT IN(SELECT id FROM seen)",[root.id,last_id])?;
                 report.missing += n;
                 changed |= n > 0;
             }
@@ -1139,6 +1140,11 @@ struct FileRecord {
     size: i64,
     modified: i64,
     identity: String,
+}
+fn insert_file(tx: &Transaction<'_>, root_id: i64, f: &FileRecord) -> Result<i64> {
+    tx.prepare_cached("INSERT INTO items(root_id,path,name,name_norm,extension,size,modified,added,identity) VALUES(?,?,?,?,?,?,?,?,?)")?
+        .execute(params![root_id,f.path,f.name,normalize(&f.name),f.extension,f.size,f.modified,now(),f.identity])?;
+    Ok(tx.last_insert_rowid())
 }
 fn file_record(root: &Root, p: &Path, extension: String) -> Result<FileRecord> {
     let m = std::fs::metadata(p)?;

@@ -1,0 +1,161 @@
+//! A trial owns its private files until the user accepts or discards it.
+use crate::{AppState, Catalog, Reply, develop, media, prepare_render, work};
+use advanced_explorer_develop::Settings;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration,
+};
+use tauri::State;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod bayer;
+pub const SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+struct Candidate {
+    id: i64,
+    key: PathBuf,
+    directory: tempfile::TempDir,
+    settings: Settings,
+}
+
+struct Trial {
+    token: String,
+    cancelled: Arc<AtomicBool>,
+    candidate: Option<Candidate>,
+}
+impl Drop for Trial {
+    fn drop(&mut self) { self.cancelled.store(true, Ordering::Release); }
+}
+
+#[derive(Default, Clone)]
+pub struct DenoiseState {
+    trial: Arc<Mutex<Option<Trial>>>,
+    worker: Arc<Mutex<()>>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Metrics {
+    tiles: usize,
+    inference_ms: u64,
+    peak_rss_bytes: Option<u64>,
+    swap_delta_bytes: Option<i64>,
+}
+#[derive(Serialize)]
+pub struct Comparison {
+    before: PathBuf,
+    after: PathBuf,
+    metrics: Metrics,
+}
+
+fn current(state: &AppState, id: i64) -> Result<crate::RenderRequest> {
+    prepare_render(state.db.clone(), state.cache.clone(), state.renderer.clone(), id, 4096)
+}
+
+fn ai_settings(mut settings: Settings) -> Settings {
+    settings.noise_luma = 0.;
+    settings.noise_color = 0.;
+    settings
+}
+
+#[tauri::command]
+pub async fn preview_ai_denoise(
+    state: State<'_, AppState>, denoise: State<'_, DenoiseState>, id: i64,
+    token: String, provider: String, settings: Settings,
+) -> Reply<Comparison> {
+    if !SUPPORTED || !matches!(provider.as_str(), "cpu" | "coreml") || token.len() != 36 {
+        return Err("Unsupported AI denoise request".into());
+    }
+    let state = (*state).clone();
+    let denoise = (*denoise).clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    *denoise.trial.lock().unwrap() = Some(Trial { token: token.clone(), cancelled: cancelled.clone(), candidate: None });
+    work(move || {
+        let _worker = denoise.worker.lock().unwrap();
+        let obsolete = || cancelled.load(Ordering::Acquire);
+        ensure!(!obsolete(), "Cancelled");
+        settings.validate()?;
+        state.library.with_private_workspace(|| {
+            let request = current(&state, id)?;
+            ensure!(advanced_explorer_media::is_raw(&request.source), "AIノイズ除去にはBayer配列のRAWが必要です。");
+            let directory = tempfile::Builder::new().prefix("ai-denoise-").tempdir_in(&state.cache)?;
+            let path = directory.path();
+            std::fs::write(path.join("settings.json"), settings.catalog_recipe()?)?;
+            let mut command = std::process::Command::new(media::worker_executable()?);
+            command.arg("--ai-denoise").arg(&request.source).arg(path).arg(provider);
+            let metrics = media::run_worker_with_timeout(command, None, &obsolete, Duration::from_secs(900))?;
+            ensure!(current(&state, id)?.image == request.image, "生成中に原本が変更されました。");
+            let comparison = Comparison { before: path.join("before.png"), after: path.join("after.png"), metrics };
+            let mut guard = denoise.trial.lock().unwrap();
+            let trial = guard.as_mut().filter(|trial| trial.token == token && !obsolete()).context("Cancelled")?;
+            trial.candidate = Some(Candidate { id, key: request.image, directory, settings: ai_settings(settings) });
+            Ok(comparison)
+        })
+    }).await
+}
+
+#[tauri::command]
+pub async fn discard_ai_denoise(denoise: State<'_, DenoiseState>, token: String) -> Reply<()> {
+    let state = (*denoise).clone();
+    work(move || {
+        let mut trial = state.trial.lock().unwrap();
+        if trial.as_ref().is_some_and(|trial| trial.token == token) { trial.take(); }
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+pub async fn accept_ai_denoise(state: State<'_, AppState>, denoise: State<'_, DenoiseState>, id: i64, token: String) -> Reply<i64> {
+    let state = (*state).clone();
+    let denoise = (*denoise).clone();
+    work(move || state.library.with_private_workspace(|| {
+        let mut guard = denoise.trial.lock().unwrap();
+        let candidate = guard.as_ref().filter(|trial| trial.token == token)
+            .and_then(|trial| trial.candidate.as_ref()).filter(|candidate| candidate.id == id)
+            .context("比較結果が見つかりません。もう一度実行してください。")?;
+        let request = current(&state, id)?;
+        ensure!(request.image == candidate.key, "プレビューの生成後に原本が変更されました。");
+        let catalog = Catalog::open(&state.db)?;
+        let copy = catalog.save_denoised_copy(id, &request.source, &candidate.directory.path().join("result.dng"),
+            &candidate.settings.catalog_recipe()?)?;
+        guard.take();
+        Ok(copy)
+    })).await
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn run_worker(source: &Path, directory: &Path, provider: &str, crop: bool) -> Result<()> {
+    use std::{mem::MaybeUninit, time::Instant};
+    fn swap_used() -> Option<i64> {
+        let mut swap = MaybeUninit::<libc::xsw_usage>::uninit();
+        let mut size = size_of::<libc::xsw_usage>();
+        // The kernel writes this fixed-size structure on success.
+        unsafe {
+            (libc::sysctlbyname(c"vm.swapusage".as_ptr(), swap.as_mut_ptr().cast(), &mut size,
+                std::ptr::null_mut(), 0) == 0 && size == size_of::<libc::xsw_usage>())
+                .then(|| swap.assume_init().xsu_used as i64)
+        }
+    }
+    let swap = swap_used();
+    let start = Instant::now();
+    let result = directory.join("result.dng");
+    let tiles = bayer::denoise(source, &result, provider, crop)?;
+    let inference_ms = start.elapsed().as_millis() as u64;
+    if !crop {
+        let settings: Settings = serde_json::from_slice(&std::fs::read(directory.join("settings.json"))?)?;
+        settings.validate()?;
+        for (path, recipe, name) in [(source, settings.clone(), "before.png"),
+            (result.as_path(), ai_settings(settings), "after.png")] {
+            let (frame, _) = develop::render_source_preview(path, 0, &recipe, None, &|| false)?;
+            advanced_explorer_media::write_preview(&directory.join(name), &frame.image)?;
+        }
+    }
+    let mut usage = MaybeUninit::<libc::rusage>::uninit();
+    // Darwin reports ru_maxrss in bytes. This includes both full-resolution renders.
+    let peak_rss_bytes = unsafe {
+        (libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0).then(|| usage.assume_init().ru_maxrss as u64)
+    };
+    println!("{}", serde_json::to_string(&Metrics { tiles, inference_ms, peak_rss_bytes,
+        swap_delta_bytes: swap.zip(swap_used()).map(|(before, after)| after-before) })?);
+    Ok(())
+}

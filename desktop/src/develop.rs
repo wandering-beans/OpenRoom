@@ -79,6 +79,7 @@ impl DevelopState {
 }
 #[derive(Serialize)]
 pub struct Recipe {
+    ai_denoise: bool,
     settings: Settings,
     revision: i64,
     defaults: Settings,
@@ -110,6 +111,7 @@ pub async fn get_develop(state: State<'_, AppState>, id: i64) -> Reply<Recipe> {
             .rev()
             .collect();
         Ok(Recipe {
+            ai_denoise: crate::ai_denoise::SUPPORTED && catalog.is_raw_photo(id)?,
             undo,
             settings,
             revision,
@@ -960,7 +962,7 @@ fn agent_preview_with_source(
     }
 }
 
-fn render_source_preview(
+pub(super) fn render_source_preview(
     source: &Path, bound: u32, settings: &Settings, gain: Option<f32>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(engine::RenderedImage, BaseInfo)> {
@@ -999,6 +1001,15 @@ pub fn run_worker() -> bool {
             eprintln!("{error:#}");
             std::process::exit(1);
         }
+        return true;
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if flag == "--ai-denoise" {
+        let result = (|| -> Result<()> {
+            ensure!(args.len() == 4 || (args.len() == 5 && args[4] == "--crop"), "Invalid denoise arguments");
+            crate::ai_denoise::run_worker(Path::new(&args[1]), Path::new(&args[2]), args[3].to_str().context("Invalid provider")?, args.len() == 5)
+        })();
+        if let Err(error) = result { eprintln!("{error:#}"); std::process::exit(1); }
         return true;
     }
     if ![

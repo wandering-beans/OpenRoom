@@ -54,3 +54,8 @@ tauri-build = { version = "2", features = [] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "coreml"] }
+rawler = { path = "../native/rawler" }
+libc = "0.2"
