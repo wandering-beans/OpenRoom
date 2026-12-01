@@ -10,7 +10,6 @@ function ComparePixels({ result, position }: { result: Result; position: RefObje
   const viewer = useRef<HTMLDivElement>(null);
   const pixels = useRef<HTMLDivElement>(null);
   const [after, setAfter] = useState(true);
-  const [elapsed, setElapsed] = useState<number>();
   const [ratio, setRatio] = useState(window.devicePixelRatio);
   useEffect(() => {
     const resize = () => setRatio(window.devicePixelRatio);
@@ -33,13 +32,15 @@ function ComparePixels({ result, position }: { result: Result; position: RefObje
     box.scrollTo(left, top);
     // The two decoded images are in the DOM and have had a paint opportunity.
     let frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(() => setElapsed((performance.now() - result.started) / 1000));
+      frame = requestAnimationFrame(() => {
+        const name = 'ai-denoise-preview';
+        performance.clearMeasures(name);
+        performance.measure(name, {start: result.started, detail: result.metrics});
+      });
     });
     return () => cancelAnimationFrame(frame);
   }, [result, position]);
   const images = result.images;
-  const metric = result.metrics;
-  const mib = (value: number) => (value / 1048576).toFixed(0);
   return <>
     <div className="denoise-switch" role="group" aria-label={t('等倍比較')}>
       <button aria-pressed={!after} onClick={() => setAfter(false)}>{t('処理前（現在の現像設定）')}</button>
@@ -51,11 +52,6 @@ function ComparePixels({ result, position }: { result: Result; position: RefObje
     }} tabIndex={0} aria-label={t('等倍比較')}>
       <div className="denoise-pixels" ref={pixels} style={{width: Math.min(...images.map(i => i.naturalWidth)) / ratio,
         height: Math.min(...images.map(i => i.naturalHeight)) / ratio}} />
-    </div>
-    <div className="denoise-metrics" role="status">
-      {elapsed !== undefined && <span>{t('等倍表示まで {0} 秒', elapsed.toFixed(1))}</span>}
-      {metric.peak_rss_bytes !== null && <span>{t('ワーカーのピークメモリ {0} MiB', mib(metric.peak_rss_bytes))}</span>}
-      {metric.swap_delta_bytes !== null && <span>{t('システムのスワップ増減 {0} MiB', mib(metric.swap_delta_bytes))}</span>}
     </div>
   </>;
 }
@@ -128,7 +124,6 @@ function Denoise({ invoke, photo, settings, dialog, close }: {
     {phase === 'running' && <p role="status"><progress /> {t('原寸の比較画像を生成中…')}</p>}
     {result && <ComparePixels result={result} position={position} />}
     {message && <p role="alert">{message}</p>}
-    <p className="panel-note">{t('採用すると、元のRAWと同じフォルダーに別のDNGを保存します。')}</p>
     <div className="denoise-actions">
       <button disabled={phase === 'saving'} onClick={() => close(null)}>{t('キャンセル')}</button>
       <button disabled={phase !== 'idle'} onClick={run}>{t('実行')}</button>

@@ -39,7 +39,8 @@ module.exports = async function testAiDenoise(page, url) {
   await open.click();
   await dialog.locator('select').selectOption('cpu');
   await run.click();
-  await dialog.getByText(/等倍表示まで/).waitFor();
+  await dialog.locator('.denoise-viewport img:visible').waitFor();
+  assert.equal(await dialog.getByText(/等倍表示まで|ピークメモリ|スワップ増減|採用すると、元のRAW/).count(), 0);
   const before = dialog.getByRole('button', {name:'処理前（現在の現像設定）'});
   const view = dialog.locator('.denoise-viewport');
   await view.evaluate(el => el.scrollTo(20, 40));
@@ -52,7 +53,7 @@ module.exports = async function testAiDenoise(page, url) {
   assert.equal(await save.isDisabled(), true);
   assert.equal(await dialog.locator('.denoise-viewport').count(), 0);
   await run.click();
-  await dialog.getByText(/等倍表示まで/).waitFor();
+  await dialog.locator('.denoise-viewport img:visible').waitFor();
   assert.deepEqual(await position(), initial);
   await save.click();
   await dialog.waitFor({state:'hidden'});

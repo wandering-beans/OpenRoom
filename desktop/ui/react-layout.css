@@ -14,7 +14,7 @@
 #ai-denoise-dialog { width: min(820px, 86vw); }
 #ai-denoise-dialog h2 { margin: 0; }
 #ai-denoise-dialog [role=alert] { color: #ffb1a9; overflow-wrap: anywhere; }
-.denoise-switch, .denoise-actions, .denoise-metrics { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.denoise-switch, .denoise-actions { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
 .denoise-switch [aria-pressed=true] { outline: 1px solid currentColor; }
 .denoise-strength { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
 .denoise-strength span { min-width: 4ch; font-variant-numeric: tabular-nums; }
@@ -22,5 +22,4 @@
 .denoise-viewport { overflow: auto; height: min(46vh, 480px); background: #161616; margin-top: 6px; }
 .denoise-pixels { overflow: hidden; position: relative; margin: auto; }
 .denoise-pixels img { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); max-width: none; max-height: none; }
-.denoise-metrics { flex-wrap: wrap; font-size: 12px; }
 .denoise-actions { justify-content: flex-end; }
