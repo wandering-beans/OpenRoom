@@ -1,10 +1,10 @@
 {
-  "version": "0.7.23",
-  "notes": "ライブラリに「色検索」を追加しました。フィルターで色を選ぶと、その色に近い主要色を持つ写真が、色の近い順に並びます。登録済みの写真は、初めて「色検索」を開いたときに一覧画像から主要色を読み取ります。\n\n0.7.23で開いたカタログは、0.7.22以前の公開版では開けません。同じカタログを複数のPCで使う場合は、各PCのOpenRoomを更新してください。",
+  "version": "0.7.24",
+  "notes": "RAW写真のサムネイルと現像プレビューの表示を早めました。同じ写真を再び現像するときや、等倍から全体表示に戻るときに、読み込み済みの画像を再利用します。\n\n画面下のフィルムストリップでは、マウスホイールで写真の一覧を横にスクロールできます。写真をクリックしてからホイールを回すと、表示中の写真を前後に切り替えられます。\n\n切り抜きの角度を調整するときは、枠の外側にも写真を暗く表示します。回転中も写真の端を見ながら構図を決められます。",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.23/OpenRoom-0.7.23-windows-x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbXRYc0dOWHE4TFAxdmpyTGRURzZCL0xOblZvc1pnQUMrTXNzUHM3Mkc0Kzloa1hlS2tFN3JsK2dBalh5VEEzWW1LSEczMm1ybkd2ZVVCRzhZR1UydmdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NDM4OTk1CWZpbGU6T3BlblJvb20tMC43LjIzLXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4yMwpSYWlmaWxaYThGazdEVXo3ZlhtNzRXNXJQS0ZqVldmNFEzeEVoUkUxK0h0QXE2VnhQNmErNnNWTWxjSEZFVlFGT3hUWmM3N015K3F3TnlYV0lpek9EZz09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.24/OpenRoom-0.7.24-windows-x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbW9WK1dWRmFFT0lDbWtnTGNzZkRoWnhHMGpqTWEzSDg1ekNrN1VBd1dBeEtpTCtCRGJBb0IvR0F1QVdTU3lFei9SUmxHZDNOZG1IRjhSTnJrQkNBZkFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDg5NDg3CWZpbGU6T3BlblJvb20tMC43LjI0LXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4yNAprZUVzNHBLVWg0WVQ5bkxpV2MxSjNiL3I2UllrS0o0VHRBc0tsUWNaT2kwTDRESkhlWUFQOFhCM3RMa0RvNUNXRklLTnJadG5ZemVKOThkcUhqUHlCUT09Cg=="
     }
   }
 }
