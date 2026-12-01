@@ -145,6 +145,7 @@ pub struct IndexProgress {
     processed: usize,
     failed: usize,
     remaining: bool,
+    after: i64,
 }
 #[tauri::command]
 pub async fn set_photo_attributes(
@@ -175,6 +176,7 @@ pub async fn index_metadata_batch(
     state: State<'_, AppState>,
     index: State<'_, IndexState>,
     query: Query,
+    after: Option<i64>,
 ) -> Reply<IndexProgress> {
     if index.busy.swap(true, Ordering::SeqCst) {
         return Err("メタデータを読み込み中です".into());
@@ -186,7 +188,8 @@ pub async fn index_metadata_batch(
     work(move || {
         let _guard = guard;
         let catalog = Catalog::open(db)?;
-        let candidates = catalog.metadata_candidates(&query, 16)?;
+        let mut after = after.unwrap_or(0);
+        let candidates = catalog.metadata_candidates_after(&query, 16, after)?;
         let mut processed = 0;
         let mut failed = 0;
         for item in candidates {
@@ -208,12 +211,14 @@ pub async fn index_metadata_batch(
                     catalog.index_metadata(&item, &Default::default(), Some(&error.to_string()))?;
                 }
             }
+            after = item.id;
             processed += 1;
         }
         Ok(IndexProgress {
             processed,
             failed,
-            remaining: !catalog.metadata_candidates(&query, 1)?.is_empty(),
+            remaining: !cancelled.load(Ordering::SeqCst) && !catalog.metadata_candidates_after(&query, 1, after)?.is_empty(),
+            after,
         })
     })
     .await

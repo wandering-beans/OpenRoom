@@ -1218,16 +1218,20 @@ mod tests {
         assert_eq!((new.width, new.height), (67, 37));
         let source = catalog.source_path(id).unwrap();
         let moved = source.with_extension("offline");
+        let other_source = source.with_file_name("second.png");
+        std::fs::copy(&source, &other_source).unwrap();
+        let mut writer = Catalog::open(&state.db).unwrap();
+        writer.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        let other = writer.page(&Default::default(), 2, None).unwrap().items.into_iter()
+            .find(|item| item.id != id).unwrap().id;
         std::fs::rename(&source, &moved).unwrap();
-        Catalog::open(&state.db)
-            .unwrap()
-            .save_develop_recipe(id, "{\"version\":1,\"exposure\":2}", 1)
-            .unwrap();
-        catalog.release_preview_updates(id + 1).unwrap();
-        assert!(
-            crate::deferred_previews::drain(&state, |_| panic!("offline update published"))
-                .is_err()
-        );
+        writer.save_develop_recipe(id, "{\"version\":1,\"exposure\":2}", 1).unwrap();
+        writer.save_develop_recipe(other, "{\"version\":1,\"exposure\":2}", 0).unwrap();
+        catalog.release_preview_updates(0).unwrap();
+        updated.lock().unwrap().clear();
+        assert!(crate::deferred_previews::drain(&state, |id| updated.lock().unwrap().push(id)).is_err());
+        assert_eq!(*updated.lock().unwrap(), vec![other]);
+        assert!(catalog.preview_update(other).unwrap().is_none());
         assert_eq!(catalog.preview_update(id).unwrap(), Some((2, true)));
         assert_eq!(
             state

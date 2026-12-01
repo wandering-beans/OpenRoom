@@ -85,7 +85,7 @@ export interface Commands {
   preset_file: { args: { write: boolean; value: SettingsPatch | null }; result: SettingsPatch | null };
   index_photo_colors: { args: { after: number }; result: { after: number; updated: number; failed: number; more: boolean } };
   metadata_facets: { args: { query: Partial<Query>; field: string }; result: Facet[] };
-  index_metadata_batch: { args: { query: Partial<Query> }; result: IndexProgress };
+  index_metadata_batch: { args: { query: Partial<Query>; after: number }; result: IndexProgress };
   cancel_metadata_index: { args: undefined; result: void };
   mcp_claim: { args: { id: string }; result: McpRequest };
   mcp_execute: { args: { id: string }; result: McpResult };

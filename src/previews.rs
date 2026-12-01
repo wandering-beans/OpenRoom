@@ -35,7 +35,10 @@ impl Catalog {
         Ok(())
     }
     pub fn pending_preview_updates(&self) -> Result<Vec<(i64, i64)>> {
-        Ok(self.conn.prepare("SELECT item_id,revision FROM develop_preview_updates WHERE ready=1 ORDER BY item_id LIMIT 32")?.query_map([], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+        self.pending_preview_updates_after(0)
+    }
+    pub fn pending_preview_updates_after(&self, after: i64) -> Result<Vec<(i64, i64)>> {
+        Ok(self.conn.prepare("SELECT item_id,revision FROM develop_preview_updates WHERE ready=1 AND item_id>? ORDER BY item_id LIMIT 32")?.query_map([after], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     }
     pub fn complete_preview_update(&self, id: i64, revision: i64) -> Result<()> {
         self.conn.execute(

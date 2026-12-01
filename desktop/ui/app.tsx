@@ -770,13 +770,13 @@ async function loadFolders() {
 function renderFolders() {
   const filter = $('folder-search').value.toLocaleLowerCase();
   const trees = roots.map(root => {
-    const separator = root.path.includes('\\') ? '\\' : '/';
+    const separator = root.path.startsWith('/') ? '/' : '\\';
     const rootName = folderLabel(root.path);
     const tree: FolderNode = { path: '', name: rootName, count: 0, children: new Map() };
     for (const folder of folders.filter(folder => folder.root_id === root.id)) {
       if (!folder.path) { tree.count = folder.count; continue; }
       let node = tree;
-      const segments = folder.path.split(/[\\/]/);
+      const segments = folder.path.split(separator);
       for (let index = 0; index < segments.length; index++) {
         const name = segments[index];
         if (!node.children.has(name)) node.children.set(name, { path: segments.slice(0, index + 1).join(separator), name, count: 0, children: new Map() });

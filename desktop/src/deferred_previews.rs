@@ -82,7 +82,6 @@ pub async fn set_preview_photo(
         std::thread::spawn(move || {
             let result = drain(&state, |id| { let _ = app.emit("library-preview-updated", id); });
             if let Err(error) = result {
-                *state.library.updates.running.lock().unwrap() = false;
                 let _ = app.emit("library-preview-failed", format!("一覧画像を更新できませんでした。設定は保存済みです。次の写真切り替えで再試行します。{error}"));
             }
         });
@@ -90,13 +89,33 @@ pub async fn set_preview_photo(
     }).await
 }
 pub(crate) fn drain(state: &AppState, updated: impl Fn(i64)) -> anyhow::Result<()> {
+    match drain_pending(state, updated) {
+        Ok(None) => Ok(()),
+        Ok(Some(error)) => Err(error),
+        Err(error) => {
+            *state.library.updates.running.lock().unwrap() = false;
+            Err(error)
+        }
+    }
+}
+
+fn drain_pending(state: &AppState, updated: impl Fn(i64)) -> anyhow::Result<Option<anyhow::Error>> {
+    let mut after = 0;
+    let mut failure = None;
+    let mut selection = state.library.updates.active.load(Ordering::SeqCst);
     loop {
         let catalog = Catalog::open(&state.db)?;
         let mut running = state.library.updates.running.lock().unwrap();
-        let jobs = catalog.pending_preview_updates()?;
+        let active = state.library.updates.active.load(Ordering::SeqCst);
+        if selection != active {
+            selection = active;
+            after = 0;
+            failure = None;
+        }
+        let jobs = catalog.pending_preview_updates_after(after)?;
         if jobs.is_empty() {
             *running = false;
-            return Ok(());
+            return Ok(failure);
         }
         drop(running);
         for (id, revision) in jobs {
@@ -116,14 +135,20 @@ pub(crate) fn drain(state: &AppState, updated: impl Fn(i64)) -> anyhow::Result<(
             if cancelled() {
                 continue;
             }
-            result?;
-            let current_stamp = catalog.preview_stamp(id)?;
-            anyhow::ensure!(
-                catalog
-                    .library_preview(id)?
-                    .is_some_and(|record| record.stamp == current_stamp && record.data.is_some()),
-                "原本が利用できないため一覧画像の更新を保留しました。"
-            );
+            let result = result.and_then(|_| {
+                let current_stamp = catalog.preview_stamp(id)?;
+                anyhow::ensure!(
+                    catalog.library_preview(id)?.is_some_and(|record|
+                        record.stamp == current_stamp && record.data.is_some()),
+                    "原本が利用できないため一覧画像の更新を保留しました。"
+                );
+                Ok(())
+            });
+            if let Err(error) = result {
+                failure = Some(error);
+                after = id;
+                continue;
+            }
             catalog.complete_preview_update(id, revision)?;
             updated(id);
         }

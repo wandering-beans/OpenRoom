@@ -49,15 +49,22 @@ impl Catalog {
         query: &Query,
         limit: usize,
     ) -> Result<Vec<MetadataCandidate>> {
-        ensure!((1..=32).contains(&limit), "Invalid metadata batch size");
+        self.metadata_candidates_after(query, limit, 0)
+    }
+
+    pub fn metadata_candidates_after(
+        &self, query: &Query, limit: usize, after: i64,
+    ) -> Result<Vec<MetadataCandidate>> {
+        ensure!((1..=32).contains(&limit) && after >= 0, "Invalid metadata batch");
         // Index the selected source, including photos hidden by the current filters.
         let scope = Query {
             root_id: query.root_id,
             folder: query.folder.clone(),
             ..Default::default()
         };
-        let (condition, args) = filter(&scope)?;
-        Ok(self.conn.prepare(&format!("SELECT id,size,modified FROM items WHERE {condition} AND NOT EXISTS(SELECT 1 FROM photo_metadata m WHERE m.item_id=items.id AND m.source_size=items.size AND m.source_modified=items.modified) ORDER BY id LIMIT {limit}"))?
+        let (condition, mut args) = filter(&scope)?;
+        args.push(after.into());
+        Ok(self.conn.prepare(&format!("SELECT id,size,modified FROM items WHERE {condition} AND id>? AND NOT EXISTS(SELECT 1 FROM photo_metadata m WHERE m.item_id=items.id AND m.source_size=items.size AND m.source_modified=items.modified AND m.error IS NULL) ORDER BY id LIMIT {limit}"))?
             .query_map(params_from_iter(args), |r| Ok(MetadataCandidate{id:r.get(0)?,size:r.get(1)?,modified:r.get(2)?}))?.collect::<rusqlite::Result<_>>()?)
     }
     pub fn index_metadata(
@@ -329,5 +336,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(catalog.count(&unknown_date).unwrap(), 1);
+        let retry = catalog.metadata_candidates(&Query::default(), 1).unwrap();
+        assert_eq!(retry[0].id, pending[0].id);
+        assert!(catalog.metadata_candidates_after(&Query::default(), 1, retry[0].id).unwrap().is_empty());
+        catalog.index_metadata(&retry[0], &BTreeMap::new(), None).unwrap();
+        assert!(catalog.metadata_candidates(&Query::default(), 1).unwrap().is_empty());
     }
 }

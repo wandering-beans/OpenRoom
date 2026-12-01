@@ -97,6 +97,16 @@ fn catalog_previews_are_never_originals() {
             .unwrap();
         assert_eq!((result.linked, result.not_found), (0, 1));
     }
+    let mut previous = decoy.clone();
+    for folder in [".hidden", "Photos.photoslibrary/Originals", "App.bundle/Resources"] {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let next = dir.join("original.jpg");
+        std::fs::rename(&previous, &next).unwrap();
+        let report = catalog.relink_folder(source.id, std::path::Path::new(""), root, || false).unwrap();
+        assert_eq!((report.linked, report.not_found), (0, 1), "{folder}");
+        previous = next;
+    }
     let separate = Catalog::open(root.join("another.db")).unwrap();
     assert!(separate.add_root(decoy.parent().unwrap()).is_err());
 }
@@ -308,7 +318,7 @@ fn search_matches_reference_and_pagination() {
     }
     c.check().unwrap();
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn scan_rename_missing_restore_cancel_and_originals() {
     let (root, _db, mut c) = setup();
@@ -348,6 +358,53 @@ fn scan_rename_missing_restore_cancel_and_originals() {
     assert_eq!(c.count(&Query::default()).unwrap(), 1);
     c.check().unwrap();
 }
+#[cfg(any(unix, windows))]
+#[test]
+fn swaps_and_reused_names_keep_edits_with_the_original() {
+    let (root, _db, mut catalog) = setup();
+    let other = TempDir::new().unwrap();
+    catalog.add_root(other.path()).unwrap();
+    let a = root.path().join("a.jpg");
+    let b = root.path().join("b.png");
+    let c = other.path().join("c.jpg");
+    for (path, content) in [(&a, "A"), (&b, "BB"), (&c, "CCC")] {
+        std::fs::write(path, content).unwrap();
+    }
+    scan(&mut catalog);
+    let items = all(&catalog, &Query::default());
+    for item in &items {
+        catalog.annotate(&[item.id], &Annotation {
+            rating: 5, tags: vec![], memo: item.name.clone(),
+        }).unwrap();
+        catalog.save_develop_recipe(item.id, r#"{"version":1,"exposure":1}"#, 0).unwrap();
+    }
+    let temporary = a.with_extension("tmp");
+    std::fs::rename(&a, &temporary).unwrap();
+    std::fs::rename(&b, &a).unwrap();
+    std::fs::rename(&c, &b).unwrap();
+    std::fs::rename(temporary, &c).unwrap();
+    scan(&mut catalog);
+    for item in &items {
+        let detail = catalog.detail(item.id).unwrap();
+        let (expected, bytes) = match item.name.as_str() {
+            "a.jpg" => (&c, "A"), "b.png" => (&a, "BB"), _ => (&b, "CCC"),
+        };
+        assert_eq!(catalog.source_path(item.id).unwrap(), expected.canonicalize().unwrap());
+        assert_eq!(std::fs::read_to_string(expected).unwrap(), bytes);
+        assert_eq!(detail.memo, item.name);
+        assert_eq!(catalog.develop_recipe(item.id).unwrap().1, 1);
+    }
+    let id = items.iter().find(|item| item.name == "b.png").unwrap().id;
+    let renamed = root.path().join("renamed.jpg");
+    std::fs::rename(&a, &renamed).unwrap();
+    std::fs::write(&a, "replacement").unwrap();
+    scan(&mut catalog);
+    assert_eq!(catalog.source_path(id).unwrap(), renamed.canonicalize().unwrap());
+    let replacement = all(&catalog, &Query::default()).into_iter().find(|item| item.name == "a.jpg").unwrap();
+    assert_ne!(replacement.id, id);
+    assert_eq!(replacement.rating, 0);
+}
+
 #[test]
 fn stale_cursor_atomic_annotations_backup_and_roots() {
     let (root, db, mut c) = setup();
@@ -951,8 +1008,8 @@ fn folder_tree_counts_and_filtering_respect_directory_boundaries() {
     );
 }
 
-// The current non-Unix identity is a path; renames become new catalog items.
-#[cfg(not(unix))]
+// Platforms without file IDs retain the previous path-based behavior.
+#[cfg(not(any(unix, windows)))]
 #[test]
 fn rename_with_path_identity_preserves_missing_record() {
     let (root, _db, mut c) = setup();

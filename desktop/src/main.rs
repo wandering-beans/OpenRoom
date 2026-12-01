@@ -577,29 +577,10 @@ fn start_workspace(app: tauri::AppHandle, start: State<'_, WorkspaceStart>) -> R
 
 fn initialize_workspace(app: &tauri::AppHandle, data: PathBuf) -> anyhow::Result<()> {
     std::fs::create_dir_all(&data)?;
-    let db = match catalogs::startup_catalog(&data).and_then(|path| {
-        if let Some(path) = &path {
-            Catalog::open(path)?;
-        }
-        Ok(path)
-    }) {
-        Ok(path) => path,
-        Err(error) => {
-            let message = preferences::text(app, "選択したカタログを開けませんでした。別のカタログを選択するか、新規作成してください。", "Could not open the selected catalog. Select another catalog or create a new one.");
-            app.dialog().message(format!("{message}\n{error}")).show(|_| {});
-            let default = data.join("catalog.db");
-            default.is_file().then_some(default)
-        }
-    };
-    // Keep the existing command state temporary until the user names their first catalog.
-    let (db, temporary) = match db {
-        Some(path) => (path, None),
-        None => {
-            let directory = tempfile::tempdir()?;
-            (directory.path().join("setup.db"), Some(directory))
-        }
-    };
-    Catalog::open(&db)?;
+    let (db, temporary) = catalogs::workspace_catalog(&data, |error| {
+        let message = preferences::text(app, "選択したカタログを開けませんでした。別のカタログを選択するか、新規作成してください。", "Could not open the selected catalog. Select another catalog or create a new one.");
+        app.dialog().message(format!("{message}\n{error}")).show(|_| {});
+    })?;
     let library = Arc::new(library_previews::Store::new(&db)?);
     let cache = library.directory.join("working");
     std::fs::create_dir_all(&cache)?;

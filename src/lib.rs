@@ -3,6 +3,7 @@ pub mod photo_colors;
 pub mod previews;
 pub mod removal;
 pub mod relink;
+mod scan_moves;
 mod workflow;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{
@@ -191,11 +192,18 @@ fn is_catalog_preview_dir(path: &Path) -> bool {
             .is_ok_and(|id| id == CATALOG_APPLICATION_ID)
 }
 
+fn excluded_directory(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
+        ["app", "bundle", "framework", "photoslibrary"].iter().any(|kind| ext.eq_ignore_ascii_case(kind)))
+        || is_catalog_preview_dir(path)
+}
+
 fn is_original_entry(entry: &walkdir::DirEntry) -> bool {
     if entry.depth() == 0 {
-        return !entry.path().ancestors().any(is_catalog_preview_dir);
+        return !entry.path().ancestors().any(excluded_directory);
     }
-    !entry.file_type().is_dir() || !is_catalog_preview_dir(entry.path())
+    !entry.file_name().to_string_lossy().starts_with('.')
+        && (!entry.file_type().is_dir() || !excluded_directory(entry.path()))
 }
 
 impl Catalog {
@@ -522,8 +530,8 @@ PRAGMA user_version=9; COMMIT;")?;
         let path = std::fs::canonicalize(path)?;
         ensure!(path.is_dir(), "root must be a directory");
         ensure!(
-            !path.ancestors().any(is_catalog_preview_dir),
-            "カタログのプレビュー保存先は登録できません。"
+            !path.ancestors().any(excluded_directory),
+            "アプリ、写真ライブラリ、カタログのプレビュー保存先は登録できません。"
         );
         let text = path
             .to_str()
@@ -590,20 +598,7 @@ PRAGMA user_version=9; COMMIT;")?;
             for entry in WalkDir::new(&root.path)
                 .follow_links(false)
                 .into_iter()
-                .filter_entry(|e| {
-                    if !is_original_entry(e) {
-                        return false;
-                    }
-                    if e.depth() == 0 {
-                        return true;
-                    }
-                    let n = e.file_name().to_string_lossy();
-                    !n.starts_with('.')
-                        && !(e.file_type().is_dir()
-                            && ["app", "bundle", "framework", "photoslibrary"]
-                                .iter()
-                                .any(|ext| n.to_lowercase().ends_with(&format!(".{ext}"))))
-                })
+                .filter_entry(is_original_entry)
             {
                 if cancel.load(Ordering::Relaxed) {
                     report.cancelled = true;
@@ -647,6 +642,11 @@ PRAGMA user_version=9; COMMIT;")?;
             tx.execute_batch(
                 "CREATE TEMP TABLE IF NOT EXISTS seen(id INTEGER PRIMARY KEY); DELETE FROM seen;",
             )?;
+            // Resolve moves into vacant names before a replacement can claim the old row.
+            let occupied: HashSet<String> = tx.prepare("SELECT path FROM items WHERE root_id=?")?
+                .query_map([root.id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+            files.sort_by_key(|file| occupied.contains(&file.path));
+            let mut moved = HashSet::new();
             let mut changed = false;
             let committed_counts = (report.indexed, report.unchanged);
             for (position, f) in files.into_iter().enumerate() {
@@ -655,44 +655,35 @@ PRAGMA user_version=9; COMMIT;")?;
                     break;
                 }
                 let old=tx.prepare_cached("SELECT id,size,modified,identity,missing FROM items WHERE root_id=? AND path=?")?.query_row(params![root.id,f.path],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,bool>(4)?)));
-                let id = match old {
-                    Ok((id, size, modified, identity, missing)) => {
-                        if size == f.size
-                            && modified == f.modified
-                            && identity == f.identity
-                            && !missing
-                        {
-                            report.unchanged += 1;
-                        } else {
-                            tx.prepare_cached("UPDATE items SET size=?,modified=?,identity=?,missing=0 WHERE id=?")?.execute(params![f.size,f.modified,f.identity,id])?;
-                            report.indexed += 1;
-                            changed = true;
-                        }
-                        id
-                    }
-                    Err(rusqlite::Error::QueryReturnedNoRows) => {
-                        let candidates:Vec<(i64,i64,String,String)>=tx.prepare_cached("SELECT i.id,i.root_id,i.path,r.path FROM items i JOIN roots r ON r.id=i.root_id WHERE identity=?")?.query_map([&f.identity],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
-                        let movable = if candidates.len() == 1 {
-                            let c = &candidates[0];
-                            match Path::new(&c.3).join(&c.2).try_exists() {
-                                Ok(false) => Some(c.0),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        let id = if let Some(id) = movable {
-                            tx.prepare_cached("UPDATE items SET root_id=?,path=?,name=?,name_norm=?,extension=?,size=?,modified=?,missing=0 WHERE id=?")?.execute(params![root.id,f.path,f.name,normalize(&f.name),f.extension,f.size,f.modified,id])?;
-                            id
-                        } else {
-                            tx.prepare_cached("INSERT INTO items(root_id,path,name,name_norm,extension,size,modified,added,identity) VALUES(?,?,?,?,?,?,?,?,?)")?.execute(params![root.id,f.path,f.name,normalize(&f.name),f.extension,f.size,f.modified,now(),f.identity])?;
-                            tx.last_insert_rowid()
-                        };
+                let old = match old {
+                    Ok(row) => Some(row),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(error) => return Err(error.into()),
+                };
+                let mut id = old.as_ref().map(|row| row.0);
+                let unchanged = old.as_ref().is_some_and(|(_, size, modified, identity, missing)|
+                    *size == f.size && *modified == f.modified && *identity == f.identity && !missing);
+                if old.as_ref().is_none_or(|row| row.3 != f.identity)
+                    && let Some(owner) = scan_moves::relocate(&tx, &root, &f, id, &mut moved)?
+                {
+                    id = Some(owner);
+                }
+                let id = if let Some(id) = id {
+                    if unchanged && !moved.contains(&id) {
+                        report.unchanged += 1;
+                    } else {
+                        tx.prepare_cached("UPDATE items SET size=?,modified=?,identity=?,missing=0 WHERE id=?")?
+                            .execute(params![f.size, f.modified, f.identity, id])?;
                         report.indexed += 1;
                         changed = true;
-                        id
                     }
-                    Err(e) => return Err(e.into()),
+                    id
+                } else {
+                    tx.prepare_cached("INSERT INTO items(root_id,path,name,name_norm,extension,size,modified,added,identity) VALUES(?,?,?,?,?,?,?,?,?)")?
+                        .execute(params![root.id,f.path,f.name,normalize(&f.name),f.extension,f.size,f.modified,now(),f.identity])?;
+                    report.indexed += 1;
+                    changed = true;
+                    tx.last_insert_rowid()
                 };
                 tx.prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?
                     .execute([id])?;
@@ -1140,6 +1131,7 @@ fn filter(q: &Query) -> Result<(String, Vec<Value>)> {
     ensure!(args.len() < 900, "too many query parameters");
     Ok((conditions.join(" AND "), args))
 }
+#[derive(Clone)]
 struct FileRecord {
     path: String,
     name: String,
@@ -1171,7 +1163,9 @@ fn file_record(root: &Root, p: &Path, extension: String) -> Result<FileRecord> {
                 .unwrap_or(0)
         )
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let identity = scan_moves::windows_identity(p).unwrap_or_else(|| format!("path:{}", p.display()));
+    #[cfg(not(any(unix, windows)))]
     let identity = format!("path:{}", p.display());
     if m.len() > i64::MAX as u64 {
         bail!("file too large")

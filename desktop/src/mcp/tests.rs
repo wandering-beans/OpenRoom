@@ -254,8 +254,18 @@ async fn export_freezes_settings_preserves_originals_and_refuses_existing_output
         .unwrap();
     let again = finished(&operations.jobs, again["id"].as_str().unwrap()).await;
     assert_eq!(again.result.unwrap()["errors"].as_array().unwrap().len(), 2);
-    assert_eq!(std::fs::read(source).unwrap(), original);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
     assert_eq!(std::fs::read(output).unwrap(), before);
+
+    std::fs::rename(source, directory.path().join("offline")).unwrap();
+    let partial = operations.execute("start_export".into(),
+        json!({"ids":ids,"destination":destination,"format":"png"})).await.unwrap();
+    let job = finished(&operations.jobs, partial["id"].as_str().unwrap()).await;
+    let result = job.result.unwrap();
+    assert_eq!(result["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(result["errors"][0]["id"], ids[0]);
+    assert_eq!(result["files"].as_array().unwrap().len(), 1);
+    assert!(destination.join(format!("b-{}-edited.png", ids[1])).is_file());
 }
 #[tokio::test]
 async fn scan_prepares_library_images_and_comparison_loads_both_cold_photos() {

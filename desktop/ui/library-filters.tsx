@@ -231,9 +231,10 @@ export function createLibraryFilters({
     $("metadata-index").disabled = true;
     $("metadata-index-cancel").hidden = false;
     try {
-      let remaining = true;
+      let after = 0, remaining = true;
       while (remaining && !stop) {
-        const result = await invoke("index_metadata_batch", { query: scope });
+        const result = await invoke("index_metadata_batch", { query: scope, after });
+        after = result.after;
         processed += result.processed;
         failed += result.failed;
         remaining = result.remaining;

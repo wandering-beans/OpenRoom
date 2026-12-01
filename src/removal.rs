@@ -124,6 +124,9 @@ impl Catalog {
             "Invalid catalog photo path"
         );
         let path = Path::new(&root.path).join(relative);
+        ensure!(!path.ancestors().skip(1).any(crate::excluded_directory)
+            && !relative.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.')),
+            "Excluded photo location");
         (|| -> Result<()> {
             ensure!(
                 !missing
@@ -321,6 +324,25 @@ mod tests {
             std::fs::read(root.join("trip/photo.jpg")).unwrap(),
             b"replacement original"
         );
+    }
+
+    #[test]
+    fn legacy_package_original_is_never_sent_to_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("photos");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("photo.jpg"), b"original").unwrap();
+        let mut catalog = Catalog::open(dir.path().join("catalog.db")).unwrap();
+        let root_id = catalog.add_root(&root).unwrap().id;
+        catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        let package = dir.path().join("Library.photoslibrary");
+        std::fs::rename(root, &package).unwrap();
+        catalog.conn.execute("UPDATE roots SET path=? WHERE id=?",
+            params![package.canonicalize().unwrap().to_str().unwrap(), root_id]).unwrap();
+        let plan = catalog.plan_trash(&Removal::Folder { root_id, path: String::new() }).unwrap();
+        let report = catalog.trash_photos(&plan, |_| panic!("recycled a package original")).unwrap();
+        assert_eq!((report.removed, report.failed), (0, 1));
+        assert_eq!(std::fs::read(package.join("photo.jpg")).unwrap(), b"original");
     }
 
     #[test]

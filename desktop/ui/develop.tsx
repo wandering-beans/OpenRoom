@@ -4,7 +4,7 @@ import { AdjustmentSlider, type SliderHandle } from './components/AdjustmentSlid
 import { ColorGrading } from './components/ColorGrading';
 import type { ReactNode } from 'react';
 import type { Invoke } from './backend';
-import type { Settings, SettingsPatch, SettingKey, NumericSetting, Photo, PhotoMetadata, DevelopedPreview, RawInfo, HistoryRow, ErrorHandler } from './models';
+import type { Recipe, Settings, SettingsPatch, SettingKey, NumericSetting, Photo, PhotoMetadata, DevelopedPreview, RawInfo, HistoryRow, ErrorHandler } from './models';
 type SliderPath = [NumericSetting] | ['local', string] | ['curves' | 'mixer' | 'grading', number, number] | ['crop', number];
 import { element as $ } from './dom';
 import { t, language, metadataValue } from './i18n';
@@ -62,6 +62,7 @@ export function createDevelop({
   fitPreviewBound(size?: {width: number; height: number}, renderedBound?: 1600 | 4096): 0 | 1600 | 4096;
 }) {
   let active = false, item: Photo | null = null, settings: Settings | null = null, defaults: Settings | null = null, baseline: Settings | null = null, revision = 0;
+  let conflict: Recipe | null = null;
   let loading = false, saving = false, exporting = false, before = false;
   let bound: 0 | 1600 | 'fit' = 1600;
   let epoch = 0, renderToken = 0, running: false | { bound: number } = false, pending = false, timer: ReturnType<typeof setTimeout> | undefined;
@@ -164,6 +165,9 @@ export function createDevelop({
     $('develop-controls').disabled = !ready;
     $<HTMLFieldSetElement>('mask-palette').disabled = !ready;
     $<HTMLFieldSetElement>('develop-left-controls').disabled = !ready;
+    $('develop-reload').hidden = !conflict;
+    $<HTMLButtonElement>('develop-reload').disabled = !ready || saving;
+    $('develop-save').textContent = conflict ? t("自分の変更を適用") : t("今すぐ保存");
     $('develop-save').disabled = !ready || (!dirty() && !syncFailed) || saving;
     $('develop-undo').disabled = !ready || !undo.length;
     $('develop-redo').disabled = !ready || !redo.length;
@@ -233,10 +237,12 @@ export function createDevelop({
   }
   function changed() {
     before = false;
-    saveFailed = false;
-    status(interacting || dirty() ? t("編集中") : t("保存済み"));
+    if (!conflict) {
+      saveFailed = false;
+      status(interacting || dirty() ? t("編集中") : t("保存済み"));
+    }
     clearTimeout(saveTimer);
-    if (dirty() && !interacting) saveTimer = setTimeout(save, 600);
+    if (!conflict && dirty() && !interacting) saveTimer = setTimeout(save, 600);
     sync(); schedule();
   }
   function edit(change: (settings: Settings) => void, label?: string) {
@@ -458,7 +464,7 @@ export function createDevelop({
     for (const channel of [0, 1, 2, 'common']) $(`develop-hist-${channel}`).setAttribute('points','0,90 255,90');
     clippingIndicators(null);
     item = next ?? null; settings = baseline = null; undo = []; redo = []; gesture = null; gestureOwner = null; interacting = false; before = false; bound = 1600;
-    pendingStep = null; historyRows = []; ++historyToken;
+    conflict = null; pendingStep = null; historyRows = []; ++historyToken;
     historyView.render(null); $('develop-history-more').hidden = true;
     $('develop-history-empty').hidden = false;
     loading = Boolean(item); saveFailed = false; syncFailed = false; buttons();
@@ -487,6 +493,7 @@ export function createDevelop({
     clearTimeout(saveTimer);
     finishGesture();
     if (saveTask) return saveTask;
+    if (conflict) return Promise.resolve(false);
     if (!item || !settings || (!dirty() && !syncFailed)) return Promise.resolve(true);
     saving = true; saveFailed = false; buttons();
     const selection = epoch, id = item.id;
@@ -502,7 +509,11 @@ export function createDevelop({
             const steps = [{settings: snapshot, label: pendingStep?.label || t("現像設定")}];
             const undoSnapshot = undo.slice(-10).map(clone);
             status(t("カタログに保存中…"));
-            const nextRevision = await invoke('save_develop', { id, settings: snapshot, expectedRevision: revision, steps, undo: undoSnapshot });
+            const nextRevision = await invoke('save_develop', { id, settings: snapshot, expectedRevision: revision, steps, undo: undoSnapshot }).catch(async failure => {
+              const latest = await invoke('get_develop', {id}).catch(() => null);
+              if (selection === epoch && latest && latest.revision !== revision) conflict = latest;
+              throw failure;
+            });
             saved(id, false);
             if (selection !== epoch) return false;
             revision = nextRevision; baseline = snapshot; if (pendingStep === step) pendingStep = null;
@@ -518,7 +529,9 @@ export function createDevelop({
         return true;
       } catch (failure) {
         saveFailed = true;
-        error(failure); status(t("保存できませんでした。編集内容は保持しています。「今すぐ保存」で再試行してください。"));
+        error(failure);
+        status(conflict ? t("別の画面で編集されました。自分が変更した項目を適用するか、変更を破棄して読み直してください。")
+          : t("保存できませんでした。編集内容は保持しています。「今すぐ保存」で再試行してください。"));
         return false;
       } finally { saving = false; saveTask = null; buttons(); if(dirty() && !saveFailed && !interacting) saveTimer=setTimeout(save,0); }
     });
@@ -553,7 +566,36 @@ export function createDevelop({
     finally { leaving = false; buttons(); }
   }
   $('develop-history-more').onclick = () => refreshHistory(true);
-  $('develop-save').onclick = save;
+  $('develop-reload').onclick = async () => {
+    if (!conflict || !item || saving || loading) return;
+    const selection = epoch;
+    loading = true; buttons();
+    try {
+      const latest = await invoke('get_develop', {id:item.id});
+      if (epoch !== selection || !conflict) return;
+      finishGesture();
+      settings = clone(latest.settings); baseline = clone(settings); revision = latest.revision;
+      undo = latest.undo.slice(-10).map(clone); redo = []; pendingStep = null;
+      conflict = null; saveFailed = false; syncFailed = false;
+      sync(); schedule(); refreshHistory(); saved(item.id); status(t("保存済み"));
+    } catch (failure) { error(failure); }
+    finally { if (epoch === selection) { loading = false; buttons(); } }
+  };
+  $('develop-save').onclick = () => {
+    if (conflict && settings && baseline) {
+      finishGesture();
+      const latest = conflict;
+      const merged = clone(latest.settings);
+      for (const key of Object.keys(settings) as (keyof Settings)[]) {
+        if (!equal(settings[key], baseline[key])) Object.assign(merged, {[key]: clone(settings[key])});
+      }
+      baseline = clone(latest.settings); revision = latest.revision; settings = merged;
+      undo = [...latest.undo, clone(baseline)].slice(-10); redo = [];
+      conflict = null;
+      sync(); schedule();
+    }
+    return save();
+  };
   $('develop-reset').onclick = () => edit(() => { settings = clone(defaults); }, t("リセット"));
   $('develop-undo').onclick = () => {
     finishGesture(); if (!settings || !undo.length) return;

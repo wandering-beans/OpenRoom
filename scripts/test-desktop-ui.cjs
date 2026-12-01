@@ -286,7 +286,7 @@ async function run() {
               { root_id: 1, path: '', count: 2000 }, { root_id: 1, path: '20261019撮影', count: 1200 },
               { root_id: 1, path: '20261019撮影/選定', count: 400 }, { root_id: 1, path: '20261020撮影', count: 800 },
               ...(window.addedRoots || []).map(root => ({root_id:root.id,path:'',count:items.filter(item=>item.root_id===root.id).length})),
-            ].filter(folder => !window.removedRootIds?.includes(folder.root_id)).map(folder => ({...folder, count:items.filter(item => item.root_id === folder.root_id && (!folder.path || item.path.startsWith(folder.path + '/'))).length})).filter(folder => !folder.path || folder.count);
+            ].filter(folder => !window.removedRootIds?.includes(folder.root_id)).map(folder => ({...folder, count:items.filter(item => item.root_id === folder.root_id && (!folder.path || item.path.startsWith(folder.path + '/'))).length})).filter(folder => !folder.path || folder.count).concat(window.extraFolders || []);
             if (command === 'count') return filter(args.query).length;
             if (command === 'search') {
               if (args.cursor && window.holdSearchPage) {
@@ -314,7 +314,7 @@ async function run() {
             if (command === 'index_photo_colors') return {after:0, updated:0, failed:0, more:false};
             if (command === 'index_metadata_batch') {
               if (window.holdMetadataIndex) await new Promise(resolve => { window.releaseMetadataIndex = resolve; });
-              return {processed:0,failed:0,remaining:false};
+              return {processed:0,failed:0,remaining:false,after:args.after};
             }
             if (command === 'cancel_metadata_index') {
               window.holdMetadataIndex = false;
@@ -1411,6 +1411,27 @@ async function run() {
       const crop = calls.filter(call => call.command === 'develop_preview').at(-1)?.args.settings.crop;
       return crop && crop[0] + crop[2] <= 1 && crop[2] === 1;
     });
+    const saveRemoteContrast = contrast => page.evaluate(async contrast => {
+      const invoke = window.__TAURI__.core.invoke;
+      const recipe = await invoke('get_develop', {id:1});
+      const settings = {...recipe.settings, contrast};
+      await invoke('save_develop', {id:1, expectedRevision:recipe.revision, settings, steps:[{settings,label:'External edit'}]});
+    }, contrast);
+    await page.waitForFunction(() => document.querySelector('#develop-save').disabled);
+    await saveRemoteContrast(14);
+    await exposure(2.75);
+    await page.locator('#develop-reload').waitFor();
+    await page.click('#develop-save');
+    await page.waitForFunction(() => document.querySelector('#develop-reload').hidden && document.querySelector('#develop-save').disabled);
+    const merged = await page.evaluate(async () => (await __TAURI__.core.invoke('get_develop', {id:1})).settings);
+    assert.equal(merged.exposure, 2.75);
+    assert.equal(merged.contrast, 14);
+    await saveRemoteContrast(0);
+    await exposure(3);
+    await page.locator('#develop-reload').waitFor();
+    await page.click('#develop-reload');
+    await page.waitForFunction(() => document.querySelector('#develop-reload').hidden);
+    assert.equal(await page.inputValue('#develop-exposure-value'), '2.75');
     const savesBefore = await page.evaluate(() => calls.filter(call => call.command === 'save_develop').length);
     await exposure(3);
     await exposure(4);

@@ -83,7 +83,7 @@ function PhotoExport({ prepare, error, remove, relink, ref }: ExportActions & { 
     };
     let disposed = false;
     let unlisten: Unlisten | undefined;
-    listen<ExportReport>('develop-export-progress', ({ payload }) => {
+    listen<Pick<ExportReport, 'completed' | 'total'>>('develop-export-progress', ({ payload }) => {
       if (phaseRef.current === 'running') setResult(t('{0}/{1}枚を書き出し中…', payload.completed, payload.total));
     }).then(stop => { if (disposed) stop(); else unlisten = stop; }).catch(error);
     document.addEventListener('pointerdown', pointerDown);

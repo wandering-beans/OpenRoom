@@ -13,7 +13,17 @@ module.exports = async function testCatalogRemoval(page) {
     {id:2,path:drive+'撮影A'}, {id:3,path:drive+'撮影B'},
     {id:4,path:share+'撮影A'}, {id:5,path:share+'撮影B'}
   ]; }, [drive,share]);
+  await page.evaluate(() => {
+    window.extraFolders = ['Trip\\Day', 'Trip/Day'].map(path => ({root_id:1, path, count:1}));
+  });
   await page.click('#add-small');
+  await page.locator('.folder-row[data-folder="Trip"] .folder-toggle').click();
+  for (const name of ['Trip\\Day', 'Trip/Day']) {
+    const row = page.locator('.folder-row').filter({has:page.locator('.folder-label', {hasText:name === 'Trip/Day' ? /^Day$/ : /^Trip\\Day$/})});
+    await row.click({button:'right'});
+    await page.click('#disk-remove');
+    await page.waitForFunction(name => calls.filter(call => call.command === 'plan_disk_removal').at(-1)?.args.selection.path === name, name);
+  }
   await page.waitForFunction(() => document.querySelectorAll('.folder-parent').length === 2 && !document.querySelector('#add-small').disabled);
   for (const [raw,title,label,rootId] of [[drive,'D:\\','D:\\',2], [share,'\\\\server\\photos','photos',4]]) {
     const row = page.locator('.folder-parent').filter({has:page.getByText(label,{exact:true})});

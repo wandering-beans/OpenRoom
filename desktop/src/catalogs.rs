@@ -28,6 +28,21 @@ pub fn startup_catalog(data: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+pub fn workspace_catalog(data: &Path, on_error: impl FnOnce(anyhow::Error)) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
+    match startup_catalog(data).and_then(|path| {
+        if let Some(db) = &path { Catalog::open(db)?; }
+        Ok(path)
+    }) {
+        Ok(Some(path)) => return Ok((path, None)),
+        Ok(None) => {}
+        Err(error) => on_error(error),
+    }
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("setup.db");
+    Catalog::open(&path)?;
+    Ok((path, Some(temporary)))
+}
+
 #[tauri::command]
 pub fn catalog_needs_creation(selection: State<'_, CatalogSelection>) -> bool {
     selection.temporary.is_some()
@@ -162,7 +177,14 @@ mod tests {
     fn selection_survives_restart_and_rejects_foreign_or_existing_files() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(startup_catalog(dir.path()).unwrap(), None);
-        assert!(!dir.path().join("catalog.db").exists());
+        let default = dir.path().join("catalog.db");
+        assert!(!default.exists());
+        std::fs::write(&default, b"unreadable catalog").unwrap();
+        let mut reported = false;
+        let (setup, temporary) = workspace_catalog(dir.path(), |_| reported = true).unwrap();
+        assert!(reported && temporary.is_some() && setup.is_file());
+        assert_eq!(std::fs::read(&default).unwrap(), b"unreadable catalog");
+        std::fs::remove_file(&default).unwrap();
         Catalog::open(dir.path().join("catalog.db")).unwrap();
         assert_eq!(
             startup_catalog(dir.path()).unwrap(),

@@ -461,12 +461,13 @@ impl Operations {
                     .start("metadata", self.app.clone(), move |cancel, id| {
                         let catalog = Catalog::open(&operations.state.db)?;
                         let mut processed = 0;
+                        let mut after = 0;
                         let mut errors = Vec::new();
                         loop {
                             if cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled() {
                                 break;
                             }
-                            let batch = catalog.metadata_candidates(&input.query, 16)?;
+                            let batch = catalog.metadata_candidates_after(&input.query, 16, after)?;
                             if batch.is_empty() {
                                 break;
                             }
@@ -495,6 +496,7 @@ impl Operations {
                                         errors.push(message);
                                     }
                                 }
+                                after = item.id;
                                 processed += 1;
                                 operations.jobs.progress(
                                     &id,
@@ -517,11 +519,13 @@ impl Operations {
                 );
                 let db = self.state.db.clone();
                 let ids = input.ids.clone();
-                let snapshots = tokio::task::spawn_blocking(move || -> Result<_> {
+                let snapshots = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
                     let catalog = Catalog::open(db)?;
-                    ids.into_iter()
-                        .map(|id| Ok((id, catalog.source_path(id)?, settings(&catalog, id)?.0)))
-                        .collect::<Result<Vec<_>>>()
+                    Ok(ids.into_iter().map(|id| {
+                        let snapshot = catalog.source_path(id).and_then(|source|
+                            Ok((source, settings(&catalog, id)?.0)));
+                        (id, snapshot)
+                    }).collect::<Vec<_>>())
                 })
                 .await??;
                 ensure!(!self.stop.is_cancelled(), "MCP server is stopped");
@@ -530,15 +534,18 @@ impl Operations {
                     let mut errors = Vec::new();
                     let total = snapshots.len();
                     let cancelled = || cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled();
-                    for (photo_id, source, settings) in snapshots {
+                    for (photo_id, snapshot) in snapshots {
                         if cancelled() { break; }
-                        let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-                        let destination = input.destination.join(format!("{stem}-{photo_id}-edited.{extension}"));
-                        let result = crate::batch_export::export_to(
-                            (&operations.state.db, photo_id), &source, &settings, &input.format, &input.options, &destination, &cancelled,
-                        );
+                        let result = snapshot.and_then(|(source, settings)| {
+                            let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+                            let destination = input.destination.join(format!("{stem}-{photo_id}-edited.{extension}"));
+                            crate::batch_export::export_to(
+                                (&operations.state.db, photo_id), &source, &settings, &input.format, &input.options, &destination, &cancelled,
+                            )?;
+                            Ok(destination)
+                        });
                         match result {
-                            Ok(()) => files.push(destination),
+                            Ok(destination) => files.push(destination),
                             Err(error) => errors.push(json!({"id":photo_id,"error":format!("{error:#}")})),
                         }
                         operations.jobs.progress(

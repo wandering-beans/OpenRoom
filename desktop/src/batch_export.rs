@@ -43,6 +43,17 @@ pub struct ExportReport {
     pub errors: Vec<String>,
     pub folder: String,
 }
+impl ExportReport {
+    fn record(&mut self, result: Result<()>, cancelled: bool) {
+        self.cancelled = cancelled;
+        match result {
+            Ok(()) => self.completed += 1,
+            Err(error) if !cancelled => self.errors.push(format!("{error:#}")),
+            Err(_) => {}
+        }
+    }
+}
+
 #[tauri::command]
 pub fn cancel_batch_export(state: State<'_, ExportState>) {
     state.cancel.store(true, Ordering::SeqCst);
@@ -264,15 +275,13 @@ pub async fn export_develop_batch(
                 })
                 .map_err(|error| anyhow::anyhow!("{}: {error:#}", source.display()))
             })();
-            if cancel.load(Ordering::SeqCst) {
-                report.cancelled = true;
+            report.record(result, cancel.load(Ordering::SeqCst));
+            if report.cancelled {
                 break;
             }
-            match result {
-                Ok(()) => report.completed += 1,
-                Err(error) => report.errors.push(format!("{error:#}")),
-            }
-            let _ = app.emit("develop-export-progress", &report);
+            let _ = app.emit("develop-export-progress", serde_json::json!({
+                "completed": report.completed, "total": report.total
+            }));
         }
         Ok(report)
     })
@@ -282,6 +291,17 @@ pub async fn export_develop_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_counts_an_already_published_file() {
+        let mut report = ExportReport::default();
+        report.record(Ok(()), true);
+        assert!(report.cancelled);
+        assert_eq!(report.completed, 1);
+        report.record(Err(anyhow::anyhow!("cancelled")), true);
+        assert_eq!(report.completed, 1);
+        assert!(report.errors.is_empty());
+    }
 
     #[test]
     fn naming_expands_tokens_and_rejects_paths() {
