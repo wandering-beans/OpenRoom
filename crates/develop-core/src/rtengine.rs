@@ -22,7 +22,7 @@ struct CameraSaturation {
 }
 static CAMERA_SATURATION: Mutex<Option<CameraSaturation>> = Mutex::new(None);
 
-fn camera_saturation(source: &Path) -> Result<Option<f32>> {
+fn camera_saturation(source: &Path) -> Result<(Option<f32>, Option<Rendered>)> {
     let metadata = std::fs::metadata(source)?;
     ensure!(metadata.len() <= 1024 * 1024 * 1024, "Photo exceeds 1 GiB");
     let key = (source.to_path_buf(), metadata.len(), metadata.modified()?);
@@ -30,23 +30,21 @@ fn camera_saturation(source: &Path) -> Result<Option<f32>> {
         .lock()
         .map_err(|_| anyhow::anyhow!("Camera color cache failed"))?;
     if let Some(cached) = cache.as_ref().filter(|cached| cached.key == key) {
-        return Ok(cached.gain);
+        return Ok((cached.gain, None));
     }
     let _match_color = crate::timing::start("camera-match");
-    let gain = match advanced_explorer_media::embedded_raw_preview(source) {
-        Ok(camera) => {
-            // Fix the calibration size and settings so editor, library and full-size exports agree.
-            native(source, None, 384, &Adjustments::default())
-                .ok()
-                .filter(|reference| reference.camera_matched)
-                .map(|reference| {
-                    crate::camera_saturation::estimate(&reference.pixels, &camera.to_rgb8())
-                })
-        }
-        Err(_) => None,
+    let (gain, reference) = if let Ok(camera) = advanced_explorer_media::embedded_raw_preview(source) {
+        // Fix the calibration size and settings so editor, library and full-size exports agree.
+        let reference = native(source, None, 384, &Adjustments::default()).ok();
+        let gain = reference.as_ref().filter(|frame| frame.camera_matched).map(|frame| {
+            crate::camera_saturation::estimate(&frame.pixels, &camera.into_rgb8())
+        });
+        (gain, reference)
+    } else {
+        (None, None)
     };
     *cache = Some(CameraSaturation { key, gain });
-    Ok(gain)
+    Ok((gain, reference))
 }
 
 /// A resident worker is moving to another photo. No native input from the old path is reusable.
@@ -92,20 +90,14 @@ fn native(
         let previous = cached.take();
         let _load = crate::timing::start("native-open");
         let session = if let Some(mut previous) = previous.filter(|old| {
-            // The four-colour Sony SRF fixture varies between independent reference renders.
-            // Keep its original decoder path until shared-input equivalence can be established.
-            let srf = source
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("srf"));
             pixels.is_none()
-                && !srf
+                && can_reuse_raw(source)
                 && matches!((old.key.3, bound),
                     (384, 1600) | (1600, 384) | (0 | 1600 | 4096, 0 | 1600 | 4096))
                 && old.key.4 == 0
                 && old.key.0 == key.0
                 && old.key.1 == key.1
                 && old.key.2 == key.2
-                && std::env::var_os("AE_BENCH_FRESH_RAW").is_none()
         }) {
             previous.session.at_preview_size(bound)?
         } else {
@@ -202,6 +194,12 @@ fn finish_raw_stage(working: &mut WorkingImage, camera_matched: bool) {
     .into();
 }
 
+fn can_reuse_raw(source: &Path) -> bool {
+    // The four-colour Sony SRF fixture varies between independent reference renders.
+    !source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("srf"))
+        && std::env::var_os("AE_BENCH_FRESH_RAW").is_none()
+}
+
 fn prepare_raw_adjusted(
     source: &Path,
     bound: u32,
@@ -209,11 +207,16 @@ fn prepare_raw_adjusted(
     gain: Option<f32>,
 ) -> Result<(WorkingImage, bool)> {
     let source = source.canonicalize()?;
-    let camera_saturation = match gain.filter(|v| (0.75..=1.8).contains(v)) {
-        Some(gain) => Some(gain),
+    let (camera_saturation, reference) = match gain.filter(|v| (0.75..=1.8).contains(v)) {
+        Some(gain) => (Some(gain), None),
         None => camera_saturation(&source)?,
     };
-    let rendered = native(&source, None, bound, adjustments)?;
+    let rendered = match reference.filter(|_| {
+        bound == 384 && *adjustments == Adjustments::default() && can_reuse_raw(&source)
+    }) {
+        Some(frame) => frame,
+        None => native(&source, None, bound, adjustments)?,
+    };
     let mut pixels = rendered.pixels;
     if bound > 0 {
         pixels = resize_linear(pixels, bound)?;
@@ -403,6 +406,11 @@ mod tests {
             let working = prepare_raw(&source, bound, None).unwrap();
             let gain = working.info.camera_saturation;
             release_raw_source().unwrap();
+            if bound == 384 && can_reuse_raw(&source) {
+                let independent = native(&source.canonicalize().unwrap(), None, bound, &Adjustments::default()).unwrap();
+                assert!(working.pixels == resize_linear(independent.pixels, bound).unwrap());
+                release_raw_source().unwrap();
+            }
             for contrast in [0., 15., -10.] {
                 settings.contrast = contrast;
                 let (frame, info) = RawPreviewStage::render(&mut stage, &source, bound, &settings, gain).unwrap();
