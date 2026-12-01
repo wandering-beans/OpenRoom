@@ -1,3 +1,4 @@
+import { createAiDenoise } from "./components/AiDenoise";
 import { flushSync } from 'react-dom';
 import { createView } from './components/view';
 import { AdjustmentSlider, type SliderHandle } from './components/AdjustmentSlider';
@@ -47,7 +48,7 @@ const fields: Record<string, [NumericSetting, string, number, number, number?][]
   ],
 };
 export function createDevelop({
-  invoke, show, placeholder, showStored, selectedKey, compare, saved, error, selectedIds, photoInfo, fitPreviewBound,
+  invoke, show, placeholder, showStored, selectedKey, compare, saved, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
 }: {
   invoke: Invoke;
   show(result: DevelopedPreview, interactive: boolean, current: () => boolean): Promise<boolean>;
@@ -56,6 +57,7 @@ export function createDevelop({
   selectedKey(): string | null;
   compare(result: DevelopedPreview | null, mode?: string): void;
   saved(id: number, refreshPreview?: boolean): void;
+  addedPhoto(id: number): Promise<void>;
   error: ErrorHandler;
   selectedIds(): number[];
   photoInfo(item: Photo): Promise<PhotoMetadata>;
@@ -72,6 +74,7 @@ export function createDevelop({
   let warmupPending = false, interactivePrepared = false;
   let pendingStep: {label: string} | null = null, historyRows: HistoryRow[] = [], historyToken = 0;
   const chooseCopySettings = createCopySettings();
+  const chooseDenoise = createAiDenoise(invoke);
   const controls: SliderHandle[] = [];
   const historyView = createView($('develop-history-list'));
   let rawInfo: RawInfo | null = null, rasterTemperature: number | null = null, whiteBalanceReady = false;
@@ -467,6 +470,7 @@ export function createDevelop({
     conflict = null; pendingStep = null; historyRows = []; ++historyToken;
     historyView.render(null); $('develop-history-more').hidden = true;
     $('develop-history-empty').hidden = false;
+    $('develop-ai-denoise').hidden = true;
     loading = Boolean(item); saveFailed = false; syncFailed = false; buttons();
     status(item ? t("現像設定を読み込み中…") : t("写真を選択してください"));
     for (const field of $('develop-photo-info').querySelectorAll<HTMLElement>(':scope > *')) { field.textContent = '—'; field.title = t("{0}：情報なし", t(field.dataset.photoField!)); }
@@ -482,6 +486,7 @@ export function createDevelop({
     try {
       const result = await invoke('get_develop', { id: item.id });
       if (selection !== epoch) return;
+      $('develop-ai-denoise').hidden = !result.ai_denoise || item.missing;
       settings = clone(result.settings); defaults = clone(result.defaults); baseline = clone(settings); revision = result.revision;
       undo = (result.undo || []).slice(-10).map(clone);
       loading = false; sync(); schedule(); refreshHistory();
@@ -668,6 +673,18 @@ export function createDevelop({
   window.addEventListener('blur', releaseSliderScroll);
   $('develop-copy').onclick = () => { if (item) void copySettings(item.id); };
   $('develop-paste').onclick = () => { if (item) void pasteSettings(item.id); };
+  $('develop-ai-denoise').onclick = async () => {
+    if (!item || !settings || loading || exporting || leaving) return;
+    exporting = true; buttons();
+    let copy: number | null = null;
+    try {
+      if (await save()) copy = await chooseDenoise(item, clone(settings));
+    } catch (failure) { error(failure); }
+    finally { exporting = false; buttons(); }
+    if (copy !== null) {
+      try { await addedPhoto(copy); } catch (failure) { error(failure); }
+    }
+  };
   $('develop-before').onclick = () => { if (!settings) return; before = !before; buttons(); schedule(); };
   $('develop-lens-profile').onchange = () => edit(s => { s.lens_profile = $('develop-lens-profile').checked; }, t('レンズプロファイル補正'));
   $('develop-lens-model').onchange = () => edit(s => { s.lens_model = $('develop-lens-model').value || null; }, t('レンズプロファイル補正'));

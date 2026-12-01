@@ -44,6 +44,11 @@ keyring = { version = "3.6.3", features = ["windows-native"] }
 gio = "0.18"
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "coreml"] }
+rawler = { path = "../native/rawler" }
+libc = "0.2"
+
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
@@ -54,8 +59,3 @@ tauri-build = { version = "2", features = [] }
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "coreml"] }
-rawler = { path = "../native/rawler" }
-libc = "0.2"

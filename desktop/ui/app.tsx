@@ -83,6 +83,11 @@ async function setPhotoAttributes(attributes: Partial<Pick<Photo, 'rating' | 'fl
   } catch (failure) {showError(failure);}
 }
 const develop = createDevelop({
+  async addedPhoto(id) {
+    await loadFolders();
+    await refresh(id);
+    $('status').textContent = t('AIノイズ除去した写真をカタログに追加しました。');
+  },
   invoke, error: showError,
   fitPreviewBound(size, renderedBound = 1600) {
     if (zoom) return 0;

@@ -1,0 +1,59 @@
+const assert = require('node:assert/strict');
+
+module.exports = async function testAiDenoise(page, url) {
+  await page.goto(url);
+  await page.waitForSelector('#module-develop');
+  await page.evaluate(() => {
+    const core = window.__TAURI__.core;
+    const invoke = core.invoke;
+    window.denoiseCalls = [];
+    core.invoke = async (name, args) => {
+      if (name === 'get_develop') return {...await invoke(name, args), ai_denoise: true};
+      if (name.endsWith('_ai_denoise')) {
+        window.denoiseCalls.push({name, ...args});
+        if (name === 'preview_ai_denoise') {
+          if (window.holdTrial) await new Promise(resolve => { window.finishTrial = resolve; });
+          return {before:'before', after:'after', metrics:{tiles:1, denoise_ms:45, peak_rss_bytes:1024, swap_delta_bytes:0}};
+        }
+        return name === 'accept_ai_denoise' ? 2 : null;
+      }
+      return invoke(name, args);
+    };
+  });
+  await page.click('#module-develop');
+  const open = page.locator('#develop-ai-denoise');
+  await open.locator('..').locator('summary').click();
+  await open.click();
+  const dialog = page.locator('#ai-denoise-dialog[open]');
+  const run = dialog.getByRole('button', {name:'実行',exact:true});
+  const save = dialog.getByRole('button', {name:'採用して保存'});
+  assert.equal(await save.isDisabled(), true);
+  await page.evaluate(() => { window.holdTrial = true; });
+  await run.click();
+  await page.waitForFunction(() => window.finishTrial);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => denoiseCalls.some(call => call.name === 'discard_ai_denoise'));
+  await page.evaluate(() => { window.holdTrial = false; window.finishTrial(); });
+  await open.click();
+  await dialog.locator('select').selectOption('cpu');
+  await run.click();
+  await dialog.getByText(/等倍表示まで/).waitFor();
+  const before = dialog.getByRole('button', {name:'処理前（現在の現像設定）'});
+  const view = dialog.locator('.denoise-viewport');
+  await view.evaluate(el => el.scrollTo(20, 40));
+  const position = () => view.evaluate(el => [el.scrollLeft,el.scrollTop]);
+  const initial = await position();
+  await before.click();
+  assert.equal(await before.getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await position(), initial);
+  await save.click();
+  await dialog.waitFor({state:'hidden'});
+  const calls = await page.evaluate(() => denoiseCalls);
+  assert.deepEqual(calls.map(call => call.name), ['preview_ai_denoise','discard_ai_denoise','preview_ai_denoise','accept_ai_denoise']);
+  assert.equal(calls[0].token, calls[1].token);
+  assert.notEqual(calls[0].token, calls[2].token);
+  assert.equal(calls[2].provider, 'cpu');
+  assert.equal(calls[2].token, calls[3].token);
+  assert.equal(calls[2].id, calls[3].id);
+  assert.equal(await page.evaluate(() => window.calls.filter(c => c.command === 'save_develop').length), 0);
+};

@@ -789,6 +789,7 @@ fn main() {
             if matches!(event, tauri::RunEvent::Exit) {
                 if let Some(state) = app.try_state::<mcp::McpState>() { state.shutdown(); }
                 if let Some(state) = app.try_state::<develop::DevelopState>() { state.shutdown(); }
+                if let Some(state) = app.try_state::<ai_denoise::DenoiseState>() { state.shutdown(); }
             }
             if let tauri::RunEvent::ExitRequested { api, .. } = event
                 && app.state::<CloseGuard>().0.load(Ordering::SeqCst)

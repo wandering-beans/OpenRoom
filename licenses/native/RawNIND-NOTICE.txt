@@ -1,0 +1,7 @@
+RawNIND UtNet2 Bayer
+Benoit Brummer (UCLouvain). The upstream model card declares GPL-3.0.
+Training code and weights: https://github.com/trougnouf/rawnind_jddc
+Paper: https://arxiv.org/abs/2501.08924
+ONNX export: https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind
+OpenRoom uses the unmodified Bayer weights from the release-5.6.0 rawdenoise-nind.dtmodel archive.
+The GPL version 3 text is included at native/RawTherapee-5.13/LICENSE.

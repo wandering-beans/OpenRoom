@@ -407,7 +407,7 @@ PRAGMA user_version=9; COMMIT;")?;
         steps: &[HistoryEdit],
         expected_revision: i64,
     ) -> Result<i64> {
-        Self::write_develop_steps(self.conn.savepoint()?, id, steps, expected_revision, false)
+        self.write_develop_steps(id, steps, expected_revision, false)
     }
     /// Replace the bounded undo chain and current state in the same revision commit.
     pub fn save_develop_undo(
@@ -420,9 +420,15 @@ PRAGMA user_version=9; COMMIT;")?;
             !states.is_empty() && states.len() <= 11,
             "Invalid undo history"
         );
-        Self::write_develop_steps(self.conn.savepoint()?, id, states, expected_revision, true)
+        self.write_develop_steps(id, states, expected_revision, true)
     }
-    fn write_develop_steps(
+    fn write_develop_steps(&mut self, id: i64, steps: &[HistoryEdit], expected_revision: i64, replace: bool) -> Result<i64> {
+        // Check outside the savepoint so its first statement can acquire the writer lock.
+        ensure!(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM items WHERE id=?)", [id], |r| r.get::<_, bool>(0))?,
+            "Photo is not in this catalog");
+        Self::store_develop_steps(self.conn.savepoint()?, id, steps, expected_revision, replace)
+    }
+    fn store_develop_steps(
         transaction: rusqlite::Savepoint<'_>,
         id: i64,
         steps: &[HistoryEdit],
@@ -448,12 +454,6 @@ PRAGMA user_version=9; COMMIT;")?;
         ensure!(
             (0..i64::MAX).contains(&expected_revision),
             "Invalid recipe revision"
-        );
-        ensure!(
-            transaction
-                .query_row("SELECT EXISTS(SELECT 1 FROM items WHERE id=?)", [id], |r| r
-                    .get::<_, bool>(0))?,
-            "Photo is not in this catalog"
         );
         // Ordinary callers retain the pre-edit state; UI callers supply their complete undo chain.
         if !replace {

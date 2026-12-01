@@ -31,6 +31,12 @@ with tempfile.TemporaryDirectory() as temp:
         output = root/'desktop'/directory
         output.mkdir(parents=True)
         (output/'vendor-example').write_bytes(home)
+    # A file named like the upstream runtime still fails on CI-style or personal paths.
+    impostor = root / 'libonnxruntime.dylib'
+    impostor.write_bytes(b'/' + b'Users/runner/work/source.cc' + b'\0' + home)
+    check = subprocess.run([sys.executable, str(Path(privacy.__file__)), str(impostor)], capture_output=True, text=True)
+    assert check.returncode == 1 and check.stdout.count('local-account-path offset=') == 2
+    impostor.unlink()
     (root/'.env').write_text('local-only')
     files = {p.relative_to(root).as_posix() for p in privacy.source_files(root)}
     assert files == {'src/main.rs', '.env'}  # Ignoring .env in Git must not bypass the check.

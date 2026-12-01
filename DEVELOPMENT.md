@@ -116,7 +116,40 @@ node scripts/test-desktop-ui.cjs
 
 依存ライブラリの出典と配布時の注意は[THIRD_PARTY.md](THIRD_PARTY.md)を参照してください。
 
+## Apple SiliconでのAIノイズ除去
+
+現像画面の「ディテール」から「AIノイズ除去」を開き、Core MLまたはCPUを選んで「実行」を押します。「処理前」には現在の現像設定が反映されます。比較画像の同じ位置を等倍で切り替えられます。「採用して保存」を押すと、元のRAWと同じフォルダーに16ビットのリニアDNGができます。元の写真と編集履歴は保持されます。新しい写真には現在の現像設定を引き継ぎ、輝度・カラーノイズ低減を0にします。
+
+開発ビルドでは最初に `python3 scripts/prepare-ai-denoise.py` を実行してください。macOSのパッケージ作成時にはこのスクリプトが自動で動きます。撮影データの読み込みから推論、プレビューの生成まで、すべてMac内で行います。
+
+RawNIND UtNet2のBayer版は、RGGB順にまとめた512×512画素の4チャンネル入力から、1024×1024画素のカメラRGBを生成します。各辺で128画素を重ね代として取り、中央の768×768画素を使います。外周はセンサーの配色を保つように折り返し、露出の倍率は画像全体で一度だけ求めます。対応する入力は6400万画素までの2×2 Bayer RAWです。Core MLではML ProgramにCPUとGPUの使用を許可し、GPUの低精度積算を無効にしています。実行中は出力値を検査し、演算結果が有限でなければCPUでの再実行を案内します。モデルの配布元も、低精度演算でのオーバーフローについて説明しています。[モデル仕様](https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind)
+
+切り出しで動作を確かめるには、空の作業フォルダーを用意し、次のコマンドを実行します。`--crop` は中央の最大766×766画素を1タイルで処理します。原寸で実行するときは作業フォルダーに現像レシピ `settings.json`（例 `{"version":1,"noise_luma":25,"noise_color":25}`）を置き、`--crop` を外します。実行ごとに空の作業フォルダーを使ってください。
+
+```sh
+mkdir trial-coreml trial-cpu
+target/release/advanced-explorer-desktop --ai-denoise sample.nef trial-coreml coreml --crop
+target/release/advanced-explorer-desktop --ai-denoise sample.nef trial-cpu cpu --crop
+```
+
+### M1 Mac miniでの試作結果
+
+メモリ16 GiBのM1 Mac mini（macOS 27.0）で、Nikon D750の本棚の作例を使いました。同じ構図のISO 6400とISO 100のNEFです。ISO 6400の有効領域6032×4032画素を48タイルに分けて処理しました。写真はビルドにもGitにも含めていません。[公開作例](https://www.photographyblog.com/previews/nikon_d750_photos) · [ISO 6400のNEF](https://img.photographyblog.com/reviews/nikon_d750/photos/nikon_d750_07.nef) · [ISO 100のNEF](https://img.photographyblog.com/reviews/nikon_d750/photos/nikon_d750_01.nef)
+
+最適化ビルドのOpenRoomで、実行ボタンを押してから、等倍の処理前後の画像を両方とも復号し、画面に描画できるまでを測りました。Core MLを2回、CPUを2回の順に同じRAWで実行しています。各方式の1回目と2回目は同じアプリ起動中の測定で、OSのファイルキャッシュは消去していません。メモリはワーカープロセスの最大RSS、スワップはワーカー開始時と終了時のシステム全体の使用量の差です。
+
+| 推論に使った処理系 | 等倍表示まで（1回目／2回目） | ピークRSS（1回目／2回目） | スワップ増減（1回目／2回目） |
+| --- | --- | --- | --- |
+| Core ML | 17.3秒／15.5秒 | 3537／3144 MiB | 0／0 MiB |
+| CPU | 29.5秒／31.8秒 | 3092／2942 MiB | 0／0 MiB |
+
+766×766画素の切り出しでも原寸でも、CPUとCore MLの出力差は16ビットの各色で最大1階調でした。本棚の暗部128×128画素で、8×8画素ごとの平均を引いた色差（R−G、B−G）のRMSを8ビット値で測ると、ISO 6400の無処理は14.85、輝度・カラーノイズ低減を各25にすると6.19、AI処理後は0.50でした。ISO 100の基準は1.55です。等倍では背表紙の文字は読めますが、細い輪郭は低ISOの写真よりやや柔らかく見えます。今回の被写体で確認できた細部は印刷文字です。
+
+中央付近のタイル境界を横切る切り出しを、境界の位置を変えて再処理しました。露出をそろえた16ビットRGBの平均絶対差は、境界を含む幅8画素で9.9階調、左右の比較帯の平均で18.4階調でした。この境界では目立つ筋は見えませんでした。採用後はカタログにDNGが1枚増え、元のNEFのハッシュ値と編集リビジョンは採用前と一致しました。
+
 ## 配布前の確認
+
+Apple Silicon版に同梱するONNX Runtimeには、配布元のCIがビルド時に記録したパスが857か所あります。検査では、公開wheelのライブラリとSHA-256が一致する場合に限り、そのCIアカウントのパスを別に集計します。認証情報はこのライブラリ内も含めて検査します。
 
 RAW検証用の写真はリポジトリに同梱せず、`reports/raw-heif-samples.json`に固定した公開サンプルを必要時に取得します。同梱テスト画像の出典は[fixtureの説明](crates/media-core/tests/fixtures/README.md)に記載しています。
 

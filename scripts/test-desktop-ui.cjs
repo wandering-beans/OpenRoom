@@ -431,6 +431,10 @@ async function run() {
         event: { listen: async (name, callback) => { window.listeners[name] = callback; return () => {}; } },
       };
     }, {usePhoto:photoSize, developEndpoint:process.env.AE_DEVELOP_ENDPOINT, saveBenchmark: Boolean(process.env.AE_SAVE_BENCH)});
+    if (process.argv.includes('--ai-denoise')) {
+      await require('./test-ai-denoise.cjs')(page, `http://127.0.0.1:${server.address().port}`);
+      assert.deepEqual(failures, []); return;
+    }
     if (process.argv.includes('--terms')) {
       await page.goto(`http://127.0.0.1:${server.address().port}?terms=first&startup=new`);
       await page.locator('#terms-screen').waitFor();

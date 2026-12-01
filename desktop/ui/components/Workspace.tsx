@@ -107,7 +107,7 @@ export function Workspace() {
           </div><div id="develop-curves" className="develop-group" hidden></div></details>
           <details className="panel"><summary>カラーミキサー</summary><select id="develop-mixer-channel" aria-label="ミキサーの色"><option value="0">レッド</option><option value="1">オレンジ</option><option value="2">イエロー</option><option value="3">グリーン</option><option value="4">アクア</option><option value="5">ブルー</option><option value="6">パープル</option><option value="7">マゼンタ</option></select><div id="develop-mixer" className="develop-group"></div></details>
           <details id="color-grading-panel" className="panel"><summary>カラーグレーディング</summary><div id="develop-grading"></div></details>
-          <details className="panel"><summary>ディテール</summary><div id="develop-detail" className="develop-group"></div><p className="panel-note">通常のエッジ・ノイズ補正。AIノイズ除去は後続実装です。</p></details>
+          <details className="panel"><summary>ディテール</summary><div id="develop-detail" className="develop-group"></div><button type="button" id="develop-ai-denoise" hidden>AIノイズ除去</button></details>
           <details id="lens-correction-panel" className="panel"><summary>レンズ補正</summary>
             <label className="develop-check"><input id="develop-lens-profile" type="checkbox" />レンズプロファイル補正</label>
             <select id="develop-lens-model" aria-label="撮影レンズ" hidden></select>
