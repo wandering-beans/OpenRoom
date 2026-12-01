@@ -37,7 +37,7 @@ module.exports = async function testAiDenoise(page, url) {
   await page.waitForFunction(() => denoiseCalls.some(call => call.name === 'discard_ai_denoise'));
   await page.evaluate(() => { window.holdTrial = false; window.finishTrial(); });
   await open.click();
-  await dialog.locator('select').selectOption('cpu');
+  assert.equal(await dialog.getByRole('combobox').count(), 0);
   await run.click();
   await dialog.locator('.denoise-viewport img:visible').waitFor();
   assert.equal(await dialog.getByText(/等倍表示まで|ピークメモリ|スワップ増減|採用すると、元のRAW/).count(), 0);
@@ -61,7 +61,7 @@ module.exports = async function testAiDenoise(page, url) {
   assert.deepEqual(calls.map(call => call.name), ['preview_ai_denoise','discard_ai_denoise','preview_ai_denoise','discard_ai_denoise','preview_ai_denoise','accept_ai_denoise']);
   assert.equal(calls[0].token, calls[1].token);
   assert.notEqual(calls[0].token, calls[2].token);
-  assert.equal(calls[2].provider, 'cpu');
+  assert.ok(calls.filter(call => call.name === 'preview_ai_denoise').every(call => !('provider' in call)));
   assert.equal(calls[2].token, calls[3].token);
   assert.equal(calls[2].strength, 100);
   assert.equal(calls[4].strength, 50);

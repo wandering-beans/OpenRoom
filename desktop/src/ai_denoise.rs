@@ -85,16 +85,11 @@ pub async fn preview_ai_denoise(
     denoise: State<'_, DenoiseState>,
     id: i64,
     token: String,
-    provider: String,
     strength: Option<u8>,
     settings: Settings,
 ) -> Reply<Comparison> {
     let strength = strength.unwrap_or(100);
-    if strength > 100
-        || !SUPPORTED
-        || !matches!(provider.as_str(), "cpu" | "coreml")
-        || token.len() != 36
-    {
+    if strength > 100 || !SUPPORTED || token.len() != 36 {
         return Err("Unsupported AI denoise request".into());
     }
     let state = (*state).clone();
@@ -126,7 +121,7 @@ pub async fn preview_ai_denoise(
                 .arg("--ai-denoise")
                 .arg(&request.source)
                 .arg(path)
-                .arg(provider)
+                .arg("auto")
                 .arg(strength.to_string());
             let metrics =
                 media::run_worker_with_timeout(command, None, &obsolete, Duration::from_secs(900))?;

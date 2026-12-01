@@ -27,7 +27,7 @@ use rawler::{
 use std::{
     fs::File,
     io::{BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const TILE: usize = 512; // packed pixels
@@ -35,7 +35,7 @@ const RGB_TILE: usize = 2 * TILE;
 const BORDER: usize = 2 * 64;
 const STEP: usize = RGB_TILE - 2 * BORDER;
 
-fn session(provider: &str) -> Result<Session> {
+fn load_runtime() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let contents = exe
         .parent()
@@ -65,6 +65,10 @@ fn session(provider: &str) -> Result<Session> {
         "AIノイズ除去のモデルまたは推論ライブラリが見つかりません。開発環境では scripts/prepare-ai-denoise.py を実行してください。"
     );
     ort::init_from(library)?.commit();
+    Ok(model)
+}
+
+fn session(provider: &str, model: &Path) -> Result<Session> {
     let mut options = Session::builder()?
         .with_intra_threads(4)?
         .with_optimization_level(GraphOptimizationLevel::Level1)?;
@@ -84,6 +88,18 @@ fn session(provider: &str) -> Result<Session> {
         _ => bail!("Unknown inference provider"),
     }
     Ok(options.commit_from_file(model)?)
+}
+
+fn infer_with_provider<T>(provider: &str, mut infer: impl FnMut(&str) -> Result<T>) -> Result<T> {
+    if provider != "auto" {
+        return infer(provider);
+    }
+    infer("coreml").or_else(|coreml_error| {
+        // Start the image over on CPU so tiles from a failed run cannot be retained.
+        infer("cpu").with_context(|| {
+            format!("Core ML inference failed ({coreml_error:#}); CPU retry failed")
+        })
+    })
 }
 
 fn reflect(position: isize, length: usize) -> usize {
@@ -216,7 +232,7 @@ impl Mosaic {
                 );
                 ensure!(
                     samples.iter().all(|v| v.is_finite()),
-                    "推論結果に無効な画素値があります。CPUで再実行してください。"
+                    "推論結果に無効な画素値があります。"
                 );
                 for row in y.max(0)..(y + STEP as isize).min(self.height as isize) {
                     for col in x.max(0)..(x + STEP as isize).min(self.width as isize) {
@@ -323,7 +339,8 @@ pub(super) fn denoise(
     let (mut pixels, tiles) = if strength == 0 {
         (vec![0; area.width() * area.height() * 3], 0)
     } else {
-        mosaic.infer(&mut session(provider)?)?
+        let model = load_runtime()?;
+        infer_with_provider(provider, |ep| mosaic.infer(&mut session(ep, &model)?))?
     };
     if strength < 100 {
         // Mix in camera-linear space before white balance, tone curves and display conversion.
@@ -402,6 +419,26 @@ pub(super) fn denoise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_prefers_coreml_and_retries_only_failed_inference() {
+        for (mode, failure, expected) in [
+            ("auto", false, vec!["coreml"]),
+            ("auto", true, vec!["coreml", "cpu"]),
+            ("coreml", true, vec!["coreml"]),
+            ("cpu", false, vec!["cpu"]),
+        ] {
+            let mut calls = Vec::new();
+            let result = infer_with_provider(mode, |ep| {
+                calls.push(ep.to_owned());
+                ensure!(!(failure && ep == "coreml"), "inference failed");
+                Ok(())
+            });
+            assert_eq!(calls, expected);
+            assert_eq!(result.is_ok(), !(mode == "coreml" && failure));
+        }
+        assert!(infer_with_provider::<()>("auto", |_| bail!("unavailable")).is_err());
+    }
+
     #[test]
     fn strength_mixes_linear_channels_for_every_bayer_phase() {
         for pattern in ["RGGB", "GRBG", "GBRG", "BGGR"] {

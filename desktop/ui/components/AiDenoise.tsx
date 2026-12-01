@@ -59,7 +59,6 @@ function ComparePixels({ result, position }: { result: Result; position: RefObje
 function Denoise({ invoke, photo, settings, dialog, close }: {
   invoke: Invoke; photo: Photo; settings: Settings; dialog: HTMLDialogElement; close(id: number | null): void;
 }) {
-  const [provider, setProvider] = useState<'coreml' | 'cpu'>('coreml');
   const [strength, setStrength] = useState(100);
   const [phase, setPhase] = useState<'idle' | 'running' | 'saving'>('idle');
   const [result, setResult] = useState<Result | null>(null);
@@ -84,7 +83,7 @@ function Denoise({ invoke, photo, settings, dialog, close }: {
     const started = performance.now();
     setPhase('running'); setResult(null); setMessage('');
     try {
-      const preview = await invoke('preview_ai_denoise', {id: photo.id, token, settings, provider, strength});
+      const preview = await invoke('preview_ai_denoise', {id: photo.id, token, settings, strength});
       if (token !== active.current) return;
       const images = await Promise.all([preview.before, preview.after].map(async path => {
         const image = new Image();
@@ -110,9 +109,6 @@ function Denoise({ invoke, photo, settings, dialog, close }: {
   }
   return <>
     <h2 id="denoise-title">{t('AIノイズ除去')}</h2><p>{photo.name}</p>
-    <label>{t('推論に使う処理系')} <select value={provider} disabled={phase !== 'idle'} onChange={event => {
-      setProvider(event.target.value === 'cpu' ? 'cpu' : 'coreml'); discard(); setResult(null); setMessage('');
-    }}><option value="coreml">Core ML</option><option value="cpu">CPU</option></select></label>
     <label className="denoise-strength">
       {t('ノイズ除去の強さ')}
       <input type="range" min="0" max="100" step="1" value={strength} disabled={phase !== 'idle'}

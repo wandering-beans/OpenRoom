@@ -41,7 +41,7 @@ export interface DenoisePreview {
 }
 
 export interface Commands {
-  preview_ai_denoise: { args: { id: number; token: string; provider: 'coreml' | 'cpu'; strength: number; settings: Settings }; result: DenoisePreview };
+  preview_ai_denoise: { args: { id: number; token: string; strength: number; settings: Settings }; result: DenoisePreview };
   accept_ai_denoise: { args: { id: number; token: string }; result: number };
   discard_ai_denoise: { args: { token: string }; result: void };
   start_workspace: { args: undefined; result: boolean };
