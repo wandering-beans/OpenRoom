@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub version: u8,
+    pub film_look: Option<crate::film::FilmLook>,
+    pub film_grain: f32,
     pub masks: Vec<crate::masks::Mask>,
     pub aspect: f32,
     pub offset_x: f32,
@@ -77,6 +79,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: 1,
+            film_look: None,
+            film_grain: crate::film::DEFAULT_GRAIN_STRENGTH,
             masks: Vec::new(),
             aspect: 0.,
             offset_x: 0.,
@@ -148,7 +152,9 @@ impl Settings {
         recipe
             .as_object_mut()
             .expect("Settings serializes as an object")
-            .retain(|key, value| key == "version" || defaults.get(key) != Some(value));
+            .retain(|key, value| {
+                key == "version" || (key == "film_grain" && self.film_look.is_some()) || defaults.get(key) != Some(value)
+            });
         Ok(serde_json::to_string(&recipe)?)
     }
 
@@ -217,6 +223,7 @@ impl Settings {
             self.vignette_midpoint,
             self.vignette_feather,
             self.grain,
+            self.film_grain,
             self.grain_size,
             self.grain_roughness,
             self.grading_blending,

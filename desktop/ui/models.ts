@@ -16,7 +16,17 @@ export interface Preview { path: string; width: number; height: number; render_w
 export interface PhotoMetadata { [key: string]: string }
 export interface Shape { kind: string; operation: string; start: Point; end: Point; radius: number; feather: number; opacity: number; points: Point[]; color: [number, number, number]; range: Point }
 export interface Mask { name: string; enabled: boolean; invert: boolean; amount: number; shapes: Shape[]; adjustments: Record<string, number> }
+export const filmLooks = {
+  'portra-400-v1': 'Kodak PORTRA 400',
+  'pro-400h-v1': 'FUJICOLOR PRO 400H',
+  'tri-x-400-v1': 'Kodak TRI-X 400',
+  'velvia-50-v1': 'FUJICHROME Velvia 50',
+  'provia-100f-v1': 'FUJICHROME PROVIA 100F',
+  'ultramax-400-v1': 'Kodak ULTRAMAX 400',
+} as const;
 export interface Settings {
+  film_look: keyof typeof filmLooks | null;
+  film_grain: number;
   version: number;
   masks: Mask[];
   aspect: number;

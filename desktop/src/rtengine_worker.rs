@@ -777,6 +777,7 @@ mod tests {
     #[test]
     fn prepared_reader_validates_samples_dimensions_and_complete_payload() {
         let info = BaseInfo {
+            grain_seed: 0,
             lens_profiles: Vec::new(),
             auto_ca_supported: None,
             camera_saturation: None,

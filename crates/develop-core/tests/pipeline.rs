@@ -12,6 +12,7 @@ fn fixture() -> WorkingImage {
     WorkingImage {
         pixels,
         info: BaseInfo {
+            grain_seed: 0,
             lens_profiles: Vec::new(),
             auto_ca_supported: None,
             camera_saturation: None,
@@ -27,6 +28,72 @@ fn fixture() -> WorkingImage {
         },
     }
 }
+#[test]
+fn film_looks_round_trip_and_follow_the_photo() {
+    let base = fixture();
+    let legacy: Settings = serde_json::from_str(r#"{"version":1,"exposure":0.5}"#).unwrap();
+    let render = |s: &Settings| engine::render(&base, s, &|| false).unwrap().image;
+    assert!(legacy.film_look.is_none());
+    let plain = render(&legacy);
+    let mut images = vec![plain.clone()];
+    for id in [
+        "portra-400-v1",
+        "pro-400h-v1",
+        "tri-x-400-v1",
+        "velvia-50-v1",
+        "provia-100f-v1",
+        "ultramax-400-v1",
+    ] {
+        let settings = Settings {
+            film_look: Some(serde_json::from_value(serde_json::json!(id)).unwrap()),
+            ..legacy.clone()
+        };
+        let pixels = render(&settings);
+        let render_grain = |amount| render(&Settings { film_grain: amount, ..settings.clone() });
+        let zero = render_grain(0.);
+        let full = render_grain(100.);
+        assert_eq!(settings.film_grain, 35.);
+        assert_ne!(zero, full);
+        for ((base, weak), strong) in zero.as_raw().iter().zip(pixels.as_raw()).zip(full.as_raw()) {
+            // Allow one level of rounding and exclude saturated endpoints.
+            if *base > 0 && *base < 255 && *strong > 0 && *strong < 255 {
+                let expected = f32::from(*base) * 0.65 + f32::from(*strong) * 0.35;
+                assert!((f32::from(*weak) - expected).abs() <= 1.01);
+            }
+        }
+        assert!(!images.contains(&pixels));
+        if id == "tri-x-400-v1" {
+            assert!(pixels.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+        }
+        let recipe = settings.catalog_recipe().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&recipe).unwrap()["film_grain"], 35.);
+        let saved = serde_json::from_str(&recipe).unwrap();
+        assert_eq!(pixels, render(&saved));
+        assert_eq!(
+            image::imageops::rotate90(&pixels),
+            render(&Settings {
+                quarter_turns: 1,
+                ..settings.clone()
+            })
+        );
+        assert_eq!(
+            image::imageops::crop_imm(&pixels, 10, 0, 20, 30).to_image(),
+            render(&Settings {
+                crop: [0.25, 0., 0.5, 1.],
+                ..settings.clone()
+            })
+        );
+        assert_eq!(
+            plain,
+            render(&Settings {
+                film_look: None,
+                ..settings
+            })
+        );
+        images.push(pixels);
+    }
+}
+
 #[test]
 fn compact_catalog_recipes_restore_exact_settings_and_pixels() {
     let defaults = Settings::default();

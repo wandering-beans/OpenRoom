@@ -244,8 +244,12 @@ footer { height: 17px; flex: none; padding: 0 20px; background: #080808; display
 .develop-actions label { white-space: nowrap; }
 .develop-actions input { vertical-align: middle; margin: 0 2px 0 0; }
 .develop-group { padding: 8px 12px 10px; }
-.develop-profile { margin: 2px 0 4px; font-size: 11px; color: #bbb; }
-.develop-wb-reset { display: block; margin: 0 0 3px auto; padding: 2px 6px; font-size: 10px; }
+.develop-profile { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: 8px; padding: 7px 0; font-size: 11px; color: #ccc; }
+.develop-profile strong { min-width: 0; color: #f0f0f0; font-weight: 500; overflow-wrap: anywhere; }
+.basic-wb-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.basic-wb-heading h3 { margin: 0; font: inherit; }
+#raw-reset { display: inline-flex; align-items: center; gap: 4px; padding: 3px 2px; color: #ddd; font-size: 11px; font-weight: 400; }
+#raw-reset:hover:enabled { color: white; text-decoration: underline; }
 .develop-slider { display: grid; grid-template-columns: 88px minmax(30px, 1fr) 45px; gap: 5px; align-items: center; min-height: 25px; font-size: 10px; }
 .develop-slider > span { text-align: right; color: #b1b1b1; }
 .develop-slider input[type="range"] { width: 100%; min-width: 0; }
@@ -256,6 +260,23 @@ footer { height: 17px; flex: none; padding: 0 20px; background: #080808; display
 .develop-check { display: block; font-size: 11px; text-align: right; margin: 7px 12px 0; }
 #lens-correction-panel .develop-check { text-align: left; }
 .preset-picker { display: flex; justify-content: space-between; align-items: center; padding: 7px 12px 10px; font-size: 11px; white-space: nowrap; gap: 8px; }
+.film-looks { background: #303030; }
+.film-looks > button {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 22px;
+  padding: 2px 12px; border-radius: 0; text-align: left; font-size: 12px; color: #d4d4d4;
+}
+.film-looks > button::before {
+  content: ''; flex: none; box-sizing: border-box; width: 12px; height: 12px;
+  border: 1px solid #a3a3a3; border-radius: 50%;
+}
+.film-looks > button:enabled:hover { color: white; background: #474747; }
+.film-looks > button[aria-pressed="true"] { background: #555; color: #fff; font-weight: 600; }
+.film-looks > button[aria-pressed="true"]::before { border-color: currentColor; padding: 2px; background: currentColor content-box; }
+.film-looks > button:focus-visible { outline-color: #fff; }
+#develop-film { margin-top: 3px; padding: 5px 10px; background: #383838; border-top: 1px solid #616161; }
+#develop-film .develop-slider { grid-template-columns: auto minmax(25px, 1fr) 36px; }
+#develop-film .develop-slider input[type="number"] { width: 36px; border-bottom: 1px dotted #999; border-radius: 0; }
+#develop-film .develop-slider > span { color: #ddd; }
 .preset-picker select { min-width: 0; flex: 1; }
 .tone-curve { display: block; margin: 10px auto 0; width: 180px; height: 160px; border: 1px solid #666; background: #252525; }
 .tone-curve path { fill: none; stroke: #444; stroke-width: 1; }
@@ -376,6 +397,15 @@ footer { height: 17px; flex: none; padding: 0 20px; background: #080808; display
 :is(#develop-dehaze, #local-dehaze) { --range-track: linear-gradient(90deg,#ccc,#94999d,#304b64); }
 #develop-basic { padding-top: 4px; }
 .adjustment-heading { margin: 10px -12px 6px; padding: 8px 12px 0; border-top: 1px solid #555; text-align: center; font-size: 11px; font-weight: 400; color: #999; }
+.develop-mode :is(.sidebar, .develop-panel) .panel > summary {
+  background: #292929; color: #e6e6e6; font-weight: 600; border-top: 1px solid #555; border-bottom: 1px solid #171717;
+}
+#develop-basic > .adjustment-heading, .basic-wb-heading {
+  margin: 7px -12px 4px; padding: 4px 12px; min-height: 25px; text-align: left;
+  background: #363636; border-top: 1px solid #626262; border-bottom: 1px solid #292929;
+  color: #e2e2e2; font-size: 11px; font-weight: 600;
+}
+.develop-profile + .basic-wb-heading { margin-top: 0; }
 .adjustment-heading:first-child { margin-top: 0; border: 0; }
 .develop-toolstrip { display: flex; justify-content: space-around; border-top: 1px solid #171717; border-bottom: 1px solid #171717; padding: 7px 5px; background: #393939; }
 .develop-toolstrip button { display: grid; place-items: center; width: 32px; height: 28px; padding: 5px 7px; }
