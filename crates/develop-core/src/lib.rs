@@ -7,6 +7,7 @@ mod camera_profile;
 mod camera_saturation;
 mod color;
 mod curve;
+pub mod film;
 pub mod masks;
 mod raster_tone;
 mod raw_color;
@@ -24,17 +25,19 @@ pub use settings::Settings;
 use std::{borrow::Cow, io::Write, path::Path, time::Instant};
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub const RENDER_VERSION: &str = "develop-rtengine-5.13-19241791-v12";
+pub const RENDER_VERSION: &str = "develop-rtengine-5.13-19241791-v13";
 #[cfg(not(all(desktop_rtengine, feature = "rtengine")))]
-pub const RENDER_VERSION: &str = "develop-v9";
+pub const RENDER_VERSION: &str = "develop-v10";
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub const RAW_RENDER_VERSION: &str = concat!("develop-rtengine-5.13-19241791-v15-", env!("OPENROOM_LENS_DB_VERSION"));
+pub const RAW_RENDER_VERSION: &str = concat!("develop-rtengine-5.13-19241791-v16-", env!("OPENROOM_LENS_DB_VERSION"));
 #[cfg(not(all(desktop_rtengine, feature = "rtengine")))]
 pub const RAW_RENDER_VERSION: &str = RENDER_VERSION;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BaseInfo {
+    #[serde(default)]
+    pub grain_seed: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_ca_supported: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -237,6 +240,7 @@ pub fn prepare_with_camera_saturation(
     let mut image = WorkingImage {
         pixels,
         info: BaseInfo {
+            grain_seed: film::source_seed(source)?,
             lens_profiles: Vec::new(),
             auto_ca_supported: None,
             camera_saturation: None,
@@ -372,6 +376,49 @@ pub fn read_base(path: &Path, info: BaseInfo) -> Result<WorkingImage> {
     Ok(WorkingImage { pixels, info })
 }
 
+fn geometry_mapping(
+    settings: &Settings,
+    width: f32,
+    height: f32,
+) -> Option<impl Fn(f32, f32) -> (f32, f32) + '_> {
+    let transformed = settings.angle != 0.
+        || settings.perspective_h != 0.
+        || settings.perspective_v != 0.
+        || settings.scale != 100.
+        || settings.distortion != 0.
+        || settings.aspect != 0.
+        || settings.offset_x != 0.
+        || settings.offset_y != 0.;
+    if !transformed {
+        return None;
+    }
+    let (sine, cosine) = (-settings.angle.to_radians()).sin_cos();
+    // Cover the unchanged rectangular canvas with one uniform scale and one resampling.
+    let pixel_aspect = (width - 1.).max(1.) / (height - 1.).max(1.);
+    let rotation_scale = if settings.angle == 0. {
+        1.
+    } else {
+        (cosine.abs() + sine.abs() * pixel_aspect.max(1. / pixel_aspect)) * 1.000001
+    };
+    Some(move |x, y| {
+        let nx = ((x + 0.5 - width * 0.5) / (width * 0.5) - settings.offset_x / 100.)
+            / 2f32.powf(settings.aspect / 100.);
+        let ny = (y + 0.5 - height * 0.5) / (height * 0.5) - settings.offset_y / 100.;
+        let denominator =
+            1. + settings.perspective_h / 250. * nx + settings.perspective_v / 250. * ny;
+        let factor = (1. + settings.distortion / 200. * (nx * nx + ny * ny))
+            / (settings.scale / 100.)
+            / rotation_scale
+            / denominator;
+        let x = nx * width * 0.5 * factor;
+        let y = ny * height * 0.5 * factor;
+        (
+            cosine * x - sine * y + width * 0.5 - 0.5,
+            sine * x + cosine * y + height * 0.5 - 0.5,
+        )
+    })
+}
+
 fn geometry<'a>(source: Cow<'a, Rgba32FImage>, settings: &Settings) -> Cow<'a, Rgba32FImage> {
     let mut pixels = match settings.quarter_turns {
         1 => Cow::Owned(imageops::rotate90(source.as_ref())),
@@ -385,44 +432,11 @@ fn geometry<'a>(source: Cow<'a, Rgba32FImage>, settings: &Settings) -> Cow<'a, R
     if settings.flip_v {
         imageops::flip_vertical_in_place(pixels.to_mut());
     }
-    if settings.angle != 0.
-        || settings.perspective_h != 0.
-        || settings.perspective_v != 0.
-        || settings.scale != 100.
-        || settings.distortion != 0.
-        || settings.aspect != 0.
-        || settings.offset_x != 0.
-        || settings.offset_y != 0.
-    {
+    if let Some(map) = geometry_mapping(settings, pixels.width() as f32, pixels.height() as f32) {
         use imageproc::geometric_transformations::{Border, Interpolation, warp_with};
-        let (width, height) = (pixels.width() as f32, pixels.height() as f32);
-        let (sine, cosine) = (-settings.angle.to_radians()).sin_cos();
-        // Cover the unchanged rectangular canvas with one uniform scale and one resampling.
-        let pixel_aspect = (width - 1.).max(1.) / (height - 1.).max(1.);
-        let rotation_scale = if settings.angle == 0. {
-            1.
-        } else {
-            (cosine.abs() + sine.abs() * pixel_aspect.max(1. / pixel_aspect)) * 1.000001
-        };
         pixels = Cow::Owned(warp_with(
             pixels.as_ref(),
-            |x, y| {
-                let nx = ((x + 0.5 - width * 0.5) / (width * 0.5) - settings.offset_x / 100.)
-                    / 2f32.powf(settings.aspect / 100.);
-                let ny = (y + 0.5 - height * 0.5) / (height * 0.5) - settings.offset_y / 100.;
-                let denominator =
-                    1. + settings.perspective_h / 250. * nx + settings.perspective_v / 250. * ny;
-                let factor = (1. + settings.distortion / 200. * (nx * nx + ny * ny))
-                    / (settings.scale / 100.)
-                    / rotation_scale
-                    / denominator;
-                let x = nx * width * 0.5 * factor;
-                let y = ny * height * 0.5 * factor;
-                (
-                    cosine * x - sine * y + width * 0.5 - 0.5,
-                    sine * x + cosine * y + height * 0.5 - 0.5,
-                )
-            },
+            map,
             Interpolation::Bilinear,
             Border::Constant(Rgba([0., 0., 0., 0.])),
         ));
@@ -616,8 +630,8 @@ fn process(
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Rgba32FImage> {
-    process_with(use_gpu, working, settings, cancelled, |pixels, transform, settings| {
-        finish_color(pixels.into_owned(), transform, settings, use_gpu, cancelled)
+    process_with(use_gpu, working, settings, cancelled, |pixels, transform, settings, info| {
+        finish_color(pixels.into_owned(), transform, settings, info, use_gpu, cancelled)
     })
 }
 
@@ -626,7 +640,7 @@ fn process_with<T>(
     mut working: Cow<'_, WorkingImage>,
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
-    finish: impl FnOnce(Cow<'_, Rgba32FImage>, &color::ColorTransform, &Settings) -> Result<T>,
+    finish: impl FnOnce(Cow<'_, Rgba32FImage>, &color::ColorTransform, &Settings, &BaseInfo) -> Result<T>,
 ) -> Result<T> {
     #[cfg(all(desktop_rtengine, feature = "rtengine"))]
     if rtengine::required(&working, settings) {
@@ -738,13 +752,14 @@ fn process_with<T>(
         color::ColorTransform::new(settings)
     }
     .with_camera_saturation(info.camera_saturation.unwrap_or(1.));
-    finish(pixels, &transform, settings)
+    finish(pixels, &transform, settings, &info)
 }
 
 fn finish_color(
     mut pixels: Rgba32FImage,
     transform: &color::ColorTransform,
     settings: &Settings,
+    info: &BaseInfo,
     use_gpu: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Rgba32FImage> {
@@ -784,6 +799,9 @@ fn finish_color(
             })?;
     }
     ensure!(!cancelled(), "現像対象が変更されました。");
+    if let Some(look) = settings.film_look {
+        look.apply(&mut pixels, info, settings, cancelled)?;
+    }
     if settings.constrain_crop && !pixels.as_raw().par_chunks_exact(4).all(|pixel| pixel[3] >= 0.999) {
         // Fit the existing aspect ratio inside each opaque rectangle, including skewed borders.
         let (width, height) = pixels.dimensions();
@@ -850,8 +868,8 @@ fn render_working(
     working: Cow<'_, WorkingImage>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RenderedImage> {
     let start = Instant::now();
-    let (image, histogram) = process_with(true, working, settings, cancelled, |pixels, transform, settings| {
-        finish_preview(pixels, transform, settings, cancelled)
+    let (image, histogram) = process_with(true, working, settings, cancelled, |pixels, transform, settings, info| {
+        finish_preview(pixels, transform, settings, info, cancelled)
     })?;
     let info = RenderInfo {
         width: image.width(),
@@ -867,14 +885,15 @@ fn finish_preview(
     pixels: Cow<'_, Rgba32FImage>,
     transform: &color::ColorTransform,
     settings: &Settings,
+    info: &BaseInfo,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(RgbaImage, [Vec<u32>; 3])> {
     #[cfg(all(target_os = "windows", feature = "direct3d"))]
-    if !settings.constrain_crop && let Some(frame) = transform.gpu_preview(&pixels, settings) {
+    if settings.film_look.is_none() && !settings.constrain_crop && let Some(frame) = transform.gpu_preview(&pixels, settings) {
         ensure!(!cancelled(), "現像対象が変更されました。");
         return Ok(frame);
     }
-    let processed = finish_color(pixels.into_owned(), transform, settings, true, cancelled)?;
+    let processed = finish_color(pixels.into_owned(), transform, settings, info, true, cancelled)?;
     let _stage = timing::start("preview-quantize-histogram");
     let image = preview_pixels(&processed);
     let bins = histogram(&image);
@@ -1228,6 +1247,7 @@ mod regressions {
                 Rgba([x as f32 / 40., y as f32 / 30., 0.3, (x % 4) as f32 / 3.])
             }),
             info: BaseInfo {
+                grain_seed: 0,
                 lens_profiles: Vec::new(),
                 auto_ca_supported: None,
                 camera_saturation: None,

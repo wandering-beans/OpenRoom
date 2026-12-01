@@ -278,6 +278,8 @@ export const english = {
   "ブラシサイズ": "Brush Size",
   "ブルー": "Blue",
   "ブレンディング": "Blending",
+  "フィルムルック": "Film Look",
+  "フィルムルック：{0}": "Film Look: {0}",
   "プリセット": "Presets",
   "プリセットを選択": "Select a preset",
   "プリセット・スナップショット名": "Preset or snapshot name",

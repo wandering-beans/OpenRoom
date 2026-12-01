@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub version: u8,
+    pub film_look: Option<crate::film::FilmLook>,
     pub masks: Vec<crate::masks::Mask>,
     pub aspect: f32,
     pub offset_x: f32,
@@ -77,6 +78,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             version: 1,
+            film_look: None,
             masks: Vec::new(),
             aspect: 0.,
             offset_x: 0.,

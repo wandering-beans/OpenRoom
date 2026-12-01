@@ -1,3 +1,4 @@
+import { filmLooks } from '../models';
 import { WarningBanner } from './WarningBanner';
 import { PhotoRotationButtons } from './Library';
 
@@ -37,7 +38,12 @@ export function Workspace() {
               <p className="panel-note">カタログを切り替えると、編集を保存して再起動します。</p>
             </details>
           </details>
-          <fieldset id="develop-left-controls" className="develop-left"><label className="preset-picker">プリセット<select id="develop-preset"><option value="">選択…</option><option value="neutral">初期設定</option><option value="mono">モノクロ・コントラスト</option><option value="vivid">鮮やか</option></select></label><div id="develop-left-panels"></div></fieldset>
+          <fieldset id="develop-left-controls" className="develop-left"><label className="preset-picker">プリセット<select id="develop-preset"><option value="">選択…</option><option value="neutral">初期設定</option><option value="mono">モノクロ・コントラスト</option><option value="vivid">鮮やか</option></select></label>
+            <fieldset id="film-looks" className="film-looks"><legend>フィルムルック</legend>
+              <button type="button" data-film-look="" aria-pressed="true">なし</button>
+              {Object.entries(filmLooks).map(([id, name]) =>
+                <button key={id} type="button" data-film-look={id} aria-pressed="false">{name}</button>)}
+            </fieldset><div id="develop-left-panels"></div></fieldset>
           <details id="develop-history-panel" className="panel" open hidden><summary>ヒストリー</summary><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
           <details id="folder-panel" className="panel folder-panel" open>
             <summary className="panel-heading"><h2>フォルダー</h2><button id="add-small" className="small-icon" aria-label="フォルダを追加"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14" /></svg></button></summary>

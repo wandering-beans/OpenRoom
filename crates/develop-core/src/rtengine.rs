@@ -244,6 +244,7 @@ fn prepare_raw_adjusted(
     Ok((
         WorkingImage {
             info: BaseInfo {
+                grain_seed: crate::film::source_seed(&source)?,
                 lens_profiles: rendered.lens_profiles,
                 auto_ca_supported: Some(rendered.auto_ca_supported),
                 camera_saturation,

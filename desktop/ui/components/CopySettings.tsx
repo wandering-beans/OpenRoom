@@ -7,7 +7,7 @@ interface CopyOption { label: string; fields: SettingKey[] }
 interface CopyGroup { label: string; checked: boolean; options: CopyOption[] }
 // Only editable settings are offered; camera profiles and unsupported tools are not recipes.
 const groups: CopyGroup[] = [
-  { label: '色表現', checked: true, options: [{ label: '白黒', fields: ['monochrome'] }] },
+  { label: '色表現', checked: true, options: [{ label: 'フィルムルック', fields: ['film_look'] }, { label: '白黒', fields: ['monochrome'] }] },
   { label: '基本補正', checked: true, options: [
     { label: 'ホワイトバランス', fields: ['temperature', 'tint', 'raw_temperature', 'raw_tint', 'raster_temperature', 'raster_tint', 'raster_reference_temperature'] },
     ...(['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'texture', 'clarity', 'dehaze', 'vibrance', 'saturation'] as const)

@@ -4,6 +4,7 @@ import { AdjustmentSlider, type SliderHandle } from './components/AdjustmentSlid
 import { ColorGrading } from './components/ColorGrading';
 import type { ReactNode } from 'react';
 import type { Invoke } from './backend';
+import { filmLooks } from './models';
 import type { Recipe, Settings, SettingsPatch, SettingKey, NumericSetting, Photo, PhotoMetadata, DevelopedPreview, RawInfo, HistoryRow, ErrorHandler } from './models';
 type SliderPath = [NumericSetting] | ['local', string] | ['curves' | 'mixer' | 'grading', number, number] | ['crop', number];
 import { element as $ } from './dom';
@@ -204,6 +205,9 @@ export function createDevelop({
     if (!settings) { buttons(); return; }
     // MCP completion and native close guards must observe the committed controls.
     flushSync(() => { for (const control of controls) control.sync(); });
+    for (const button of $('film-looks').querySelectorAll<HTMLButtonElement>('button[data-film-look]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.filmLook === (settings.film_look ?? '')));
+    }
     $('develop-mono').checked = settings.monochrome;
     const profile = settings.lens_model ? lensProfiles.find(([name]) => name === settings!.lens_model)
       : lensProfiles.length === 1 ? lensProfiles[0] : lensProfiles.find(([, flags]) => (flags & 8) !== 0);
@@ -676,6 +680,13 @@ export function createDevelop({
   $('develop-mono').onchange = event => edit(value => { value.monochrome = (event.target as HTMLInputElement).checked; });
   for (const axis of ['h', 'v'] as const) $(`develop-flip-${axis}`).onchange = event => edit(value => { value[`flip_${axis}`] = (event.target as HTMLInputElement).checked; });
   $('develop-rotate').onclick = () => edit(value => { value.quarter_turns = (value.quarter_turns + 1) % 4; });
+  $('film-looks').onclick = event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-film-look]');
+    if (!button || !settings) return;
+    const id = (button.dataset.filmLook || null) as Settings['film_look'];
+    if ((settings.film_look ?? null) === id) return;
+    edit(s => { s.film_look = id; }, t('フィルムルック：{0}', id ? filmLooks[id] : t('なし')));
+  };
   $('develop-preset').onchange = event => {
     const preset = (event.target as HTMLSelectElement).value; if (!preset) return;
     edit(current => {
