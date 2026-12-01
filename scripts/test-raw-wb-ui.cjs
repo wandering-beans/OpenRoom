@@ -28,7 +28,7 @@ module.exports = async function testRawWhiteBalance(page, url) {
   assert.equal(await tint.inputValue(), '22');
   await page.keyboard.press('Control+Shift+z');
   assert.equal(await tint.inputValue(), '-15');
-  await page.getByRole('button', {name:'撮影時', exact:true}).click();
+  await page.getByRole('button', {name:'撮影時に戻す', exact:true}).click();
   assert.equal(await temperature.inputValue(), '4668');
   await page.waitForFunction(() => calls.some(c => c.command === 'save_develop'
     && c.args.settings.raw_temperature === null && c.args.settings.raw_tint === 0));
@@ -46,7 +46,7 @@ module.exports = async function testRawWhiteBalance(page, url) {
     await page.waitForFunction(k => calls.some(c => c.command === 'save_develop'
       && c.args.settings.raw_temperature === k), kelvin);
   }
-  await page.getByRole('button', {name:'撮影時', exact:true}).click();
+  await page.getByRole('button', {name:'撮影時に戻す', exact:true}).click();
   await page.click('#module-library');
   await page.evaluate(async () => {
     const invoke = window.__TAURI__.core.invoke;
@@ -66,7 +66,7 @@ module.exports = async function testRawWhiteBalance(page, url) {
   await page.waitForFunction(() => calls.some(c => c.command === 'save_develop'
     && c.args.settings.raw_temperature === 4000 && c.args.settings.raw_tint === 12
     && c.args.settings.temperature === 0 && c.args.settings.tint === 0));
-  await page.getByRole('button', {name:'撮影時', exact:true}).click();
+  await page.getByRole('button', {name:'撮影時に戻す', exact:true}).click();
   assert.equal(await temperature.inputValue(), '4668');
   assert.equal(await tint.inputValue(), '22');
   await page.goto(url);
@@ -83,7 +83,7 @@ module.exports = async function testRawWhiteBalance(page, url) {
   await temperature.fill('60000'); await temperature.blur();
   await page.waitForFunction(() => calls.some(c => c.command === 'save_develop'
     && c.args.settings.raster_temperature === 60000));
-  await page.getByRole('button', {name:'撮影時', exact:true}).click();
+  await page.getByRole('button', {name:'撮影時に戻す', exact:true}).click();
   assert.equal(await temperature.inputValue(), '6504');
   await page.waitForFunction(() => calls.some(c => c.command === 'save_develop'
     && c.args.settings.raster_temperature === null && c.args.settings.raster_tint === 0));
@@ -96,7 +96,7 @@ module.exports = async function testRawWhiteBalance(page, url) {
   await temperature.fill('7000'); await temperature.blur();
   await page.waitForFunction(() => calls.some(c => c.command === 'save_develop'
     && c.args.settings.raster_temperature === 7000 && c.args.settings.raster_reference_temperature === 5200));
-  await page.getByRole('button', {name:'撮影時', exact:true}).click();
+  await page.getByRole('button', {name:'撮影時に戻す', exact:true}).click();
   assert.equal(await temperature.inputValue(), '5200');
   await page.waitForFunction(() => calls.some(c => c.command === 'save_develop'
     && c.args.settings.raster_temperature === null && c.args.settings.raster_reference_temperature === null));

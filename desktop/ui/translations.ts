@@ -290,6 +290,8 @@ export const english = {
   "プレビュー {0}/{1}枚を準備・{2}枚失敗": "Preparing previews {0}/{1} · {2} failed",
   "プレビューを読み込み中…": "Loading preview…",
   "プレビュー不可": "Preview unavailable",
+  "プロファイル": "Profile",
+  "撮影時に戻す": "Reset to As Shot",
   "プロファイル：{0}": "Profile: {0}",
   "ホワイトバランス": "White Balance",
   "ポイントトーンカーブ。クリックで追加、ドラッグで調整、Deleteで削除": "Point curve. Click to add, drag to adjust, Delete to remove.",

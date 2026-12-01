@@ -311,10 +311,19 @@ export function createDevelop({
   }
   for (const [group, rows] of Object.entries(fields)) {
     const content: ReactNode[] = [];
-    const headings: Partial<Record<SettingKey, string>> = { raw_temperature: t('ホワイトバランス'), exposure: t('階調'), texture: t('外観') };
+    const headings: Partial<Record<SettingKey, string>> = { exposure: t('階調'), texture: t('外観') };
     for (const [key, label, min, max, step] of rows) {
       if (group === 'basic' && headings[key]) content.push(<h3 key={`heading-${key}`} className="adjustment-heading">{headings[key]}</h3>);
-      if (key === 'raw_temperature') content.push(<p key="profile" id="raw-profile" className="develop-profile" hidden />, <button key="reset" id="raw-reset" type="button" className="develop-wb-reset" hidden onClick={resetRawWb}>{t('撮影時')}</button>);
+      if (key === 'raw_temperature') content.push(
+        <div key="profile" id="raw-profile" className="develop-profile" hidden>
+          <span>{t('プロファイル')}</span><strong id="raw-profile-name"></strong>
+        </div>,
+        <div key="wb" className="basic-wb-heading"><h3>{t('ホワイトバランス')}</h3>
+          <button id="raw-reset" type="button" title={t('撮影時のホワイトバランス')} onClick={resetRawWb} hidden>
+            <span aria-hidden="true">↶</span>{t('撮影時に戻す')}
+          </button>
+        </div>
+      );
       const control = slider([key], label, min, max, step);
       if (key === 'angle') createView($('straighten-adjustments')).render(control);
       else content.push(control);
@@ -375,7 +384,7 @@ export function createDevelop({
     rasterTemperature = result.base.raster_wb_temperature ?? null;
     whiteBalanceReady = true;
     const colorNote = result.base.color_note.split(' / ').map(part => t(part)).join(' / ');
-    rawProfile.textContent = rawInfo ? t("プロファイル：{0}", colorNote.split(" / ").slice(1).join(" / ")) : "";
+    $('raw-profile-name').textContent = colorNote.split(" / ").slice(1).join(" / ");
     sync();
     const maximum = Math.max(1, ...result.info.histogram.flat().map(value => Math.sqrt(value)));
     for (let channel = 0; channel < 3; channel++) {

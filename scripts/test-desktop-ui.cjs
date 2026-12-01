@@ -600,6 +600,14 @@ async function run() {
         assert.equal(await button.getAttribute('aria-pressed'), 'true');
       }
       assert.equal(await grain.inputValue(), '35');
+      const heading = page.locator('#film-looks > summary');
+      await heading.focus();
+      await page.keyboard.press('Enter');
+      assert.equal(await buttons.last().isVisible(), false);
+      assert.equal(await grain.isVisible(), false);
+      await page.keyboard.press('Enter');
+      assert.equal(await buttons.last().getAttribute('aria-pressed'), 'true');
+      assert.equal(await grain.isVisible(), true);
       await grain.fill('0');
       await grain.blur();
       await page.waitForFunction(() => calls.filter(c => c.command === 'save_develop').at(-1)?.args.settings.film_grain === 0);
