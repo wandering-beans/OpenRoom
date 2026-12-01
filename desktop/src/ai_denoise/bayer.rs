@@ -10,11 +10,16 @@ use ort::{
 };
 use rawler::{
     RawImage, RawImageData,
+    cfa::{CFA, PlaneColor},
     decoders::RawDecodeParams,
     dng::{
         CropMode, DNG_VERSION_V1_4, DngCompression, DngPhotometricConversion, writer::DngWriter,
     },
-    imgop::{Dim2, Point, Rect},
+    imgop::{
+        Dim2, Point, Rect,
+        sensor::{Demosaic, bayer::ppg::PPGDemosaic},
+    },
+    pixarray::PixF32,
     rawimage::{BlackLevel, RawPhotometricInterpretation, WhiteLevel},
     rawsource::RawSource,
     tags::ExifTag,
@@ -159,6 +164,39 @@ impl Mosaic {
         }
     }
 
+    fn blend_with_original(self, cfa: &CFA, colors: &PlaneColor, pixels: &mut [u16], strength: u8) {
+        let width = self.width.max(7);
+        let height = self.height.max(7);
+        // PPG needs a three-pixel border, including for miniature crops.
+        let input = if width == self.width && height == self.height {
+            self.pixels
+        } else {
+            (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    self.pixels[reflect(y as isize, self.height) * self.width
+                        + reflect(x as isize, self.width)]
+                })
+                .collect()
+        };
+        let input = PixF32::new_with(input, width, height);
+        let baseline =
+            PPGDemosaic::new().demosaic(&input, cfa, colors, Rect::new(Point::zero(), input.dim()));
+        let amount = u32::from(strength);
+        for (row, originals) in pixels
+            .chunks_exact_mut(self.width * 3)
+            .zip(baseline.pixel_rows())
+        {
+            for (pixel, original) in row.chunks_exact_mut(3).zip(originals) {
+                for (channel, value) in pixel.iter_mut().zip(original) {
+                    let base = (value.clamp(0., 1.) * 65535.).round() as u32;
+                    *channel =
+                        ((base * (100 - amount) + u32::from(*channel) * amount + 50) / 100) as u16;
+                }
+            }
+        }
+    }
+
     fn infer(&self, session: &mut Session) -> Result<(Vec<u16>, usize)> {
         let mut rgb = vec![0f32; self.width * self.height * 3];
         let mut tile = vec![0.; 4 * TILE * TILE];
@@ -227,7 +265,9 @@ pub(super) fn denoise(
     destination: &Path,
     provider: &str,
     crop: bool,
+    strength: u8,
 ) -> Result<usize> {
+    ensure!(strength <= 100, "Invalid denoise strength");
     ensure!(
         source.metadata()?.len() <= 1024 * 1024 * 1024,
         "Photo exceeds 1 GiB"
@@ -280,8 +320,21 @@ pub(super) fn denoise(
         area.d = Dim2::new(side, side);
     }
     let mosaic = Mosaic::from_raw(&raw, area)?;
-    let (pixels, tiles) = mosaic.infer(&mut session(provider)?)?;
-    drop(mosaic);
+    let (mut pixels, tiles) = if strength == 0 {
+        (vec![0; area.width() * area.height() * 3], 0)
+    } else {
+        mosaic.infer(&mut session(provider)?)?
+    };
+    if strength < 100 {
+        // Mix in camera-linear space before white balance, tone curves and display conversion.
+        let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
+            bail!("Expected a Bayer mosaic");
+        };
+        let cfa = config.cfa.shift(area.x(), area.y());
+        mosaic.blend_with_original(&cfa, &config.colors, &mut pixels, strength);
+    } else {
+        drop(mosaic);
+    }
     raw.data = RawImageData::Integer(pixels);
     raw.width = area.width();
     raw.height = area.height();
@@ -349,6 +402,35 @@ pub(super) fn denoise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strength_mixes_linear_channels_for_every_bayer_phase() {
+        for pattern in ["RGGB", "GRBG", "GBRG", "BGGR"] {
+            let cfa = CFA::new(pattern);
+            for (width, height) in [(3, 2), (15, 9)] {
+                let values = [0.2, 0.4, 0.6];
+                for amount in [0, 50] {
+                    let samples = (0..width * height)
+                        .map(|i| values[cfa.color_at(i / width, i % width)])
+                        .collect();
+                    let mosaic = Mosaic {
+                        pixels: samples,
+                        width,
+                        height,
+                        red: [0, 0],
+                    };
+                    let mut output = vec![65535; width * height * 3];
+                    mosaic.blend_with_original(&cfa, &PlaneColor::default(), &mut output, amount);
+                    for pixel in output.chunks_exact(3) {
+                        for (value, channel) in pixel.iter().zip(values) {
+                            let expected = channel + (1. - channel) * f32::from(amount) / 100.;
+                            assert!((f32::from(*value) - expected * 65535.).abs() <= 1.);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn mirrored_tiles_preserve_all_four_phases_on_odd_edges() {
         for red in [[0, 0], [1, 0], [0, 1], [1, 1]] {

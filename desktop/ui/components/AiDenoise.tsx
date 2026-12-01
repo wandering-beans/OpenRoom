@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { convertFileSrc, type DenoisePreview, type Invoke } from '../backend';
 import { t, errorText } from '../i18n';
 import type { Photo, Settings } from '../models';
@@ -6,7 +6,7 @@ import { createView } from './view';
 
 interface Result { images: HTMLImageElement[]; metrics: DenoisePreview['metrics']; started: number }
 
-function ComparePixels({ result }: { result: Result }) {
+function ComparePixels({ result, position }: { result: Result; position: RefObject<[number, number] | null> }) {
   const viewer = useRef<HTMLDivElement>(null);
   const pixels = useRef<HTMLDivElement>(null);
   const [after, setAfter] = useState(true);
@@ -29,13 +29,14 @@ function ComparePixels({ result }: { result: Result }) {
   useLayoutEffect(() => {
     pixels.current!.replaceChildren(...result.images);
     const box = viewer.current!;
-    box.scrollTo((box.scrollWidth - box.clientWidth) / 2, (box.scrollHeight - box.clientHeight) / 2);
+    const [left, top] = position.current ?? [(box.scrollWidth - box.clientWidth) / 2, (box.scrollHeight - box.clientHeight) / 2];
+    box.scrollTo(left, top);
     // The two decoded images are in the DOM and have had a paint opportunity.
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => setElapsed((performance.now() - result.started) / 1000));
     });
     return () => cancelAnimationFrame(frame);
-  }, [result]);
+  }, [result, position]);
   const images = result.images;
   const metric = result.metrics;
   const mib = (value: number) => (value / 1048576).toFixed(0);
@@ -45,7 +46,9 @@ function ComparePixels({ result }: { result: Result }) {
       <button aria-pressed={after} onClick={() => setAfter(true)}>{t('AIノイズ除去後')}</button>
       <span>100%</span>
     </div>
-    <div className="denoise-viewport" ref={viewer} tabIndex={0} aria-label={t('等倍比較')}>
+    <div className="denoise-viewport" ref={viewer} onScroll={event => {
+      position.current = [event.currentTarget.scrollLeft, event.currentTarget.scrollTop];
+    }} tabIndex={0} aria-label={t('等倍比較')}>
       <div className="denoise-pixels" ref={pixels} style={{width: Math.min(...images.map(i => i.naturalWidth)) / ratio,
         height: Math.min(...images.map(i => i.naturalHeight)) / ratio}} />
     </div>
@@ -61,10 +64,12 @@ function Denoise({ invoke, photo, settings, dialog, close }: {
   invoke: Invoke; photo: Photo; settings: Settings; dialog: HTMLDialogElement; close(id: number | null): void;
 }) {
   const [provider, setProvider] = useState<'coreml' | 'cpu'>('coreml');
+  const [strength, setStrength] = useState(100);
   const [phase, setPhase] = useState<'idle' | 'running' | 'saving'>('idle');
   const [result, setResult] = useState<Result | null>(null);
   const [message, setMessage] = useState('');
   const active = useRef<string | null>(null);
+  const position = useRef<[number, number] | null>(null);
   function discard() {
     const token = active.current;
     active.current = null;
@@ -83,7 +88,7 @@ function Denoise({ invoke, photo, settings, dialog, close }: {
     const started = performance.now();
     setPhase('running'); setResult(null); setMessage('');
     try {
-      const preview = await invoke('preview_ai_denoise', {id: photo.id, token, settings, provider});
+      const preview = await invoke('preview_ai_denoise', {id: photo.id, token, settings, provider, strength});
       if (token !== active.current) return;
       const images = await Promise.all([preview.before, preview.after].map(async path => {
         const image = new Image();
@@ -112,8 +117,16 @@ function Denoise({ invoke, photo, settings, dialog, close }: {
     <label>{t('推論に使う処理系')} <select value={provider} disabled={phase !== 'idle'} onChange={event => {
       setProvider(event.target.value === 'cpu' ? 'cpu' : 'coreml'); discard(); setResult(null); setMessage('');
     }}><option value="coreml">Core ML</option><option value="cpu">CPU</option></select></label>
+    <label className="denoise-strength">
+      {t('ノイズ除去の強さ')}
+      <input type="range" min="0" max="100" step="1" value={strength} disabled={phase !== 'idle'}
+        aria-valuetext={strength + '%'} onChange={event => {
+          setStrength(event.currentTarget.valueAsNumber); discard(); setResult(null); setMessage('');
+        }} />
+      <span aria-hidden="true">{strength}%</span>
+    </label>
     {phase === 'running' && <p role="status"><progress /> {t('原寸の比較画像を生成中…')}</p>}
-    {result && <ComparePixels result={result} />}
+    {result && <ComparePixels result={result} position={position} />}
     {message && <p role="alert">{message}</p>}
     <p className="panel-note">{t('採用すると、元のRAWと同じフォルダーに別のDNGを保存します。')}</p>
     <div className="denoise-actions">

@@ -638,6 +638,7 @@ export const english = {
   "等倍表示まで {0} 秒": "100% preview in {0} s",
   "ワーカーのピークメモリ {0} MiB": "Worker peak memory {0} MiB",
   "システムのスワップ増減 {0} MiB": "System swap change {0} MiB",
+  "ノイズ除去の強さ": "Denoise strength",
   "推論に使う処理系": "Inference provider",
   "原寸の比較画像を生成中…": "Preparing full-resolution previews…",
   "採用すると、元のRAWと同じフォルダーに別のDNGを保存します。": "Accept to save a separate DNG beside the original RAW.",

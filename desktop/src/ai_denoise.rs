@@ -86,9 +86,15 @@ pub async fn preview_ai_denoise(
     id: i64,
     token: String,
     provider: String,
+    strength: Option<u8>,
     settings: Settings,
 ) -> Reply<Comparison> {
-    if !SUPPORTED || !matches!(provider.as_str(), "cpu" | "coreml") || token.len() != 36 {
+    let strength = strength.unwrap_or(100);
+    if strength > 100
+        || !SUPPORTED
+        || !matches!(provider.as_str(), "cpu" | "coreml")
+        || token.len() != 36
+    {
         return Err("Unsupported AI denoise request".into());
     }
     let state = (*state).clone();
@@ -120,7 +126,8 @@ pub async fn preview_ai_denoise(
                 .arg("--ai-denoise")
                 .arg(&request.source)
                 .arg(path)
-                .arg(provider);
+                .arg(provider)
+                .arg(strength.to_string());
             let metrics =
                 media::run_worker_with_timeout(command, None, &obsolete, Duration::from_secs(900))?;
             ensure!(
@@ -200,7 +207,13 @@ pub async fn accept_ai_denoise(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub fn run_worker(source: &Path, directory: &Path, provider: &str, crop: bool) -> Result<()> {
+pub fn run_worker(
+    source: &Path,
+    directory: &Path,
+    provider: &str,
+    crop: bool,
+    strength: u8,
+) -> Result<()> {
     use std::{mem::MaybeUninit, time::Instant};
     fn swap_used() -> Option<i64> {
         let mut swap = MaybeUninit::<libc::xsw_usage>::uninit();
@@ -221,7 +234,7 @@ pub fn run_worker(source: &Path, directory: &Path, provider: &str, crop: bool) -
     let swap = swap_used();
     let start = Instant::now();
     let result = directory.join("result.dng");
-    let tiles = bayer::denoise(source, &result, provider, crop)?;
+    let tiles = bayer::denoise(source, &result, provider, crop, strength)?;
     let denoise_ms = start.elapsed().as_millis() as u64;
     if !crop {
         let settings: Settings =

@@ -16,6 +16,8 @@
 #ai-denoise-dialog [role=alert] { color: #ffb1a9; overflow-wrap: anywhere; }
 .denoise-switch, .denoise-actions, .denoise-metrics { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
 .denoise-switch [aria-pressed=true] { outline: 1px solid currentColor; }
+.denoise-strength { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+.denoise-strength span { min-width: 4ch; font-variant-numeric: tabular-nums; }
 .denoise-switch span { margin-left: auto; }
 .denoise-viewport { overflow: auto; height: min(46vh, 480px); background: #161616; margin-top: 6px; }
 .denoise-pixels { overflow: hidden; position: relative; margin: auto; }
