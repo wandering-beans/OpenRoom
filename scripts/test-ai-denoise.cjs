@@ -21,6 +21,11 @@ module.exports = async function testAiDenoise(page, url) {
     };
   });
   await page.click('#module-develop');
+  if (!await page.locator('#sidebar').isVisible()) await page.click('#toggle-sidebar');
+  await page.locator('[data-film-look="tri-x-400-v1"]').click();
+  const grain = page.locator('#develop-film_grain-value');
+  await grain.fill('65');
+  await grain.blur();
   const open = page.locator('#develop-ai-denoise');
   await open.locator('..').locator('summary').click();
   await open.click();
@@ -30,6 +35,9 @@ module.exports = async function testAiDenoise(page, url) {
   const strength = dialog.getByRole('slider', {name:/ノイズ除去の強さ/});
   assert.equal(await strength.inputValue(), '100');
   assert.equal(await save.isDisabled(), true);
+  const originalSaves = () => page.evaluate(() => window.calls.filter(call => call.command === 'save_develop').length);
+  const savesBeforeTrial = await originalSaves();
+  assert.ok(savesBeforeTrial > 0);
   await page.evaluate(() => { window.holdTrial = true; });
   await run.click();
   await page.waitForFunction(() => window.finishTrial);
@@ -61,12 +69,16 @@ module.exports = async function testAiDenoise(page, url) {
   assert.deepEqual(calls.map(call => call.name), ['preview_ai_denoise','discard_ai_denoise','preview_ai_denoise','discard_ai_denoise','preview_ai_denoise','accept_ai_denoise']);
   assert.equal(calls[0].token, calls[1].token);
   assert.notEqual(calls[0].token, calls[2].token);
-  assert.ok(calls.filter(call => call.name === 'preview_ai_denoise').every(call => !('provider' in call)));
+  for (const trial of calls.filter(call => call.name === 'preview_ai_denoise')) {
+    assert.ok(!('provider' in trial));
+    assert.equal(trial.settings.film_look, 'tri-x-400-v1');
+    assert.equal(trial.settings.film_grain, 65);
+  }
   assert.equal(calls[2].token, calls[3].token);
   assert.equal(calls[2].strength, 100);
   assert.equal(calls[4].strength, 50);
   assert.notEqual(calls[4].token, calls[2].token);
   assert.equal(calls[4].token, calls[5].token);
   assert.equal(calls[4].id, calls[5].id);
-  assert.equal(await page.evaluate(() => window.calls.filter(c => c.command === 'save_develop').length), 0);
+  assert.equal(await originalSaves(), savesBeforeTrial);
 };
