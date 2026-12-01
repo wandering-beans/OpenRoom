@@ -18,6 +18,8 @@ class BuildTests(unittest.TestCase):
         files = profiles()
         entries = name_index(files).decode().splitlines()
         self.assertEqual(entries, sorted(set(entries)))
+        self.assertIn('af-szoom-nikkor24-85mmf/3.5-4.5gif-edvr\tnikon\tNikon\t'
+                      'Nikon AF-S Nikkor 24-85 mm f/3.5-4.5G ED VR', entries)
         for generation in ('', ' II'):
             key = ('ef24-105mmf/4lis' + generation.strip().lower() + 'usm')
             self.assertIn(f'{key}\t\tCanon\tCanon EF 24-105mm f/4L IS{generation} USM', entries)

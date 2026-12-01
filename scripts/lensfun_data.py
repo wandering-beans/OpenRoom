@@ -34,6 +34,8 @@ def profiles(blob=None):
 
 # Camera-reported names verified against RAW metadata. Mount restricts the calibration target.
 ALIASES = (
+    # Rawler writes this LensModel to a linear DNG in place of the Nikon maker notes.
+    ('nikon', 'AF-S Zoom-Nikkor 24-85mm f/3.5-4.5G IF-ED VR', 'Nikon', 'Nikon AF-S Nikkor 24-85 mm f/3.5-4.5G ED VR', 'Nikon F AF'),
     ('sony', 'E 60mm F2.8', 'Sigma', 'Sigma 60mm f/2.8 DN', 'Sony E'),
     ('samsung', 'NX 16-50mm F3.5-5.6 Power Zoom', 'Samsung', 'Samsung NX 16-50mm f/3.5-5.6 PZ ED OIS', 'Samsung NX'),
     ('samsung', 'Samsung NX 16-50mm F3.5-5.6 Power Zoom ED OIS', 'Samsung', 'Samsung NX 16-50mm f/3.5-5.6 PZ ED OIS', 'Samsung NX'),

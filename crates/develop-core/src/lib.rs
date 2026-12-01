@@ -30,7 +30,7 @@ pub const RENDER_VERSION: &str = "develop-rtengine-5.13-19241791-v14";
 pub const RENDER_VERSION: &str = "develop-v11";
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub const RAW_RENDER_VERSION: &str = concat!("develop-rtengine-5.13-19241791-v17-", env!("OPENROOM_LENS_DB_VERSION"));
+pub const RAW_RENDER_VERSION: &str = concat!("develop-rtengine-5.13-19241791-v18-", env!("OPENROOM_LENS_DB_VERSION"));
 #[cfg(not(all(desktop_rtengine, feature = "rtengine")))]
 pub const RAW_RENDER_VERSION: &str = RENDER_VERSION;
 
