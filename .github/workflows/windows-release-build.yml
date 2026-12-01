@@ -1,0 +1,97 @@
+name: Windows release build
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Application commit to build (defaults to this workflow revision)
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    env:
+      OPENROOM_PYTHON: python
+      VCPKGRS_TRIPLET: x64-windows-static-md
+      VCPKG_MAX_CONCURRENCY: 4
+      VCPKG_COMMIT: 661e42cd1600603016ced1d76a15359e7dade9f5
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: true
+          pacboy: >-
+            gcc:p cmake:p ninja:p pkgconf:p gtkmm3:p lcms2:p fftw:p
+            lensfun:p libiptcdata:p exiv2:p fmt:p libraw:p
+      - name: Install the native toolchain used for the release
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'vcpkg-release'
+          git init -q $root
+          git -C $root fetch --depth=1 https://github.com/microsoft/vcpkg.git $env:VCPKG_COMMIT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C $root checkout --detach FETCH_HEAD
+          & "$root/bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$root/vcpkg.exe" install 'libheif[aom]:x64-windows-static-md'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          "OPENROOM_MSYS2_PREFIX=${{ steps.msys2.outputs.msys2-location }}/ucrt64" >> $env:GITHUB_ENV
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) { throw 'Windows SDK shader compiler is missing' }
+          "FXC=$($fxc.FullName)" >> $env:GITHUB_ENV
+      - run: npm ci --prefix desktop
+      - run: python scripts/privacy-check.py --tracked
+      - run: python scripts/build-windows.py
+      - name: Record the source packages for the shipped native DLLs
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          for dll in .tools/windows-bundle/*.dll; do
+            name=$(basename "$dll")
+            [[ "$name" == openroom_rtengine.dll ]] && continue
+            cmp "$dll" "/ucrt64/bin/$name"
+            pacman -Qoq "/ucrt64/bin/$name"
+          done | sort -u | xargs -r pacman -Q > dist/MSYS2-RUNTIME.txt
+          test -s dist/MSYS2-RUNTIME.txt
+          git rev-parse HEAD > dist/SOURCE-COMMIT.txt
+      - name: Install and launch the packaged application
+        run: |
+          $installer = @(Get-ChildItem 'dist/*-windows-x64-setup.exe')
+          if ($installer.Count -ne 1) { throw 'Expected one NSIS installer' }
+          $dir = Join-Path $env:RUNNER_TEMP 'OpenRoomSmoke'
+          $setup = Start-Process $installer[0].FullName -ArgumentList '/S', "/D=$dir" -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "NSIS exited with $($setup.ExitCode)" }
+          $exe = Join-Path $dir 'advanced-explorer-desktop.exe'
+          if (-not (Test-Path (Join-Path $dir 'openroom-install-target'))) { throw 'Missing installer marker' }
+          $env:AE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'openroom-smoke-catalog'
+          $app = Start-Process $exe -PassThru
+          try {
+            Start-Sleep 10
+            if ($app.HasExited) { throw 'Installed application exited early' }
+          } finally {
+            if (-not $app.HasExited) { Stop-Process $app.Id }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist/*-windows-x64-setup.exe
+            dist/*-windows-x64-setup.exe.sha256
+            dist/MSYS2-RUNTIME.txt
+            dist/SOURCE-COMMIT.txt
+          if-no-files-found: error
