@@ -2,6 +2,8 @@
 
 OpenRoomは写真の整理とRAW現像ができるデスクトップアプリです。原本を元の場所に置いたまま編集し、仕上がった写真を別のファイルに書き出せます。
 
+[利用者向けWiki](https://github.com/wandering-beans/OpenRoom/wiki)では写真の登録、現像、書き出し、バックアップの手順を説明しています。開発に参加する方は[開発を始める](docs/development.md)をご覧ください。
+
 ## インストールと更新
 
 ### macOS 26以降（Apple Silicon）
