@@ -82,11 +82,11 @@ def measure(library, offset):
             assert 'Synthetic Bayer' in camera, ('lost camera metadata on Unicode path', camera)
             profile(profiles / (camera + '.dcp'), offset)
             settings = Adjustments(sharpen_radius=3, sharpen_detail=25, scale=1, defringe_radius=2, defringe_threshold=13)
-            def render():
+            def render(handle=session):
                 frame = Frame()
-                assert engine.openroom_rt_render(session, c.byref(settings), c.byref(frame)) == 0, engine.openroom_rt_error()
+                assert engine.openroom_rt_render(handle, c.byref(settings), c.byref(frame)) == 0, engine.openroom_rt_error()
                 pixels = (c.c_float * (frame.width * frame.height * 4))()
-                assert engine.openroom_rt_copy(session, pixels, len(pixels)) == 0
+                assert engine.openroom_rt_copy(handle, pixels, len(pixels)) == 0
                 return list(pixels)
             original = render()
             assert original == render(), 'Repeated rendering applied the profile twice'
@@ -96,6 +96,26 @@ def measure(library, offset):
             assert corrected == render(), 'Automatic CA correction must not accumulate'
             settings.ca_auto = 0
             assert original == render(), 'Disabling automatic CA must restore the original RAW'
+            # Several sensor pixels per preview pixel, including clipped highlights.
+            bound = 64
+            small = engine.openroom_rt_open(str(source).encode('utf-8'), None, 0, 0, bound)
+            assert small, engine.openroom_rt_error()
+            try:
+                as_shot = render(small)
+                for temperature, tint, ca in [(4300, 0, 0), (6800, 0, 0), (6800, 20, 0),
+                                             (5200, 20, 1), (4200, -15, 1), (5900, 12, 1)]:
+                    settings.raw_temperature, settings.raw_tint, settings.ca_auto = temperature, tint, ca
+                    edited = render(small)
+                    fresh = engine.openroom_rt_open(str(source).encode('utf-8'), None, 0, 0, bound)
+                    assert fresh, engine.openroom_rt_error()
+                    try:
+                        assert edited != as_shot and edited == render(fresh), ('stale RAW preview', temperature, tint, ca)
+                    finally:
+                        engine.openroom_rt_close(fresh)
+                settings.raw_temperature, settings.raw_tint, settings.ca_auto = 0, 0, 0
+                assert render(small) == as_shot, 'Resetting WB and sensor corrections must restore the original pixels'
+            finally:
+                engine.openroom_rt_close(small)
             settings.exposure = -1
             exposed = render()
             assert all(abs(exposed[i] * 2 - original[i]) < 1e-5 for i in range(len(original)) if i % 4 != 3)

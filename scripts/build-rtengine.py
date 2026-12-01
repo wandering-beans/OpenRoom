@@ -96,10 +96,17 @@ def apply_patch(source, patch):
     if applies(data, "--reverse"):
         return
     pending = [data]
-    if data.count(b"diff --git ") == 1 and b"\n@@ " in data and not applies(data):
-        # An older build can already contain some hunks of a single-file patch.
-        header, *hunks = re.split(rb"(?m)(?=^@@ )", data)
-        pending = [header + hunk for hunk in hunks if not applies(header + hunk, "--reverse")]
+    if not applies(data):
+        # Older build trees can contain whole files and individual hunks from a previous patch.
+        pending = []
+        for section in filter(None, re.split(rb"(?m)(?=^diff --git )", data)):
+            if applies(section, "--reverse"):
+                continue
+            header, *hunks = re.split(rb"(?m)(?=^@@ )", section)
+            if not hunks or applies(section):
+                pending.append(section)
+            else:
+                pending.extend(header + hunk for hunk in hunks if not applies(header + hunk, "--reverse"))
         for change in pending:
             subprocess.run([*git, "--check", "-"], input=change, check=True)
     for change in pending:

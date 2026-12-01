@@ -75,11 +75,34 @@ index 22efdf1..a031a91 100644
  
  #ifdef _OPENMP
      #pragma omp parallel
+diff --git a/rtengine/imagesource.h b/rtengine/imagesource.h
+index b7c21b3..22828a2 100644
+--- a/rtengine/imagesource.h
++++ b/rtengine/imagesource.h
+@@ -109,7 +109,7 @@ public:
+     virtual void        getWBMults  (const ColorTemp &ctemp, const procparams::RAWParams &raw, std::array<float, 4>& scale_mul, float &autoGainComp, float &rm, float &gm, float &bm) const = 0;
+ 
+     // use right after demosaicing image, add coarse transformation and put the result in the provided Imagefloat*
+-    virtual void        getImage    (const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const procparams::ToneCurveParams &hlp, const procparams::RAWParams &raw) = 0;
++    virtual void        getImage    (const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const procparams::ToneCurveParams &hlp, const procparams::RAWParams &raw, bool cacheWbSums = false) = 0;
+     virtual eSensorType getSensorType () const = 0;
+     virtual bool        isMono () const = 0;
+     // true is ready to provide the AutoWB, i.e. when the image has been demosaiced for RawImageSource
 diff --git a/rtengine/improccoordinator.cc b/rtengine/improccoordinator.cc
-index 87077bc..a04f13c 100644
+index 87077bc..a2a4226 100644
 --- a/rtengine/improccoordinator.cc
 +++ b/rtengine/improccoordinator.cc
-@@ -860,6 +860,13 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
+@@ -765,7 +765,8 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
+             PreviewProps pp(0, 0, fw, fh, scale);
+             // Tells to the ImProcFunctions' tools what is the preview scale, which may lead to some simplifications
+             ipf.setScale(scale);
+-            imgsrc->getImage(currWB, tr, orig_prev, pp, params->toneCurve, params->raw);
++            // Build the reduced sensor sums on the first WB edit, never during a one-shot render.
++            imgsrc->getImage(currWB, tr, orig_prev, pp, params->toneCurve, params->raw, openroomLinearOnly && todo == WB);
+ 
+             if ((todo & M_SPOT) && params->spot.enabled && !params->spot.entries.empty()) {
+                 spotsDone = true;
+@@ -860,6 +861,13 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
    
          oprevi = orig_prev;
  
@@ -93,7 +116,7 @@ index 87077bc..a04f13c 100644
          if ((todo & M_SPOT) && !spotsDone) {
              if (params->spot.enabled && !params->spot.entries.empty()) {
                  allocCache(spotprev);
-@@ -2864,13 +2871,9 @@ void ImProcCoordinator::setScale(int prevscale)
+@@ -2864,13 +2872,9 @@ void ImProcCoordinator::setScale(int prevscale)
      int nW, nH;
      imgsrc->getFullSize(fw, fh, tr);
  
@@ -110,7 +133,7 @@ index 87077bc..a04f13c 100644
  
      if (nW != pW || nH != pH) {
  
-@@ -2881,12 +2884,14 @@ void ImProcCoordinator::setScale(int prevscale)
+@@ -2881,12 +2885,14 @@ void ImProcCoordinator::setScale(int prevscale)
  
          orig_prev = new Imagefloat(pW, pH);
          oprevi = orig_prev;
@@ -130,7 +153,7 @@ index 87077bc..a04f13c 100644
  
          allocated = true;
      }
-@@ -3488,6 +3493,13 @@ void ImProcCoordinator::startProcessing(int changeCode)
+@@ -3488,6 +3494,13 @@ void ImProcCoordinator::startProcessing(int changeCode)
  
  void ImProcCoordinator::process()
  {
@@ -158,6 +181,137 @@ index 8d507c9..4f49da9 100644
  
      ImProcCoordinator ();
      ~ImProcCoordinator () override;
+diff --git a/rtengine/rawimagesource.cc b/rtengine/rawimagesource.cc
+index 4e7cb8e..9b7810c 100644
+--- a/rtengine/rawimagesource.cc
++++ b/rtengine/rawimagesource.cc
+@@ -20,6 +20,7 @@
+ #include <cmath>
+ #include <cstdlib>
+ #include <iostream>
++#include <new>
+ 
+ #include "camconst.h"
+ #include "color.h"
+@@ -755,7 +756,7 @@ void RawImageSource::getWBMults(const ColorTemp &ctemp, const RAWParams &raw, st
+     autoGainComp = camInitialGain / initialGain;
+ }
+ 
+-void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const ToneCurveParams &hrp, const RAWParams &raw)
++void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const ToneCurveParams &hrp, const RAWParams &raw, bool cacheWbSums)
+ {
+     assert(checkRawDataDimensions(rawData, *ri, W, H));
+ 
+@@ -906,6 +907,19 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
+     gm /= area;
+     bm /= area;
+ 
++    const bool planar = ri->getSensorType() == ST_BAYER || ri->getSensorType() == ST_FUJI_XTRANS || ri->get_colors() == 1 || ri->get_colors() == 3;
++    const size_t pixels = size_t(imwidth) * imheight;
++    // At most 48 MiB per worker. Full-size RGB planes already contain the single-pixel samples.
++    const bool cache = cacheWbSums && planar && skip > 1 && !doClip && !iscolor && pixels <= 4 * 1024 * 1024;
++    const std::array<int, 5> grid{{sx1, sy1, imwidth, imheight, skip}};
++    const bool reuseSums = cache && wbPreviewSums && wbPreviewGrid == grid;
++    if (!reuseSums) {
++        wbPreviewSums.reset();
++        if (cache) {
++            wbPreviewSums.reset(new (std::nothrow) std::array<float, 3>[pixels]);
++            wbPreviewGrid = grid;
++        }
++    }
+ 
+ #ifdef _OPENMP
+     #pragma omp parallel if(!d1x)       // omp disabled for D1x to avoid race conditions (see Issue 1088 http://code.google.com/p/rawtherapee/issues/detail?id=1088)
+@@ -924,7 +938,14 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
+             int i = sy1 + skip * ix;
+             i = std::min(i, maxy - skip); // avoid trouble
+ 
+-            if (ri->getSensorType() == ST_BAYER || ri->getSensorType() == ST_FUJI_XTRANS || ri->get_colors() == 1 || ri->get_colors() == 3) {
++            auto* sums = wbPreviewSums ? wbPreviewSums.get() + size_t(ix) * imwidth : nullptr;
++            if (reuseSums) {
++                for (int j = 0; j < imwidth; ++j) {
++                    line_red[j] = sums[j][0] * rm;
++                    line_grn[j] = sums[j][1] * gm;
++                    line_blue[j] = sums[j][2] * bm;
++                }
++            } else if (planar) {
+                 for (int j = 0, jx = sx1; j < imwidth; j++, jx += skip) {
+                     jx = std::min(jx, maxx - skip); // avoid trouble
+ 
+@@ -937,6 +958,9 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
+                             btot += blue[i + m][jx + n];
+                         }
+ 
++                    if (sums) {
++                        sums[j] = {{rtot, gtot, btot}};
++                    }
+                     rtot *= rm;
+                     gtot *= gm;
+                     btot *= bm;
+@@ -1795,6 +1819,7 @@ void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lens
+ 
+ void RawImageSource::demosaic(const RAWParams &raw, bool autoContrast, double &contrastThreshold, bool cache)
+ {
++    wbPreviewSums.reset();
+     assert(checkRawDataDimensions(rawData, *ri, W, H));
+ 
+     MyTime t1, t2;
+@@ -2587,6 +2612,7 @@ void RawImageSource::retinex(const ColorManagementParams& cmp, const RetinexPara
+ 
+ void RawImageSource::flush()
+ {
++    wbPreviewSums.reset();
+     for (auto &buffer : rawDataBuffer) {
+         buffer.reset();
+     }
+diff --git a/rtengine/rawimagesource.h b/rtengine/rawimagesource.h
+index 030de62..931a89f 100644
+--- a/rtengine/rawimagesource.h
++++ b/rtengine/rawimagesource.h
+@@ -52,6 +52,8 @@ private:
+ 
+ protected:
+     MyMutex getImageMutex;  // locks getImage
++    std::unique_ptr<std::array<float, 3>[]> wbPreviewSums;
++    std::array<int, 5> wbPreviewGrid{};
+ 
+     int W, H;
+     ColorTemp camera_wb;
+@@ -148,7 +150,7 @@ public:
+     void        getrgbloc(int begx, int begy, int yEn, int xEn, int cx, int cy, int bf_h, int bf_w, const procparams::WBParams & wbpar) override;
+ 
+     void        getWBMults  (const ColorTemp &ctemp, const procparams::RAWParams &raw, std::array<float, 4>& scale_mul, float &autoGainComp, float &rm, float &gm, float &bm) const override;
+-    void        getImage    (const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const procparams::ToneCurveParams &hrp, const procparams::RAWParams &raw) override;
++    void        getImage    (const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const procparams::ToneCurveParams &hrp, const procparams::RAWParams &raw, bool cacheWbSums = false) override;
+     eSensorType getSensorType () const override;
+     bool        isMono () const override;
+     ColorTemp   getWB () const override
+diff --git a/rtengine/stdimagesource.cc b/rtengine/stdimagesource.cc
+index 544db2f..648b82a 100644
+--- a/rtengine/stdimagesource.cc
++++ b/rtengine/stdimagesource.cc
+@@ -197,7 +197,7 @@ int StdImageSource::load (const Glib::ustring &fname)
+     return 0;
+ }
+ 
+-void StdImageSource::getImage (const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const ToneCurveParams &hrp, const RAWParams &raw)
++void StdImageSource::getImage (const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const ToneCurveParams &hrp, const RAWParams &raw, bool)
+ {
+ 
+     // the code will use OpenMP as of now.
+diff --git a/rtengine/stdimagesource.h b/rtengine/stdimagesource.h
+index 1ffb015..858d3cb 100644
+--- a/rtengine/stdimagesource.h
++++ b/rtengine/stdimagesource.h
+@@ -58,7 +58,7 @@ public:
+ 
+     int         load        (const Glib::ustring &fname) override;
+     void        getWBMults  (const ColorTemp &ctemp, const procparams::RAWParams &raw, std::array<float, 4>& scale_mul, float &autoGainComp, float &rm, float &gm, float &bm) const override {};
+-    void        getImage    (const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const procparams::ToneCurveParams &hrp, const procparams::RAWParams &raw) override;
++    void        getImage    (const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const procparams::ToneCurveParams &hrp, const procparams::RAWParams &raw, bool cacheWbSums = false) override;
+     void        getrgbloc   (int begx, int begy, int yEn, int xEn, int cx, int cy, int bf_h, int bf_w, const procparams::WBParams & wbpar) override;
+     ColorTemp   getWB       () const override
+     {
 diff --git a/rtengine/xtrans_demosaic.cc b/rtengine/xtrans_demosaic.cc
 index fb97711..8790731 100644
 --- a/rtengine/xtrans_demosaic.cc

@@ -1,8 +1,142 @@
+diff --git a/rtengine/iptransform.cc b/rtengine/iptransform.cc
+index bb44b5d..cd921a4 100644
+--- a/rtengine/iptransform.cc
++++ b/rtengine/iptransform.cc
+@@ -1237,20 +1237,18 @@ void ImProcFunctions::transformGeneral(bool highQuality, Imagefloat *original, I
+             }
+ 
+             // rotate
+-            const double Dxr = x_d * cost - y_d * sint;
+-            const double Dyr = x_d * sint + y_d * cost;
++            double Dxr = x_d * cost - y_d * sint;
++            double Dyr = x_d * sint + y_d * cost;
++            std::array<Coord2D, 3> positions;
++            if (enableLCPCA) {
++                pLCPMap->correctCAChannels(Dxr, Dyr, w2, h2, enableLCPDist, positions);
++            } else if (enableLCPDist) {
++                pLCPMap->correctDistortion(Dxr, Dyr, w2, h2);
++            }
+ 
+             for (int c = 0; c < (doCACorrection ? 3 : 1); ++c) {
+-                double Dx = Dxr;
+-                double Dy = Dyr;
+-
+-                if (enableLCPDist && enableLCPCA) {
+-                    pLCPMap->correctDistortionAndCA(Dx, Dy, w2, h2, c);
+-                } else if (enableLCPDist) {
+-                    pLCPMap->correctDistortion(Dx, Dy, w2, h2);
+-                } else if (enableLCPCA) {
+-                    pLCPMap->correctCA(Dx, Dy, w2, h2, c);
+-                }
++                double Dx = enableLCPCA ? positions[c].x : Dxr;
++                double Dy = enableLCPCA ? positions[c].y : Dyr;
+ 
+                 // distortion correction
+                 double s = 1.0;
+diff --git a/rtengine/lcp.h b/rtengine/lcp.h
+index 114131b..b3bd6c8 100644
+--- a/rtengine/lcp.h
++++ b/rtengine/lcp.h
+@@ -28,6 +28,7 @@
+ #include <expat.h>
+ 
+ #include "cache.h"
++#include "coord2d.h"
+ 
+ namespace rtengine
+ {
+@@ -174,6 +175,17 @@ public:
+     virtual void correctDistortionAndCA(double &x, double &y, int cx, int cy, int channel) const = 0;
+     virtual void correctDistortion(double &x, double &y, int cx, int cy) const = 0;
+     virtual void correctCA(double &x, double &y, int cx, int cy, int channel) const = 0;
++    virtual void correctCAChannels(double x, double y, int cx, int cy, bool distortion, std::array<Coord2D, 3>& positions) const
++    {
++        for (int c = 0; c < 3; ++c) {
++            positions[c].set(x, y);
++            if (distortion) {
++                correctDistortionAndCA(positions[c].x, positions[c].y, cx, cy, c);
++            } else {
++                correctCA(positions[c].x, positions[c].y, cx, cy, c);
++            }
++        }
++    }
+     virtual void processVignette(int width, int height, float** rawData) const = 0;
+     virtual void processVignette3Channels(int width, int height, float** rawData) const = 0;
+ };
 diff --git a/rtengine/rtlensfun.cc b/rtengine/rtlensfun.cc
-index f0f7945..6f92fed 100644
+index f0f7945..e23d6a8 100644
 --- a/rtengine/rtlensfun.cc
 +++ b/rtengine/rtlensfun.cc
-@@ -618,6 +618,52 @@ LFCamera LFDatabase::findCamera(const Glib::ustring &make, const Glib::ustring &
+@@ -211,36 +211,23 @@ void LFModifier::correctDistortion(double &x, double &y, int cx, int cy) const
+ void LFModifier::correctCA(double &x, double &y, int cx, int cy, int channel) const
+ {
+     assert(channel >= 0 && channel <= 2);
+-
+-    // agriggio: RT currently applies the CA correction per channel, whereas
+-    // lensfun applies it to all the three channels simultaneously. This means
+-    // we do the work 3 times, because each time we discard 2 of the 3
+-    // channels. We could consider caching the info to speed this up
+-    x += cx;
+-    y += cy;
+-
+-    float pos[6];
+-    if (swap_xy_) {
+-        std::swap(x, y);
+-    }
+-    data_->ApplySubpixelDistortion(x, y, 1, 1, pos);  // This is thread-safe
+-    x = pos[2*channel];
+-    y = pos[2*channel+1];
+-    if (swap_xy_) {
+-        std::swap(x, y);
+-    }
+-    x -= cx;
+-    y -= cy;
++    std::array<Coord2D, 3> positions;
++    correctCAChannels(x, y, cx, cy, false, positions);
++    x = positions[channel].x;
++    y = positions[channel].y;
+ }
+ 
+ void LFModifier::correctDistortionAndCA(double &x, double &y, int cx, int cy, int channel) const
+ {
+     assert(channel >= 0 && channel <= 2);
++    std::array<Coord2D, 3> positions;
++    correctCAChannels(x, y, cx, cy, true, positions);
++    x = positions[channel].x;
++    y = positions[channel].y;
++}
+ 
+-    // RT currently applies the CA correction per channel, whereas
+-    // lensfun applies it to all the three channels simultaneously. This means
+-    // we do the work 3 times, because each time we discard 2 of the 3
+-    // channels. We could consider caching the info to speed this up
++void LFModifier::correctCAChannels(double x, double y, int cx, int cy, bool distortion, std::array<Coord2D, 3>& positions) const
++{
+     x += cx;
+     y += cy;
+ 
+@@ -248,14 +235,13 @@ void LFModifier::correctDistortionAndCA(double &x, double &y, int cx, int cy, in
+     if (swap_xy_) {
+         std::swap(x, y);
+     }
+-    data_->ApplySubpixelGeometryDistortion(x, y, 1, 1, pos);  // This is thread-safe
+-    x = pos[2*channel];
+-    y = pos[2*channel+1];
+-    if (swap_xy_) {
+-        std::swap(x, y);
++    const bool mapped = distortion ? data_->ApplySubpixelGeometryDistortion(x, y, 1, 1, pos)
++                                   : data_->ApplySubpixelDistortion(x, y, 1, 1, pos);
++    for (int c = 0; c < 3; ++c) {
++        const double xx = mapped ? pos[2*c] : x;
++        const double yy = mapped ? pos[2*c+1] : y;
++        positions[c].set((swap_xy_ ? yy : xx) - cx, (swap_xy_ ? xx : yy) - cy);
+     }
+-    x -= cx;
+-    y -= cy;
+ }
+ 
+ #ifdef _OPENMP
+@@ -618,6 +604,52 @@ LFCamera LFDatabase::findCamera(const Glib::ustring &make, const Glib::ustring &
  }
  
  
@@ -55,7 +189,7 @@ index f0f7945..6f92fed 100644
  LFLens LFDatabase::findLens(const LFCamera &camera, const Glib::ustring &name, bool autoMatch) const
  {
      LFLens ret;
-@@ -639,31 +685,6 @@ LFLens LFDatabase::findLens(const LFCamera &camera, const Glib::ustring &name, b
+@@ -639,31 +671,6 @@ LFLens LFDatabase::findLens(const LFCamera &camera, const Glib::ustring &name, b
              }
          }
  
@@ -88,10 +222,18 @@ index f0f7945..6f92fed 100644
          // if no match is found. The latter is necessary for certain adapted
          // lenses.
 diff --git a/rtengine/rtlensfun.h b/rtengine/rtlensfun.h
-index 78c9c9f..c7a6c08 100644
+index 78c9c9f..f028586 100644
 --- a/rtengine/rtlensfun.h
 +++ b/rtengine/rtlensfun.h
-@@ -124,6 +124,7 @@ public:
+@@ -60,6 +60,7 @@ public:
+     void correctDistortionAndCA(double &x, double &y, int cx, int cy, int channel) const override;
+     void correctDistortion(double &x, double &y, int cx, int cy) const override;
+     void correctCA(double &x, double &y, int cx, int cy, int channel) const override;
++    void correctCAChannels(double x, double y, int cx, int cy, bool distortion, std::array<Coord2D, 3>& positions) const override;
+     void processVignette(int width, int height, float** rawData) const override;
+     void processVignette3Channels(int width, int height, float** rawData) const override;
+ 
+@@ -124,6 +125,7 @@ public:
  
      std::vector<LFCamera> getCameras() const;
      std::vector<LFLens> getLenses() const;

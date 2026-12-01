@@ -74,6 +74,8 @@ extended-color retention, a four-thread OpenMP limit inside the preview worker,
 initialized X-Trans homogeneity-map halos, and ordered accumulation of overlapping
 denoise tiles with serial per-tile reductions. The bridge uses tiled denoising to bound scratch memory, with at most four simultaneous noise-reduction tiles. Other full-size filters
 use up to eight threads; previews use four.
+Reduced RAW previews reuse sensor-channel sums across white balance edits.
+The Lensfun integration uses all three channel positions from each correction lookup.
 `native/rtengine/bridge.cc` provides native sessions, manual detail processing,
 and an initial RAW tone fitted to the embedded camera JPEG using the upstream
 auto-matched curve. The bridge keeps the fitted curve monotonic and preserves

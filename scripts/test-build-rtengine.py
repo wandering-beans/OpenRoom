@@ -56,14 +56,19 @@ class BuildTests(unittest.TestCase):
             partial = original.replace("line 2\n", "first fix\n")
             complete = partial.replace("line 16\n", "second fix\n")
             source.write_text(original)
-            subprocess.run(["git", "-C", str(root), "add", "metadata"], check=True)
+            other = root / "preview"
+            other.write_text("old\n")
+            subprocess.run(["git", "-C", str(root), "add", "metadata", "preview"], check=True)
             source.write_text(complete)
+            other.write_text("new\n")
             patch = root / "upgrade.patch"
-            patch.write_bytes(subprocess.check_output(["git", "-C", str(root), "diff", "--", "metadata"]))
-            for baseline in (original, partial, complete):
+            patch.write_bytes(subprocess.check_output(["git", "-C", str(root), "diff"]))
+            for baseline, previous in [(original, "old\n"), (partial, "new\n"), (complete, "old\n"), (complete, "new\n")]:
                 source.write_text(baseline)
+                other.write_text(previous)
                 build.apply_patch(root, patch)
                 self.assertEqual(source.read_text(), complete)
+                self.assertEqual(other.read_text(), "new\n")
             conflict = original.replace("line 16\n", "local edit\n")
             source.write_text(conflict)
             with self.assertRaises(subprocess.CalledProcessError):
