@@ -72,6 +72,7 @@ fn nas_pipeline() {
         let catalog = Catalog::open(&state.db).unwrap();
         let started = Instant::now();
         let done = AtomicBool::new(false);
+        let _viewer = state.library.subscribe(*id, 1600);
         let ready = std::thread::scope(|scope| {
             let job = scope.spawn(|| {
                 state.library.generate_explicit(&state, *id).unwrap();

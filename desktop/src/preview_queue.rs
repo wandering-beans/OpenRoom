@@ -1,7 +1,7 @@
 //! Bounded decoder admission. Interactive requests overtake queued background work.
 use anyhow::{Result, ensure};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashSet, VecDeque},
     sync::{Condvar, Mutex},
     time::Duration,
 };
@@ -10,7 +10,7 @@ use std::{
 struct Pending {
     ticket: u64,
     waiting: VecDeque<(u64, i64, u8)>,
-    active: HashMap<i64, u8>,
+    active: HashSet<i64>,
     encoding: Option<i64>,
     completed: bool,
 }
@@ -92,7 +92,7 @@ impl Queue {
             let next = pending
                 .waiting
                 .iter()
-                .filter(|job| !pending.active.contains_key(&job.1))
+                .filter(|job| !pending.active.contains(&job.1))
                 .max_by_key(|job| (job.2, std::cmp::Reverse(job.0)))
                 .map(|job| job.0);
             let limit = if pending.completed {
@@ -105,7 +105,7 @@ impl Queue {
                 && (priority == 2 || !foreground_busy())
             {
                 pending.waiting.retain(|job| job.0 != ticket);
-                ensure!(pending.active.insert(id, priority).is_none());
+                ensure!(pending.active.insert(id));
                 return Ok(Job { queue: self, id });
             }
             pending = self
@@ -114,11 +114,6 @@ impl Queue {
                 .unwrap()
                 .0;
         }
-    }
-    pub fn wants_large(&self, id: i64) -> bool {
-        let pending = self.pending.lock().unwrap();
-        pending.active.get(&id) == Some(&2)
-            || pending.waiting.iter().any(|job| job.1 == id && job.2 == 2)
     }
 }
 impl Job<'_> {

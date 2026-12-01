@@ -8,7 +8,7 @@ module.exports = async function testInteractivePreview(page) {
   await page.waitForFunction(() => calls.some(c => c.command === 'photo_metadata' && c.args.id === 1));
   await page.click('#module-develop');
   await page.waitForFunction(() => document.getElementById('full-image').src.includes('develop-1-0-1600'));
-  await page.waitForFunction(() => calls.some(c => c.command === 'develop_preview' && c.args.bound === 384));
+  await page.waitForFunction(() => calls.some(c => c.command === 'warm_develop_preview'));
   const metadataReads = () => page.evaluate(() => calls.filter(c => c.command === 'photo_metadata' && c.args.id === 1).length);
   assert.equal(await metadataReads(), 1, 'Develop joins the pending library metadata read');
   await page.evaluate(() => window.releasePhotoMetadata());
@@ -16,6 +16,33 @@ module.exports = async function testInteractivePreview(page) {
   await page.waitForTimeout(100);
   assert.ok((await page.locator('#full-image').getAttribute('src')).includes('develop-1-0-1600'),
     'warming the drag worker must not replace the displayed high-quality preview');
+  // Input arrives faster than the renderer. Hold each frame so the ordering is deterministic.
+  const dragStart = await page.evaluate(() => {
+    window.holdDevelopPreview = true;
+    const slider = document.getElementById('develop-exposure');
+    slider.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true,pointerId:9}));
+    slider.value = '0.15'; slider.dispatchEvent(new Event('input', {bubbles:true}));
+    return calls.length;
+  });
+  await page.waitForFunction(() => typeof window.releaseDevelopPreview === 'function');
+  await page.evaluate(() => {
+    const slider = document.getElementById('develop-exposure');
+    for (const value of ['0.25', '0.35']) {
+      slider.value = value; slider.dispatchEvent(new Event('input', {bubbles:true}));
+    }
+    window.releaseDevelopPreview();
+  });
+  await page.waitForFunction(() => typeof window.releaseDevelopPreview === 'function');
+  assert.ok((await page.locator('#full-image').getAttribute('src')).includes('-0.15-384'),
+    'a continuous drag must show completed drafts while the latest input is rendering');
+  await page.evaluate(() => {
+    window.holdDevelopPreview = false;
+    window.dispatchEvent(new PointerEvent('pointerup', {pointerId:9}));
+  });
+  await page.waitForFunction(() => document.getElementById('full-image').src.includes('-0.35-1600'));
+  await page.evaluate(() => window.releaseDevelopPreview());
+  assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview')
+    .map(c => [c.args.bound,c.args.settings.exposure]), dragStart), [[384,.15],[384,.35],[1600,.35]]);
   for (const bound of [1600, 0]) {
     if (bound === 0) await page.click('#zoom-in');
     await page.waitForFunction(bound => document.getElementById('full-image').src.endsWith(`-${bound}`) && document.getElementById('full-image').complete, bound);
@@ -59,17 +86,52 @@ module.exports = async function testInteractivePreview(page) {
   await page.evaluate(() => {window.releaseDevelopPreview();});
   await page.evaluate(() => document.getElementById('develop-exposure').dispatchEvent(new Event('change', {bubbles:true})));
   await page.waitForFunction(() => document.getElementById('full-image').src.includes('develop-1-1-0'));
+  // Comparing the same fixed reference across edits needs only the edited full-size frame.
+  if (!await page.locator('#sidebar').isVisible()) await page.click('#toggle-sidebar');
+  await page.waitForFunction(() => document.getElementById('navigator-image').src === document.getElementById('full-image').src);
+  await page.click('#snapshots-panel > summary');
+  await page.selectOption('#compare-mode', 'side');
+  await page.waitForFunction(() => document.getElementById('compare-image').src.endsWith('develop-1-0-0'));
+  const reference = await page.locator('#compare-image').getAttribute('src');
+  const comparisonStart = await page.evaluate(() => calls.length);
+  await page.fill('#develop-exposure-value', '1.25');
+  await page.locator('#develop-exposure-value').blur();
+  await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('develop-1-1.25-0'));
+  await page.waitForFunction(() => document.getElementById('develop-status').textContent === '保存済み');
+  assert.equal(await page.locator('#compare-image').getAttribute('src'), reference);
+  assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview' && c.args.bound === 0)
+    .map(c => c.args.settings.exposure), comparisonStart), [1.25]);
+  const replacementStart = await page.evaluate(() => { window.developSourceVersion = 'replaced'; return calls.length; });
+  await page.fill('#develop-exposure-value', '1.5');
+  await page.locator('#develop-exposure-value').blur();
+  await page.waitForFunction(start => calls.slice(start).some(c => c.command === 'develop_preview' && c.args.bound === 0
+    && c.args.settings.exposure === 0), replacementStart);
+  assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview' && c.args.bound === 0)
+    .map(c => c.args.settings.exposure), replacementStart), [1.5, 0], 'replacing the original invalidates the fixed reference');
+  await page.click('#compare-current');
+  await page.waitForFunction(() => document.getElementById('compare-image').src.endsWith('develop-1-1.5-0'));
+  await page.selectOption('#compare-mode', '');
+  await page.waitForFunction(() => !document.getElementById('image-area').dataset.compare);
+  const viewport = page.viewportSize();
+  await page.setViewportSize({width: 2000, height: 1350});
+  await page.click('#navigator-fit');
+  const fitStart = await page.evaluate(() => { window.smallDevelopSource = true; return calls.length; });
+  await page.click('#develop-before');
+  await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('develop-1-0-1600'));
+  assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview').map(c => c.args.bound), fitStart),
+    [1600], 'an original smaller than the Fit view cannot gain detail at a higher tier');
+  await page.evaluate(() => { window.smallDevelopSource = false; });
+  await page.setViewportSize(viewport);
   // A warmup finishing after leaving Develop must not change the library image or show an error.
   await page.click('#module-library');
-  await page.evaluate(() => { window.holdDevelopPreview = true; window.releaseDevelopPreview = null; });
+  await page.waitForFunction(() => document.getElementById('navigator-image').src.includes('preview-1-384'));
+  await page.evaluate(() => { window.holdWarmup = true; });
   await page.click('#module-develop');
-  await page.waitForFunction(() => typeof window.releaseDevelopPreview === 'function');
-  await page.evaluate(() => { const release=window.releaseDevelopPreview; window.releaseDevelopPreview=null; release(); });
-  await page.waitForFunction(() => typeof window.releaseDevelopPreview === 'function' && calls.filter(c=>c.command==='develop_preview').at(-1).args.bound===384);
+  await page.waitForFunction(() => typeof window.releaseWarmup === 'function');
   await page.click('#module-library');
-  await page.waitForFunction(() => document.getElementById('full-image').src.includes('#preview-'));
+  await page.waitForFunction(() => document.getElementById('full-image').src.includes('#preview-1-1600'));
   const libraryImage = await page.locator('#full-image').getAttribute('src');
-  await page.evaluate(() => { window.holdDevelopPreview=false; window.releaseDevelopPreview(); });
+  await page.evaluate(() => { window.holdWarmup=false; window.releaseWarmup(); });
   await page.waitForTimeout(100);
   assert.equal(await page.locator('#full-image').getAttribute('src'), libraryImage);
   assert.equal(await page.locator('#error').isVisible(), false);

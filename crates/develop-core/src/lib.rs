@@ -296,21 +296,25 @@ pub fn refresh_raw_profile(info: &mut BaseInfo) {
 }
 
 pub fn resize_linear(pixels: Rgba32FImage, bound: u32) -> Result<Rgba32FImage> {
+    Ok(downsample_linear(&pixels, bound)?.unwrap_or(pixels))
+}
+
+/// Borrow the linear source and allocate an output only when downsampling is needed.
+pub fn downsample_linear(pixels: &Rgba32FImage, bound: u32) -> Result<Option<Rgba32FImage>> {
     ensure!((1..=4096).contains(&bound), "Invalid resize bound");
     let longest = pixels.width().max(pixels.height());
     if longest <= bound {
-        return Ok(pixels);
+        return Ok(None);
     }
     let ratio = bound as f64 / longest as f64;
     let width = (pixels.width() as f64 * ratio).round().max(1.) as u32;
     let height = (pixels.height() as f64 * ratio).round().max(1.) as u32;
-    let source = DynamicImage::ImageRgba32F(pixels);
-    let mut destination = DynamicImage::ImageRgba32F(Rgba32FImage::new(width, height));
+    let mut destination = Rgba32FImage::new(width, height);
     let options = fast_image_resize::ResizeOptions::new().resize_alg(
         fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Lanczos3),
     );
-    fast_image_resize::Resizer::new().resize(&source, &mut destination, &options)?;
-    Ok(destination.into_rgba32f())
+    fast_image_resize::Resizer::new().resize(pixels, &mut destination, &options)?;
+    Ok(Some(destination))
 }
 
 /// TIFF retains linear floating point values, including RAW highlight headroom.

@@ -159,11 +159,13 @@ async function run() {
               if (result.error) throw Error(result.error);
               return result;
             }
-            if (command === 'develop_preview' && developEndpoint) {
+            if (['develop_preview','warm_develop_preview'].includes(command) && developEndpoint) {
               window.realPreviewPending++;
               try {
-                const result = await fetch(developEndpoint, {method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify(args)}).then(response => response.json());
-                if (result.error) throw Error(result.error);
+                const endpoint = command === 'warm_develop_preview' ? developEndpoint + '/warm' : developEndpoint;
+                const result = await fetch(endpoint, {method:'POST',headers:{'Content-Type':'text/plain'},body:JSON.stringify(args)}).then(response => response.json());
+                if (result?.error) throw Error(result.error);
+                if (command === 'warm_develop_preview') return;
                 call.end = performance.now(); call.render_ms = result.info.elapsed_ms;
                 window.realRenderedExposure = args.settings.exposure;
                 return result;
@@ -392,6 +394,10 @@ async function run() {
               histories.set(args.id, history.slice(-11));
               recipes.set(args.id, { settings: structuredClone(args.settings), revision }); return revision;
             }
+            if (command === 'warm_develop_preview') {
+              if (window.holdWarmup) await new Promise(resolve => { window.releaseWarmup = resolve; });
+              return;
+            }
             if (command === 'develop_preview') {
               if (window.failDevelopPreview) throw Error('Injected preview failure');
               if (window.holdDevelopPreview) await new Promise(resolve => {
@@ -405,7 +411,17 @@ async function run() {
               if (held) window.originalLoadFinished = true;
               window.completedDevelopPreviews.push({id:args.id, bound:args.bound});
               const fixtureBound = ({384: 384, 4096: 1843})[args.bound] ?? 720;
-              return { path: inline_image ? '' : path, inline_image, info: {...previewSize(1, fixtureBound),elapsed_ms:25,histogram:window.histogramFixture ?? Array.from({length:3},()=>Array(256).fill(100))}, base:{lens_profiles:window.lensFixture ?? [],auto_ca_supported:window.autoCaFixture === true,source_width:4000,source_height:6000,raster_wb_temperature:window.rasterTemperatureFixture ?? null,color_note:window.rawFixture ? 'Canon EOS 350D / Adobe Standard' : 'テスト用の線形sRGB',raw:window.rawFixture ? {as_shot:[4668.35,22.3]} : null} };
+              const sourceBound = window.smallDevelopSource ? 720 : 6000;
+              const source = previewSize(1, sourceBound);
+              return {
+                path: inline_image ? '' : path, source_version: window.developSourceVersion ?? String(args.id), inline_image,
+                info: {...previewSize(1, Math.min(fixtureBound, sourceBound)), elapsed_ms:25,
+                  histogram:window.histogramFixture ?? Array.from({length:3},()=>Array(256).fill(100))},
+                base: {lens_profiles:window.lensFixture ?? [], auto_ca_supported:window.autoCaFixture === true,
+                  source_width:source.width, source_height:source.height, raster_wb_temperature:window.rasterTemperatureFixture ?? null,
+                  color_note:window.rawFixture ? 'Canon EOS 350D / Adobe Standard' : 'テスト用の線形sRGB',
+                  raw:window.rawFixture ? {as_shot:[4668.35,22.3]} : null},
+              };
             }
             if (command === 'export_develop') return '/exports/edited.jpg';
             if (command === 'invalidate_library_preview') { jpegPreviews.add(args.id); return; }
@@ -2273,7 +2289,7 @@ async function run() {
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.click('#module-develop');
     await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-') &&
-      completedDevelopPreviews.some(p => p.id === 1 && p.bound === 384));
+      calls.some(c => c.command === 'warm_develop_preview' && c.args.id === 1));
     const firstNumericCall = await page.evaluate(() => {
       window.holdDevelopPreview=true;
       window.previewDelay=0;

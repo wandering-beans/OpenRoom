@@ -23,6 +23,7 @@ fn frontend_benchmark_server() {
         .items[0]
         .id;
     assert_eq!(catalog.source_path(id).unwrap(), source);
+    state.library.updates.active.store(id, Ordering::SeqCst);
     let develop = Arc::new(DevelopState::new().unwrap());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std::fs::write(
@@ -42,6 +43,7 @@ fn frontend_benchmark_server() {
         reader.read_line(&mut line).unwrap();
         let stop = line.starts_with("POST /stop ");
         let save = line.starts_with("POST /save ");
+        let warm = line.starts_with("POST /warm ");
         let state_request = line.starts_with("POST /get ");
         let mut length = 0;
         let mut header_bytes = line.len();
@@ -69,6 +71,13 @@ fn frontend_benchmark_server() {
                     .develop_recipe(id)
                     .unwrap();
                 serde_json::json!({"settings": recipe.map(|json| serde_json::from_str::<Settings>(&json).unwrap()).unwrap_or_default(), "revision":revision,"defaults":Settings::default()})
+            } else if warm {
+                let args: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let settings = serde_json::from_value(args["settings"].clone()).unwrap();
+                match tauri::async_runtime::block_on(warm_draft(&state, &develop, id, settings)) {
+                    Ok(()) => serde_json::Value::Null,
+                    Err(error) => serde_json::json!({"error":error}),
+                }
             } else if save {
                 #[derive(serde::Deserialize)]
                 #[serde(rename_all = "camelCase")]

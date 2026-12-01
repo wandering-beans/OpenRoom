@@ -415,15 +415,16 @@ async fn preview(
     }
     let request = preview_inner(&state, id, large, bound);
     tokio::pin!(request);
+    let notification = state.library.subscribe(id, size);
     let mut camera_first = !large && camera_first == Some(true);
     let result = loop {
-        let ready = state.library.ready.notified();
+        let ready = notification.notified();
         tokio::pin!(ready);
         ready.as_mut().enable();
         // Also accept pixels published before this request joined an existing job.
         let copied = (*state).clone();
         let try_camera = std::mem::take(&mut camera_first);
-        if let Some(image) = work(move || {
+        if (size == 384 || state.library.has_early_image(id)) && let Some(image) = work(move || {
             let catalog = Catalog::open(&copied.db)?;
             if let Some(hit) = copied.library.early_preview(&catalog, id, size == 1600)? {
                 return Ok(Some(hit));
@@ -759,6 +760,7 @@ fn main() {
             catalogs::catalog_needs_creation,
             catalogs::restart_catalog,
             develop::develop_preview,
+            develop::warm_develop_preview,
             develop::stored_develop_preview,
             develop::cancel_develop_preview,
             develop::prefetch::set_develop_prefetch,

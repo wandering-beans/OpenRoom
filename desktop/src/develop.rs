@@ -212,6 +212,8 @@ pub fn cancel_develop_preview(develop: State<'_, DevelopState>) {
 #[derive(Clone, Serialize, serde::Deserialize)]
 pub struct DevelopedPreview {
     pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    source_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_image: Option<String>,
     #[serde(default)]
@@ -278,6 +280,9 @@ fn request(
     })
 }
 impl Request {
+    fn source_version(&self) -> String {
+        self.source_key.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+    }
     fn camera_match(&self) -> Option<crate::library_previews::CameraMatch> {
         if !advanced_explorer_media::is_raw(&self.source) {
             return None;
@@ -295,6 +300,7 @@ fn cached(request: &Request) -> Option<DevelopedPreview> {
     let mut result: DevelopedPreview =
         serde_json::from_slice(&std::fs::read(&request.metadata).ok()?).ok()?;
     result.path = request.image.to_string_lossy().into_owned();
+    result.source_version = request.source_version();
     if result.image_bytes == 0
         || std::fs::metadata(&request.image).ok()?.len() != result.image_bytes
         || image::image_dimensions(&request.image).ok()? != (result.info.width, result.info.height)
@@ -353,15 +359,16 @@ fn cached_base(
                 return Ok(Some(hit.image.clone()));
             }
             if bound == 384 && (hit.bound == 0 || hit.bound > bound) {
-                if hit.interactive.is_none() {
-                    let pixels = engine::resize_linear(hit.image.pixels.clone(), bound)?;
+                if let Some(draft) = &hit.interactive { return Ok(Some(draft.clone())); }
+                let draft = if let Some(pixels) = engine::downsample_linear(&hit.image.pixels, bound)? {
                     let mut info = hit.image.info.clone();
                     info.width = pixels.width();
                     info.height = pixels.height();
-                    ensure!(!cancelled(), "現像対象が変更されました。");
-                    hit.interactive = Some(Arc::new(WorkingImage { pixels, info }));
-                }
-                return Ok(Some(hit.interactive.as_ref().unwrap().clone()));
+                    Arc::new(WorkingImage { pixels, info })
+                } else { hit.image.clone() };
+                ensure!(!cancelled(), "現像対象が変更されました。");
+                hit.interactive = Some(draft.clone());
+                return Ok(Some(draft));
             }
         }
     }
@@ -397,7 +404,11 @@ fn remember_base(
         let interactive = resident
             .as_ref()
             .filter(|previous| previous.source_key == request.source_key)
-            .and_then(|previous| previous.interactive.clone());
+            .and_then(|previous| if previous.bound == 384 {
+                Some(previous.image.clone())
+            } else {
+                previous.interactive.clone()
+            });
         *resident = Some(Resident {
             key: request.base.clone(),
             source_key: request.source_key.clone(),
@@ -560,7 +571,8 @@ async fn preview_inner(
             let generation = generation.clone();
             let request = request.clone();
             let display = entry.clone();
-            if let Ok(frame) = work(move || display.preview()).await {
+            if let Ok(mut frame) = work(move || display.preview()).await {
+                frame.source_version = request.source_version();
                 if entry.has_editable_tiff()
                     && let Ok(owner) = develop.prefetch.base_job.clone().try_lock_owned() {
                     tauri::async_runtime::spawn_blocking(move || {
@@ -616,6 +628,7 @@ async fn preview_inner(
                 advanced_explorer_media::encode_preview(&mut png, &rendered.image)?;
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 engine::refresh_raw_profile(&mut info);
+                let source_version = request.source_version();
                 if bound == 1600 {
                     *library.last_develop.lock().unwrap() = Some(DisplayHandoff {
                         id, key: request.image, image: rendered.image, base: info.clone(),
@@ -623,6 +636,7 @@ async fn preview_inner(
                 }
                 Ok(Some(DevelopedPreview {
                     path: String::new(),
+                    source_version,
                     inline_image: Some(format!(
                         "data:image/png;base64,{}",
                         base64::engine::general_purpose::STANDARD.encode(&png)
@@ -686,6 +700,7 @@ async fn preview_inner(
                 engine::refresh_raw_profile(&mut info);
                 let frame = DevelopedPreview {
                     path: request.image.to_string_lossy().into_owned(),
+                    source_version: request.source_version(),
                     inline_image: None,
                     image_bytes: std::fs::metadata(&png)?.len(),
                     info: rendered.info,
@@ -714,25 +729,42 @@ pub async fn stored_develop_preview(state: State<'_, AppState>, id: i64, revisio
     let state = (*state).clone();
     work(move || {
         let catalog = Catalog::open(&state.db)?;
-        let preview = state.library.lookup_recipe(&catalog, id, 1600, Some(revision))?;
-        // The saved frame covers the display while the user starts editing. Warm the
-        // independent slider worker now, even while the full-size worker is busy.
-        #[cfg(desktop_rtengine)]
-        if preview.is_some() {
-            tauri::async_runtime::spawn_blocking(move || -> Result<()> {
-                let obsolete = || state.library.updates.active.load(Ordering::SeqCst) != id;
-                if obsolete() { return Ok(()); }
-                let source = catalog.source_path(id)?;
-                if !uses_raw_worker(&source) { return Ok(()); }
-                let (recipe, current) = catalog.develop_recipe(id)?;
-                if current != revision { return Ok(()); }
-                let settings = recipe.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
-                let gain = crate::library_previews::CameraMatch::lookup(&state.db, id, &source).and_then(|m| m.gain);
-                crate::rtengine_worker::warm_interactive(&source, gain, &settings, &obsolete)
-            });
-        }
-        Ok(preview)
+        state.library.lookup_recipe(&catalog, id, 1600, Some(revision))
     }).await
+}
+
+async fn warm_draft(state: &AppState, develop: &DevelopState, id: i64, settings: Settings) -> Reply<()> {
+    let state = state.clone();
+    let resident = develop.resident.clone();
+    let pool = develop.pool.clone();
+    let generation = develop.generation.clone();
+    let version = generation.load(Ordering::SeqCst);
+    work(move || {
+        let cancelled = || generation.load(Ordering::SeqCst) != version
+            || state.library.updates.active.load(Ordering::SeqCst) != id;
+        if cancelled() { return Ok(()); }
+        let request = request(state.db, state.cache, state.renderer, id, &settings, 384)?;
+        #[cfg(desktop_rtengine)]
+        if uses_raw_worker(&request.source) {
+            return crate::rtengine_worker::warm_interactive(&request.source, &settings, None,
+                || request.camera_match().and_then(|m| m.gain), &cancelled);
+        }
+        // Only prime an available base. A speculative warmup must not decode the original again.
+        let base = pool.install(|| cached_base(&request, 384, &resident, true, &cancelled))?;
+        #[cfg(desktop_rtengine)]
+        if let Some(base) = base && let Some(source) = &base.info.native_source {
+            crate::rtengine_worker::warm_interactive(source, &settings, Some(&base),
+                || base.info.camera_saturation, &cancelled)?;
+        }
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+pub async fn warm_develop_preview(
+    state: State<'_, AppState>, develop: State<'_, DevelopState>, id: i64, settings: Settings,
+) -> Reply<()> {
+    warm_draft(&state, &develop, id, settings).await
 }
 
 #[tauri::command]
@@ -1818,6 +1850,23 @@ mod tests {
     }
 
     #[test]
+    fn warmup_only_uses_an_existing_base_for_the_selected_photo() {
+        let (_directory, state, id) = fixture();
+        let develop = DevelopState::new().unwrap();
+        state.library.updates.active.store(id, Ordering::SeqCst);
+        let warm = |id| tauri::async_runtime::block_on(warm_draft(&state, &develop, id, Settings::default())).unwrap();
+        warm(id + 1); // A late command for a previous selection must not even open its source.
+        warm(id);
+        assert!(develop.resident.lock().unwrap().is_none());
+        let large = request(state.db.clone(), state.cache.clone(), state.renderer.clone(), id, &Settings::default(), 1600).unwrap();
+        let full = load_base(&large, 1600, &develop.resident, true, &|| false).unwrap();
+        warm(id);
+        let resident = develop.resident.lock().unwrap();
+        let entry = resident.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&full, &entry.image) && entry.interactive.is_some());
+    }
+
+    #[test]
     fn interactive_base_is_reused_without_evicting_the_full_preview() {
         let (_directory, state, id) = fixture();
         let make_request = |bound| {
@@ -1836,6 +1885,7 @@ mod tests {
         let resident = Mutex::new(None);
         let full = load_base(&full_request, 1600, &resident, true, &|| false).unwrap();
         let draft = load_base(&draft_request, 384, &resident, true, &|| false).unwrap();
+        assert!(Arc::ptr_eq(&full, &draft), "a small source needs no second pixel buffer");
         assert!(draft.info.width.max(draft.info.height) <= 384);
         assert!(
             !draft_request.base.exists(),

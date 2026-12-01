@@ -418,14 +418,15 @@ fn exchange(
     frame
 }
 
-// Warm only the selected RAW. Never queue speculative work behind an active slider request.
+// Never queue speculative work behind an active slider request.
 pub(super) fn warm_interactive(
     source: &Path,
-    camera_saturation: Option<f32>,
     settings: &Settings,
+    working: Option<&WorkingImage>,
+    camera_saturation: impl FnOnce() -> Option<f32>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<()> {
-    if !engine::is_native_raw(source) || cancelled() {
+    if cancelled() || (cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none()) {
         return Ok(());
     }
     let Ok(mut worker) = INTERACTIVE.try_lock() else {
@@ -441,8 +442,8 @@ pub(super) fn warm_interactive(
     ) {
         return Ok(());
     }
-    let mut warmup = raw_request(source, 384, camera_saturation, settings);
-    exchange(&mut worker.current, false, &mut warmup, None, cancelled)?;
+    let mut warmup = raw_request(source, 384, camera_saturation(), settings);
+    exchange(&mut worker.current, false, &mut warmup, working, cancelled)?;
     Ok(())
 }
 

@@ -48,6 +48,7 @@ let metadataDirty = false, metadataReady = false, saving = false;
 let appliedFilters: ReturnType<typeof filterState> | null = null, searchTimer: ReturnType<typeof setTimeout> | undefined, drawFrame = 0;
 const thumbnailRequests = new Map<string, Promise<Preview>>(), readyThumbnails = new Map<string, Preview>();
 const firstThumbnails = new WeakMap<Promise<Preview>, Promise<Preview>>();
+const thumbnailRepairs = new WeakSet<Promise<Preview>>();
 const largePreviews = new Map<string, Preview>(), photoMetadata = new Map<string, Promise<PhotoMetadata>>();
 let pendingPhotoKey: string | null = null;
 const gridTiles = new Map<number, HTMLButtonElement>(), filmTiles = new Map<number, HTMLButtonElement>();
@@ -101,12 +102,19 @@ const develop = createDevelop({
     return needed <= 4096 ? 4096 : 0;
   },
   photoInfo: photoJob,
-  selectedKey: () => items[selected] ? itemKey(items[selected]) : null,
+  selectedKey: () => items[selected] ? sourceKey(items[selected]) : null,
   selectedIds:()=>selectedPhotos.size?[...selectedPhotos]:items[selected]?[items[selected].id]:[],
   compare(result,mode){
     const image=$('compare-image');
+    if (!result && image.hidden) return;
+    const src = result && (result.inline_image ?? convertFileSrc(result.path));
+    if (src && !image.hidden && image.getAttribute('src') === src && $('image-area').dataset.compare === mode) return;
     image.hidden=!result; $('image-area').dataset.compare=result?mode:'';
-    if(result){image.width=result.info.width; image.height=result.info.height; image.src=result.inline_image ?? convertFileSrc(result.path); zoom=0;}
+    if (result && src) {
+      image.width = result.info.width; image.height = result.info.height;
+      if (image.getAttribute('src') !== src) image.src = src;
+      zoom = 0;
+    } else image.removeAttribute('src');
     applyZoom();
   },
   placeholder(item) {
@@ -134,6 +142,7 @@ const develop = createDevelop({
     const image = $('full-image');
     if (image.src === src) return;
     const decoded = new Image();
+    decoded.crossOrigin = 'anonymous';
     decoded.src = src;
     await decoded.decode();
     if (!current()) return;
@@ -155,29 +164,34 @@ const develop = createDevelop({
       render_width: Math.round(result.info.width * displayScale), render_height: Math.round(result.info.height * displayScale), bound: 1600 };
     const image = $('full-image');
     image.alt = items[selected]?.name || t("現像プレビュー");
+    $('view-message').hidden = true;
     image.onload = () => { $('view-message').hidden = true; };
     image.onerror = () => { $('view-message').textContent = t("現像画像を読み込めません"); $('view-message').hidden = false; };
     setPreviewImage(currentPreview);
-    $('navigator-image').src = decoded.src; $('navigator-image').hidden = false;
+    if (!$('sidebar').hidden) showDevelopNavigator();
     return true;
   },
-  saved(id, refreshPreview = true) {
+  saved(id, refreshPreview = true, recipe) {
     workspaceWarning.dismiss();
-    updateAdjustmentBadge(id);
+    updateAdjustmentBadge(id, recipe);
     if (refreshPreview) invalidatePhotoPreview(id);
   },
 });
-function updateAdjustmentBadge(id: number) {
+function updateAdjustmentBadge(id: number, recipe?: Pick<Recipe, 'settings' | 'defaults'>) {
+  const apply = ({settings, defaults}: Pick<Recipe, 'settings' | 'defaults'>) => {
+    const adjusted = (Object.keys(defaults) as (keyof typeof defaults)[])
+      .some(key => JSON.stringify(settings[key]) !== JSON.stringify(defaults[key]));
+    if (adjustedPhotos.has(id) === adjusted) return;
+    if (adjusted) adjustedPhotos.add(id); else adjustedPhotos.delete(id);
+    scheduleDraw();
+  };
+  if (recipe) { adjustmentRequests.delete(id); apply(recipe); return; }
   const token = epoch;
   const request = invoke('get_develop', {id});
   adjustmentRequests.set(id, request);
-  request.then(({settings, defaults}) => {
-    if (token !== epoch || adjustmentRequests.get(id) !== request) return;
-    const adjusted = (Object.keys(defaults) as (keyof typeof defaults)[])
-      .some(key => JSON.stringify(settings[key]) !== JSON.stringify(defaults[key]));
-    if (adjusted) adjustedPhotos.add(id); else adjustedPhotos.delete(id);
-    draw();
-  }).catch(failure => { if (token === epoch) showError(failure); }).finally(() => {
+  request.then(result => {
+    if (token === epoch && adjustmentRequests.get(id) === request) apply(result);
+  }).catch(failure => { if (token === epoch && adjustmentRequests.get(id) === request) showError(failure); }).finally(() => {
     if (adjustmentRequests.get(id) === request) adjustmentRequests.delete(id);
   });
 }
@@ -188,6 +202,7 @@ function invalidatePhotoPreview(id: number) {
     for (const key of cache.keys()) if (key.startsWith(`${id}:`)) cache.delete(key);
   }
   scheduleDraw();
+  if (!develop.active && items[selected]?.id === id) showLibraryNavigator(items[selected]);
 }
 let rotating = false;
 async function rotatePhoto(turns: number, item = items[selected]) {
@@ -205,7 +220,7 @@ async function rotatePhoto(turns: number, item = items[selected]) {
       steps:[{settings, label:turns === 1 ? t("時計回りに90度回転") : t("反時計回りに90度回転")}],
       undo:[...(recipe.undo || []), recipe.settings].slice(-10)});
     saved = true;
-    updateAdjustmentBadge(item.id);
+    updateAdjustmentBadge(item.id, {settings, defaults: recipe.defaults});
     await invoke('refresh_library_preview', {id:item.id});
     invalidatePhotoPreview(item.id);
     if (review.active) syncReview();
@@ -376,7 +391,6 @@ async function setModule(name: Module) {
   $('sidebar').hidden = !sidebarVisible[name];
   updatePanelButton('sidebar');
   ++viewEpoch; ++qualityEpoch;
-  invoke('cancel_preview').catch(showError);
   if (!isDevelop) $('full-image').hidden = true;
   $('library-inspector').hidden = true;
   document.body.classList.toggle('develop-mode', isDevelop);
@@ -394,7 +408,10 @@ async function setModule(name: Module) {
   await activation;
   updateDevelopPrefetch();
   updatePanelButton('develop-panel');
-  if (!isDevelop) await setViewMode('loupe', true);
+  if (!isDevelop) {
+    if (items[selected]) showLibraryNavigator(items[selected]);
+    await setViewMode('loupe', true);
+  }
 }
 $('module-library').onclick = () => setModule('library');
 $('module-develop').onclick = () => setModule('develop');
@@ -728,12 +745,15 @@ function ensureFilmVisible() {
 }
 function thumbnail(item: Photo, repair = false, showCamera?: (preview: Preview) => void) {
   const key = itemKey(item);
-  if (repair) { thumbnailRequests.delete(key); readyThumbnails.delete(key); }
   let request = thumbnailRequests.get(key);
-  if (!request) {
+  if (!request || (repair && !thumbnailRepairs.has(request))) {
     const final = () => invoke('preview', { id: item.id, large: false });
     if (repair) {
+      readyThumbnails.delete(key);
       request = invoke('invalidate_library_preview', { id: item.id, bound: 384 }).then(final);
+      thumbnailRepairs.add(request);
+      const repairFlight = request;
+      request.then(() => thumbnailRepairs.delete(repairFlight), () => thumbnailRepairs.delete(repairFlight));
     } else {
       const first = invoke('preview', { id: item.id, large: false, cameraFirst: true });
       request = first.then(frame => frame.inline_image ? final() : frame);
@@ -1021,14 +1041,29 @@ function updateSelection() {
     setFormDisabled(false);
     updateRatingStars();
   }).catch(error => { if (token === selectionEpoch) showError(error); });
-  if (!develop.active) thumbnail(item).then(preview => {
-    if (token !== selectionEpoch || develop.active) return;
-    const image = $('navigator-image');
-    image.onload = () => { if (token === selectionEpoch) image.hidden = false; };
-    image.onerror = () => { if (token === selectionEpoch) image.hidden = true; };
-    image.src = convertFileSrc(preview.path);
-  }).catch(() => {});
+  if (!develop.active) showLibraryNavigator(item);
   if (!$('library-inspector').hidden) loadPhotoInfo(item, token);
+}
+function showLibraryNavigator(item: Photo) {
+  const token = selectionEpoch, key = itemKey(item);
+  const current = () => token === selectionEpoch && !develop.active && key === itemKey(item);
+  thumbnail(item).then(preview => {
+    if (!current()) return;
+    const image = $('navigator-image');
+    image.onload = () => { if (current()) image.hidden = false; };
+    image.onerror = () => { if (current()) image.hidden = true; };
+    const src = convertFileSrc(preview.path);
+    if (image.getAttribute('src') !== src || (image.complete && !image.naturalWidth)) image.src = src;
+    else if (image.complete) image.hidden = false;
+  }).catch(() => {});
+}
+function showDevelopNavigator() {
+  const image = $('full-image'), navigator = $('navigator-image');
+  const src = image.getAttribute('src');
+  if (image.hidden || !src) return;
+  navigator.onload = navigator.onerror = null;
+  if (navigator.getAttribute('src') !== src) navigator.src = src;
+  navigator.hidden = false;
 }
 function updatePhotoAttributes() {
   const item = items[selected];
@@ -1114,9 +1149,9 @@ async function setViewMode(mode: ViewMode, changeAllowed = false) {
   toggleFilters(mode === 'grid');
   updateNavigation();
   ++viewEpoch;
-  invoke('cancel_preview').catch(showError);
-  if (mode === 'loupe') displayPhoto();
-  else if (mode === 'grid' && selected >= 0) {
+  if (mode === 'loupe' && !develop.active) displayPhoto();
+  else invoke('cancel_preview').catch(showError);
+  if (mode === 'grid' && selected >= 0) {
     const columns = Math.max(1, Math.floor(viewport.clientWidth / Number($('tile-size').value)));
     const rowHeight = Math.max(170, Math.round(viewport.clientWidth / columns));
     viewport.scrollTop = Math.floor(selected / columns) * rowHeight;
@@ -1193,7 +1228,8 @@ function setPreviewImage(preview: Preview, libraryKey: string | null = null) {
   // Reserve the correct aspect ratio before decoding either preview resolution.
   image.width = preview.render_width;
   image.height = preview.render_height;
-  image.src = preview.inline_image ?? convertFileSrc(preview.path);
+  const src = preview.inline_image ?? convertFileSrc(preview.path);
+  if (image.getAttribute('src') !== src || (image.complete && !image.naturalWidth)) image.src = src;
   applyZoom();
   image.hidden = false;
   if (zoom && anchor) positionZoomAnchor(anchor);
@@ -1362,6 +1398,7 @@ function toggleFilters(show = $('filter-panel').hidden) {
 }
 function togglePanel(id: string) {
   $(id).hidden = !$(id).hidden;
+  if (id === 'sidebar' && !$(id).hidden && develop.active) showDevelopNavigator();
   if(id==='library-inspector'&&!$(id).hidden&&items[selected])loadPhotoInfo(items[selected]);
   updatePanelButton(id);
   scheduleDraw();

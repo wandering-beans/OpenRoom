@@ -7,7 +7,7 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::SystemTime,
@@ -158,7 +158,7 @@ pub struct Store {
     counts: Mutex<HashMap<i64, WorkCounts>>,
     pub updates: crate::deferred_previews::Updates,
     pub directory: PathBuf,
-    pub ready: tokio::sync::Notify,
+    waiters: Mutex<HashMap<(i64, u32), Weak<tokio::sync::Notify>>>,
     pub batch: Arc<tokio::sync::Mutex<()>>,
     pub batch_generation: AtomicUsize,
     pub batch_cancel: Arc<AtomicBool>,
@@ -358,7 +358,7 @@ impl Store {
             #[cfg(test)]
             counts: Mutex::default(),
             directory,
-            ready: Default::default(),
+            waiters: Default::default(),
             batch: Default::default(),
             batch_generation: Default::default(),
             batch_cancel: Default::default(),
@@ -844,6 +844,24 @@ impl Store {
         )
     }
 
+    pub fn subscribe(&self, id: i64, bound: u32) -> Arc<tokio::sync::Notify> {
+        let mut waiters = self.waiters.lock().unwrap();
+        waiters.retain(|_, waiter| waiter.strong_count() > 0);
+        let entry = waiters.entry((id, bound)).or_default();
+        if let Some(waiter) = entry.upgrade() { return waiter; }
+        let waiter = Arc::new(tokio::sync::Notify::new());
+        *entry = Arc::downgrade(&waiter);
+        waiter
+    }
+
+    fn waiting(&self, id: i64, bound: u32) -> Option<Arc<tokio::sync::Notify>> {
+        self.waiters.lock().unwrap().get(&(id, bound)).and_then(Weak::upgrade)
+    }
+
+    pub fn has_early_image(&self, id: i64) -> bool {
+        self.early.lock().unwrap().contains_key(&id)
+    }
+
     pub fn early_preview(
         &self,
         catalog: &Catalog,
@@ -1076,7 +1094,7 @@ impl Store {
                     "生成中に原本が変更されました。再走査してください。"
                 );
             }
-            if self.queue.wants_large(id) && !cancelled() {
+            if let Some(waiter) = self.waiting(id, 1600) && !cancelled() {
                 use base64::Engine;
                 let mut png = Vec::new();
                 advanced_explorer_media::encode_rgb_preview(&mut png, &pixels)?;
@@ -1090,7 +1108,7 @@ impl Store {
                     .lock()
                     .unwrap()
                     .insert(id, (stamp.clone(), value));
-                self.ready.notify_waiters();
+                waiter.notify_waiters();
             }
             let mut images = Images {
                 camera_saturation_source: stored.as_ref().and_then(|_| previous.as_ref()?.camera_saturation_source.clone()),
@@ -1174,7 +1192,7 @@ impl Store {
                             )?,
                         "生成中に写真の編集設定が変更されました。"
                     );
-                    self.ready.notify_waiters();
+                    if let Some(waiter) = self.waiting(id, 384) { waiter.notify_waiters(); }
                 }
             }
             ensure!(!cancelled(), "プレビュー生成を中止しました。");
@@ -2007,6 +2025,29 @@ mod tests {
     }
 
     #[test]
+    fn library_refresh_only_serves_waiters_for_the_requested_photo_and_size() {
+        let (_dir, state, _) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        tauri::async_runtime::block_on(async {
+            let thumbnail = state.library.subscribe(id, 384);
+            let other_photo = state.library.subscribe(id + 1, 1600);
+            let thumb_ready = thumbnail.notified();
+            let other_ready = other_photo.notified();
+            tokio::pin!(thumb_ready, other_ready);
+            thumb_ready.as_mut().enable();
+            other_ready.as_mut().enable();
+            state.library.generate_inner(&state, &catalog, id, &|| {
+                assert!(!state.library.has_early_image(id), "no viewer requested an inline PNG");
+                false
+            }, true, false, 2).unwrap();
+            assert!(thumb_ready.as_mut().enable());
+            assert!(!other_ready.as_mut().enable());
+            assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_some());
+        });
+    }
+
+    #[test]
     fn early_image_is_lossless_and_partial_cache_is_removed_on_cancel() {
         use base64::Engine;
         let (_dir, state, _) = fixture();
@@ -2019,6 +2060,7 @@ mod tests {
             .render(&source, &intermediate, 1600, &|| false)
             .unwrap();
         let reference = advanced_explorer_media::preview::read_srgb(&intermediate).unwrap();
+        let _viewer = state.library.subscribe(id, 1600);
         let early = Mutex::new(None);
         // Cancel at the first saved thumbnail, independent of encoder speed and thread scheduling.
         let result = state.library.generate_inner(

@@ -194,8 +194,9 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                 if !engine::is_native_raw(&source) { return Ok(()); }
                 let (recipe, _) = catalog.develop_recipe(id)?;
                 let settings = recipe.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
-                let gain = crate::library_previews::CameraMatch::lookup(&db, id, &source).and_then(|m| m.gain);
-                crate::rtengine_worker::warm_interactive(&source, gain, &settings, &obsolete)
+                crate::rtengine_worker::warm_interactive(&source, &settings, None,
+                    || crate::library_previews::CameraMatch::lookup(&db, id, &source).and_then(|m| m.gain),
+                    &obsolete)
             }).await;
         });
     }
@@ -368,6 +369,7 @@ fn write_frame(directory: &Path, rendered: engine::RenderedImage, mut info: Base
     advanced_explorer_media::write_preview(&output, &rendered.image)?;
     engine::refresh_raw_profile(&mut info);
     Ok(DevelopedPreview {
+        source_version: String::new(), // The parent attaches its validated source key on delivery.
         path: output.to_string_lossy().into_owned(),
         inline_image: None,
         image_bytes: std::fs::metadata(output)?.len(),

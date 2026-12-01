@@ -333,11 +333,19 @@ export function createDevelopTools({
     }
     overlayView.render(overlay);
   }
-  const resize = new ResizeObserver(draw);
+  let overlayFrame = 0;
+  function redrawOverlay() {
+    if (!mode || overlayFrame) return;
+    overlayFrame = requestAnimationFrame(() => {
+      overlayFrame = 0;
+      if (mode) draw();
+    });
+  }
+  const resize = new ResizeObserver(redrawOverlay);
   resize.observe($("full-image"));
-  $("image-area").addEventListener("scroll", draw);
-  window.addEventListener("resize", draw);
-  $("full-image").addEventListener("load", draw);
+  $("image-area").addEventListener("scroll", redrawOverlay);
+  window.addEventListener("resize", redrawOverlay);
+  $("full-image").addEventListener("load", redrawOverlay);
   function point(event: MouseEvent, r = svg.getBoundingClientRect()): Point {
     return [
       clamp((event.clientX - r.left) / r.width),
@@ -748,13 +756,14 @@ export function createDevelopTools({
     view.render(<><option value="">{empty}</option>{rows.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</>);
     if (rows.some(row => String(row.id) === old)) select.value = old;
   }
+  const imageAspect = () => Number($('full-image').getAttribute('width')) / Number($('full-image').getAttribute('height')) || 1;
+  let layerAspect = 1;
   function sync() {
     const state = get();
     if (!state?.settings) return;
     const s = state.settings;
     if (maskIndex >= s.masks.length) maskIndex = -1;
-    const photo = $('full-image');
-    const aspect = Number(photo.getAttribute('width')) / Number(photo.getAttribute('height')) || 1;
+    const aspect = layerAspect = imageAspect();
     const thumbWidth = Math.max(1, Math.round(40 * Math.min(1, aspect)));
     const thumbHeight = Math.max(1, Math.round(40 * Math.min(1, 1 / aspect)));
     const signature = JSON.stringify([maskIndex, thumbWidth, thumbHeight,
@@ -975,11 +984,15 @@ export function createDevelopTools({
       if (!recipe.angle && !recipe.constrain_crop && recipe.crop[2] === 1 && recipe.crop[3] === 1)
         surround = {recipe, src: result.inline_image ?? convertFileSrc(result.path)};
     },
-    displayed(recipe: Settings) { displayedAngle = recipe.angle; },
+    displayed(recipe: Settings) {
+      displayedAngle = recipe.angle;
+      if (recipe.masks.length && imageAspect() !== layerAspect) sync();
+      else redrawOverlay();
+    },
     comparison() {
       return $("compare-mode").value
         ? {
-            settings: copy(reference || get().defaults!),
+            settings: reference || get().defaults!,
             mode: $("compare-mode").value,
           }
         : null;

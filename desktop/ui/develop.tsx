@@ -58,7 +58,7 @@ export function createDevelop({
   showStored(item: Photo, revision: number, current: () => boolean): Promise<void>;
   selectedKey(): string | null;
   compare(result: DevelopedPreview | null, mode?: string): void;
-  saved(id: number, refreshPreview?: boolean): void;
+  saved(id: number, refreshPreview?: boolean, recipe?: Pick<Recipe, 'settings' | 'defaults'>): void;
   addedPhoto(id: number): Promise<void>;
   error: ErrorHandler;
   selectedIds(): number[];
@@ -73,11 +73,14 @@ export function createDevelop({
   let gestureTimer: ReturnType<typeof setTimeout> | undefined, saveTimer: ReturnType<typeof setTimeout> | undefined, saveTask: Promise<boolean> | null = null, saveFailed = false, syncFailed = false, leaving = false;
   let undo: Settings[] = [], redo: Settings[] = [], clipboard: SettingsPatch | null = null, gesture: Settings | null = null, gestureOwner: HTMLElement | null = null;
   let interacting = false;
-  let warmupPending = false, interactivePrepared = false;
+  let interactivePrepared = false;
   let pendingStep: {label: string} | null = null, historyRows: HistoryRow[] = [], historyToken = 0;
   const chooseCopySettings = createCopySettings();
   const chooseDenoise = createAiDenoise(invoke);
-  const controls: SliderHandle[] = [];
+  const controls = new Map<string, SliderHandle>();
+  const controlRef = (key: string) => (handle: SliderHandle | null) => {
+    if (handle) controls.set(key, handle); else controls.delete(key);
+  };
   const historyView = createView($('develop-history-list'));
   let rawInfo: RawInfo | null = null, rasterTemperature: number | null = null, whiteBalanceReady = false;
   let lensProfiles: [string, number][] = [];
@@ -108,9 +111,9 @@ export function createDevelop({
     prepareGesture(owner);
     if (interacting) return;
     interacting = true;
+    ++renderToken;
     clearTimeout(saveTimer);
     if (running && running.bound !== 384) {
-      ++renderToken;
       invoke('cancel_develop_preview').catch(error);
       running = false;
     }
@@ -164,7 +167,10 @@ export function createDevelop({
     }
   }
   const dirty = () => Boolean(settings && (pendingStep || !equal(settings, baseline)));
-  function status(text: string) { $('develop-status').textContent = text; }
+  function status(text: string) {
+    const label = $('develop-status');
+    if (label.textContent !== text) label.textContent = text;
+  }
   function buttons() {
     const ready = Boolean(item && settings && !loading && !leaving && !exporting);
     $('develop-controls').disabled = !ready;
@@ -208,7 +214,7 @@ export function createDevelop({
   function sync() {
     if (!settings) { buttons(); return; }
     // MCP completion and native close guards must observe the committed controls.
-    flushSync(() => { for (const control of controls) control.sync(); });
+    flushSync(() => { for (const control of controls.values()) control.sync(); });
     for (const button of $('film-looks').querySelectorAll<HTMLButtonElement>('button[data-film-look]')) {
       button.setAttribute('aria-pressed', String(button.dataset.filmLook === (settings.film_look ?? '')));
     }
@@ -245,15 +251,21 @@ export function createDevelop({
     tools.sync();
     buttons();
   }
-  function changed() {
+  function changed(controlKeys?: string[]) {
     before = false;
     if (!conflict) {
       saveFailed = false;
       status(interacting || dirty() ? t("編集中") : t("保存済み"));
     }
     clearTimeout(saveTimer);
-    if (!conflict && dirty() && !interacting) saveTimer = setTimeout(save, 600);
-    sync(); schedule();
+    if (!conflict && !interacting && dirty()) saveTimer = setTimeout(save, 600);
+    if (controlKeys) {
+      flushSync(() => { for (const key of controlKeys) controls.get(key)?.sync(); });
+      buttons();
+    } else sync();
+    // A drag may produce input faster than a frame can render. Present its drafts in
+    // order and coalesce pending inputs. Typed numbers supersede the previous value.
+    schedule(interacting && !(gestureOwner instanceof HTMLInputElement && gestureOwner.type === 'number'));
   }
   function edit(change: (settings: Settings) => void, label?: string) {
     if (!settings || leaving || exporting) return;
@@ -290,14 +302,16 @@ export function createDevelop({
       const color = `hsl(${path[0] === 'mixer' ? mixerHue : settings?.grading[path[1]][0] ?? 0} 65% 55%)`;
       return path[2] === 1 ? `linear-gradient(90deg,#888,${color})` : `linear-gradient(90deg,#171717,${color},#eee)`;
     }
-    return <AdjustmentSlider key={key} ref={handle => { if (handle) controls.push(handle); }} id={local ? key : `develop-${key}`} label={label} title={title}
+    const controlKeys = path[0] === 'raw_temperature' || path[0] === 'raw_tint' ? ['raw_temperature', 'raw_tint']
+      : ['crop', 'curves', 'grading', 'grain'].includes(path[0]) ? undefined : [key];
+    return <AdjustmentSlider key={key} ref={controlRef(key)} id={local ? key : `develop-${key}`} label={label} title={title}
       min={min} max={max} step={step} kelvin={kelvin} local={local} angle={key === 'angle'}
       state={() => ({ value: Number((get(path) * factor).toFixed(path[0].startsWith('raw_') ? 0 : 3)), disabled: (local && !tools.selectedMask()) || (key === 'film_grain' && !!settings?.grain) || (path[0].startsWith('defringe_') && !settings?.defringe), hidden: path[0].startsWith('raw_') && !whiteBalanceReady, track: track() })}
       prepare={prepareGesture} input={(value, input, numeric) => {
         if (!settings || leaving || exporting || (local && !tools.selectedMask())) return;
         beginGesture(input); put(path, value / factor);
         if (path[0] === 'curves') settings.point_curves[path[1]] = [];
-        changed();
+        changed(controlKeys);
         if (numeric) { clearTimeout(gestureTimer); gestureTimer = setTimeout(finishGesture, 150); }
       }} finish={input => { if (gestureOwner === input) finishGesture(); }} sync={sync} levelGrid={tools.showLevelGrid}
       reset={() => {
@@ -345,7 +359,7 @@ export function createDevelop({
   createView($('develop-mixer')).render(Array.from({length: 8}, (_, color) => <div key={color} data-mixer={color} hidden={color !== 0}>
     {[t('色相'), t('彩度'), t('輝度')].map((label, index) => slider(['mixer', color, index], label, -100, 100))}
   </div>));
-  createView($('develop-grading')).render(<ColorGrading ref={handle => { if (handle) controls.push(handle); }}
+  createView($('develop-grading')).render(<ColorGrading ref={controlRef('grading-wheels')}
     values={() => (settings?.grading ?? Array.from({length: 4}, () => [0, 0, 0])).map(value => [...value])}
     blocked={() => !settings || loading || leaving || exporting} begin={beginGesture} finish={finishGesture}
     change={(zone, hue, saturation) => {
@@ -381,86 +395,101 @@ export function createDevelop({
     }
   }
   function histogram(result: DevelopedPreview) {
-    rawInfo = result.base.raw ?? null;
-    setLensProfiles(result.base.lens_profiles ?? []);
-    autoCaSupported = result.base.auto_ca_supported === true;
-    rasterTemperature = result.base.raster_wb_temperature ?? null;
+    const base = result.base, profiles = base.lens_profiles ?? [];
+    const controlsChanged = !whiteBalanceReady || Boolean(rawInfo) !== Boolean(base.raw)
+      || !equal(rawInfo?.as_shot, base.raw?.as_shot) || !equal(lensProfiles, profiles)
+      || autoCaSupported !== (base.auto_ca_supported === true) || rasterTemperature !== (base.raster_wb_temperature ?? null);
+    rawInfo = base.raw ?? null;
+    autoCaSupported = base.auto_ca_supported === true;
+    rasterTemperature = base.raster_wb_temperature ?? null;
     whiteBalanceReady = true;
     const colorNote = result.base.color_note.split(' / ').map(part => t(part)).join(' / ');
     $('raw-profile-name').textContent = colorNote.split(" / ").slice(1).join(" / ");
-    sync();
-    const maximum = Math.max(1, ...result.info.histogram.flat().map(value => Math.sqrt(value)));
-    for (let channel = 0; channel < 3; channel++) {
-      const points = result.info.histogram[channel].map((value, i) => `${i},${90 - Math.sqrt(value) / maximum * 85}`).join(' ');
+    if (controlsChanged) { setLensProfiles(profiles); sync(); }
+    const [red, green, blue] = result.info.histogram;
+    const maximum = Math.sqrt(Math.max(1, ...red, ...green, ...blue));
+    const point = (value: number, i: number) => `${i},${90 - Math.sqrt(value) / maximum * 85}`;
+    for (const [channel, bins] of result.info.histogram.entries()) {
+      const points = bins.map(point).join(' ');
       $(`develop-hist-${channel}`).setAttribute('points', `0,90 ${points} 255,90`);
     }
-    const common = result.info.histogram[0].map((_, i) =>
-      `${i},${90 - Math.sqrt(Math.min(...result.info.histogram.map(channel => channel[i]))) / maximum * 85}`).join(' ');
+    const common = red.map((value, i) => point(Math.min(value, green[i], blue[i]), i)).join(' ');
     $('develop-hist-common').setAttribute('points', `0,90 ${common} 255,90`);
     clippingIndicators(result.info.histogram);
     $('develop-histogram').setAttribute('title', t("{0}\n{1} × {2}・描画 {3} ms", colorNote, result.info.width, result.info.height, Math.round(result.info.elapsed_ms)));
   }
-  function schedule() {
-    pending = true; ++renderToken;
+  function schedule(continuous = false) {
+    pending = true;
+    if (!continuous) ++renderToken;
     if (!timer && !running) timer = setTimeout(() => {timer=undefined;render();}, 0);
   }
+  let comparisonFrame: {settings: Settings; requested: number; size: number; result: DevelopedPreview} | null = null;
   async function render() {
-    if (!active || !item || !settings || running || (!pending && !warmupPending)) return;
-    // Prepare the independent RAW drag worker while the displayed photo is idle.
-    const warming = !pending && warmupPending;
+    if (!active || !item || !settings || running || !pending) return;
     const finalBound = bound === 'fit' ? fitPreviewBound() : bound;
-    const previewBound = interacting || warming ? 384 : finalBound, gestureRender = interacting;
-    if (previewBound === 384) warmupPending = false;
-    const flight = {gestureRender, bound: previewBound};
+    const previewBound = interacting ? 384 : finalBound, gestureRender = interacting;
+    const flight = {bound: previewBound};
     running = flight; pending = false;
     const token = renderToken, selection = epoch, key = selectedKey(), id = item.id;
     const current = () => running === flight && active && selection === epoch && token === renderToken && key === selectedKey();
+    function nextSize(result: DevelopedPreview, size: number) {
+      // A crop may leave too few pixels for Fit. Stop once the original is exhausted.
+      if (bound !== 'fit' || (size !== 1600 && size !== 4096)
+          || Math.max(result.base.source_width, result.base.source_height) <= size) return size;
+      return fitPreviewBound(result.info, size);
+    }
     async function preview(recipe: Settings, size: number) {
       const args = {id, settings: recipe, bound: size};
       let result = await invoke('develop_preview', args);
-      // A crop can leave fewer pixels than the Fit view needs even at the next size.
-      while (current() && bound === 'fit' && (size === 1600 || size === 4096)) {
-        const next = fitPreviewBound(result.info, size);
+      while (current()) {
+        const next = nextSize(result, size);
         if (next === size) break;
         size = next;
         result = await invoke('develop_preview', {...args, bound: size});
       }
-      return result;
+      return {result, size};
     }
-    if (!warming && !saveFailed) status(interacting ? t("編集中") : t("原本を読み込み・現像中…"));
+    if (!saveFailed) status(interacting ? t("編集中") : t("原本を読み込み・現像中…"));
     try {
       const recipe = tools.previewSettings(before ? defaults! : settings);
-      const source = !warming && tools.missingSurround(recipe);
+      const source = tools.missingSurround(recipe);
       if (source) {
         // A missing context frame must not prevent the main photo from rendering.
         const context = await invoke('develop_preview', {id, settings: source, bound: 384}).catch(() => null);
         if (!current()) return;
         if (context) tools.rememberSurround(source, context);
       }
-      const result = await preview(recipe, previewBound);
-      if (selection === epoch && running === flight) {
-        if (previewBound === 384) interactivePrepared = true;
-        else if (!interactivePrepared) warmupPending = true;
-      }
-      if (!warming && current() && await show(result, gestureRender, current) && current()) {
+      const frame = await preview(recipe, previewBound);
+      const {result} = frame;
+      if (current() && await show(result, gestureRender, current) && current()) {
+        if (!interactivePrepared) {
+          interactivePrepared = true;
+          if (!gestureRender) void invoke('warm_develop_preview', {id, settings:recipe}).catch(() => {});
+        }
         tools.rememberSurround(recipe, result);
         tools.displayed(recipe);
         histogram(result);
         const comparison=tools.comparison();
-        if(comparison && !interacting){
-          const other=await preview(comparison.settings,finalBound);
-          if(token!==renderToken||selection!==epoch)return;
-          compare(other,comparison.mode);
-        }else if (!comparison) compare(null);
+        if (comparison && !interacting) {
+          let cached = comparisonFrame;
+          if (!cached || !result.source_version || cached.result.source_version !== result.source_version
+              || cached.settings !== comparison.settings || cached.requested !== finalBound
+              || nextSize(cached.result, cached.size) !== cached.size) {
+            const other = equal(recipe, comparison.settings) ? frame : await preview(comparison.settings, finalBound);
+            if (!current()) return;
+            comparisonFrame = cached = {settings: comparison.settings, requested: finalBound, ...other};
+          }
+          compare(cached.result, comparison.mode);
+        } else if (!comparison) { comparisonFrame = null; compare(null); }
 
         if (!saveFailed) status(before ? t("変更前を表示中") : interacting || dirty() ? t("編集中") : t("保存済み"));
       }
     } catch (failure) {
-      if (!warming && active && token === renderToken && selection === epoch) { if (!saveFailed) status(t("現像プレビューを生成できません")); error(failure); }
+      if (current() && !pending) { if (!saveFailed) status(t("現像プレビューを生成できません")); error(failure); }
     } finally {
       if (running === flight) {
         running = false;
-        if (pending || warmupPending) timer = setTimeout(() => {timer=undefined;render();}, 0);
+        if (pending) timer = setTimeout(() => {timer=undefined;render();}, 0);
       }
     }
   }
@@ -470,7 +499,8 @@ export function createDevelop({
     const selection = ++epoch;
     clearTimeout(timer); timer = undefined;
     running = false;
-    ++renderToken; pending = false; warmupPending = false; interactivePrepared = false;
+    comparisonFrame = null;
+    ++renderToken; pending = false; interactivePrepared = false;
     invoke('cancel_develop_preview').catch(error);
     tools.select(next?.id, settings); compare(null);
     rawInfo = null;
@@ -526,7 +556,7 @@ export function createDevelop({
           if (dirty() && !interacting) {
             finishGesture();
             const step = pendingStep;
-            const snapshot = clone(settings);
+            const snapshot = clone(settings), savedRecipe = {settings: snapshot, defaults: defaults!};
             const steps = [{settings: snapshot, label: pendingStep?.label || t("現像設定")}];
             const undoSnapshot = undo.slice(-10).map(clone);
             status(t("カタログに保存中…"));
@@ -535,7 +565,7 @@ export function createDevelop({
               if (selection === epoch && latest && latest.revision !== revision) conflict = latest;
               throw failure;
             });
-            saved(id, false);
+            saved(id, false, savedRecipe);
             if (selection !== epoch) return false;
             revision = nextRevision; baseline = snapshot; if (pendingStep === step) pendingStep = null;
             if (dirty() && !interacting) continue;
@@ -598,7 +628,7 @@ export function createDevelop({
       settings = clone(latest.settings); baseline = clone(settings); revision = latest.revision;
       undo = latest.undo.slice(-10).map(clone); redo = []; pendingStep = null;
       conflict = null; saveFailed = false; syncFailed = false;
-      sync(); schedule(); refreshHistory(); saved(item.id); status(t("保存済み"));
+      sync(); schedule(); refreshHistory(); saved(item.id, true, latest); status(t("保存済み"));
     } catch (failure) { error(failure); }
     finally { if (epoch === selection) { loading = false; buttons(); } }
   };
@@ -657,9 +687,8 @@ export function createDevelop({
       await invoke('save_develop', {id, settings: next, expectedRevision: recipe.revision,
         steps: [{settings: next, label: t('設定を貼り付け')}], undo: [...(recipe.undo || []), recipe.settings].slice(-10)});
       persisted = true;
-      saved(id);
-      await invoke('refresh_library_preview', {id});
-      saved(id);
+      try { await invoke('refresh_library_preview', {id}); }
+      finally { saved(id, true, {settings: next, defaults: recipe.defaults}); }
       $('status').textContent = t('現像設定を貼り付けました');
       return true;
     } catch (failure) {
@@ -759,7 +788,7 @@ export function createDevelop({
       $('develop-panel').hidden = !value;
       $('develop-history-panel').hidden = !value;
       if (value) await select(next);
-      else { tools.select(null,settings); compare(null); ++epoch; ++renderToken; pending = false; invoke('cancel_develop_preview').catch(error); }
+      else { tools.select(null,settings); comparisonFrame = null; compare(null); ++epoch; ++renderToken; pending = false; invoke('cancel_develop_preview').catch(error); }
     },
     async allowChange() {
       if (exporting || leaving) return false;
