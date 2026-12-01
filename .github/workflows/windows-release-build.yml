@@ -35,6 +35,7 @@ jobs:
         with:
           msystem: UCRT64
           update: true
+          install: diffutils git
           pacboy: >-
             gcc:p cmake:p ninja:p pkgconf:p gtkmm3:p lcms2:p fftw:p
             lensfun:p libiptcdata:p exiv2:p fmt:p libraw:p
