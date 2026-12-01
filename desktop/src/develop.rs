@@ -1381,9 +1381,9 @@ mod tests {
         let end = bytes.len() - 4;
         let length = u32::from_le_bytes(bytes[end..].try_into().unwrap()) as usize;
         let (png, metadata) = bytes[..end].split_at(end - length);
-        let metadata: serde_json::Value = serde_json::from_slice(metadata).unwrap();
         assert_eq!(png, frame.png);
-        assert_eq!(metadata, serde_json::to_value(&frame).unwrap());
+        assert_eq!(metadata, serde_json::to_vec(&frame).unwrap());
+        let metadata: serde_json::Value = serde_json::from_slice(metadata).unwrap();
         let Json(json) = frame.response(false).unwrap() else {
             panic!("expected JSON")
         };

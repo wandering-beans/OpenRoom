@@ -20,7 +20,9 @@ pub struct ColorTransform {
     curve_to_wide: [[f32; 3]; 3],
     curve_from_wide: [[f32; 3]; 3],
     has_mixer: bool,
-    has_grading: bool,
+    has_global_grading: bool,
+    has_zone_grading: bool,
+    grading: [[f32; 3]; 4],
 }
 impl ColorTransform {
     pub fn new(settings: &Settings) -> Self {
@@ -84,6 +86,7 @@ impl ColorTransform {
             .collect();
         let srgb_profile = moxcms::ColorProfile::new_srgb();
         let wide_profile = moxcms::ColorProfile::new_pro_photo_rgb();
+        let active_grades = settings.grading.map(|[_, s, l]| s != 0. || l != 0.);
         Self {
             camera_saturation: 1.,
             raster: None,
@@ -116,10 +119,12 @@ impl ColorTransform {
                 .v
                 .map(|row| row.map(|v| v as f32)),
             has_mixer: settings.mixer.iter().flatten().any(|value| *value != 0.),
-            has_grading: settings
-                .grading
-                .iter()
-                .any(|grade| grade[1] != 0. || grade[2] != 0.),
+            has_global_grading: active_grades[3],
+            has_zone_grading: active_grades[..3].contains(&true),
+            grading: settings.grading.map(|[hue, saturation, brightness]| {
+                from_hsl(hue, 1., 0.5)
+                    .map(|v| (v - 0.5) * saturation / 100. * 0.3 + brightness / 100. * 0.2)
+            }),
         }
     }
     pub fn for_raster(settings: &Settings) -> Self {
@@ -278,7 +283,7 @@ impl ColorTransform {
         if settings.monochrome {
             rgb = [srgb(luma(rgb.map(linear))); 3];
         }
-        if self.has_grading {
+        if self.has_zone_grading {
             let luminance = (luma(rgb) + settings.grading_balance / 200.).clamp(0., 1.);
             let exponent = 4. - settings.grading_blending / 100. * 3.;
             let weights = [
@@ -287,14 +292,16 @@ impl ColorTransform {
                 luminance.powf(exponent),
             ];
             let sum = weights.iter().sum::<f32>().max(1e-6);
-            for (index, [hue, saturation, brightness]) in settings.grading.iter().enumerate() {
-                let weight = if index == 3 { 1. } else { weights[index] / sum };
-                let tint = from_hsl(*hue, 1., 0.5);
+            for (weight, offset) in weights.into_iter().zip(&self.grading) {
+                let weight = weight / sum;
                 for channel in 0..3 {
-                    rgb[channel] += weight
-                        * ((tint[channel] - 0.5) * saturation / 100. * 0.3
-                            + brightness / 100. * 0.2);
+                    rgb[channel] += weight * offset[channel];
                 }
+            }
+        }
+        if self.has_global_grading {
+            for (value, offset) in rgb.iter_mut().zip(self.grading[3]) {
+                *value += offset;
             }
         }
         if settings.vignette != 0. {

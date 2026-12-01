@@ -9,6 +9,24 @@ module.exports = async function testPagination(page, url) {
     await page.locator('#filmstrip').evaluate(node => { node.scrollLeft = 200 * 83; });
   }
   await start();
+  await page.click('#grid-view');
+  await page.locator('#viewport').evaluate(view => { view.scrollTop = view.scrollHeight / 2; });
+  await page.waitForFunction(() => !document.querySelector('#grid .active-photo'));
+  await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(() => {
+    const view = document.querySelector('#viewport').getBoundingClientRect();
+    const tile = document.querySelector('#grid .active-photo')?.getBoundingClientRect();
+    return tile && tile.top >= view.top && tile.bottom <= view.bottom + 1;
+  }, null, {timeout: 4000});
+  await page.locator('#viewport').evaluate(view => {
+    const rowHeight = view.querySelector('.grid-cell').getBoundingClientRect().height;
+    view.style.height = `${rowHeight - 70}px`;
+    view.scrollTop = 30;
+  });
+  await page.keyboard.press('ArrowLeft');
+  await page.waitForFunction(() => document.querySelector('#grid .active-photo .grid-number')?.textContent === '1');
+  assert.equal(await page.locator('#viewport').evaluate(view => view.scrollTop), 30, 'a row taller than the viewport stays in place');
+  await start();
   await page.click('#toggle-inspector');
   await page.waitForFunction(() => !document.querySelector('#annotation-save').disabled);
   await page.fill('#annotation-memo', 'Unsaved pagination draft');

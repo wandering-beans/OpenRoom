@@ -29,6 +29,38 @@ fn fixture() -> WorkingImage {
     }
 }
 #[test]
+fn grading_targets_the_selected_tonal_range_and_preserves_alpha() {
+    let mut base = fixture();
+    let gray = [0.015, 0.214, 0.75]; // linear sRGB for a dark, middle and light gray
+    for (x, _, pixel) in base.pixels.enumerate_pixels_mut() {
+        let level = gray[(x / 14) as usize];
+        *pixel = Rgba([level, level, level, 0.5]);
+    }
+    let samples = |settings: &Settings| {
+        let frame = engine::render(&base, settings, &|| false).unwrap().image;
+        [4, 18, 32].map(|x| frame.get_pixel(x, 1).0)
+    };
+    let neutral = samples(&Settings::default());
+    for zone in 0..4 {
+        let mut settings = Settings::default();
+        settings.grading[zone] = [120., 70., 0.];
+        let pixels = samples(&settings);
+        let tint = pixels.map(|[r, g, _, _]| i16::from(g) - i16::from(r));
+        assert!(pixels.iter().zip(neutral).all(|(p, n)| p[3] == n[3]));
+        if zone == 3 {
+            assert!(tint.iter().all(|&strength| strength >= 49));
+            settings.grading_balance = 100.;
+            settings.grading_blending = 0.;
+            assert_eq!(samples(&settings), pixels);
+        } else {
+            assert!(tint[zone] >= 35, "{zone}: {tint:?}");
+            assert!(tint.iter().enumerate().all(|(i, &strength)| i == zone || strength < tint[zone]));
+        }
+        settings.grading[zone][1] = 0.;
+        assert_eq!(samples(&settings), neutral);
+    }
+}
+#[test]
 fn film_looks_round_trip_and_follow_the_photo() {
     let base = fixture();
     let legacy: Settings = serde_json::from_str(r#"{"version":1,"exposure":0.5}"#).unwrap();

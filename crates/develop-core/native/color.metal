@@ -177,16 +177,14 @@ kernel void correct_color(device float4* pixels [[buffer(0)]],
         }
     }
     if (flags & 4u) rgb = float3(srgb(luminance(linear3(rgb,transfer)),transfer));
-    if (flags & 512u) {
+    if (flags & 2048u) {
         float light = clamp(luminance(rgb)+p.grading_control.x/200.f,0.f,1.f);
         float exponent = 4.f-p.grading_control.y/100.f*3.f;
         float3 weights = pow(float3(1.f-light,1.f-abs(2.f*light-1.f),light),float3(exponent));
         float total = max(weights.x+weights.y+weights.z,1e-6f);
-        for (uint zone=0;zone<4;zone++) {
-            float weight = zone==3 ? 1.f : weights[zone]/total;
-            rgb += weight*p.grading[zone].rgb;
-        }
+        for (uint zone=0;zone<3;zone++) rgb += (weights[zone]/total)*p.grading[zone].rgb;
     }
+    if (flags & 512u) rgb += p.grading[3].rgb;
     float x = (float(index%width)+0.5f)/float(width), y=(float(index/width)+0.5f)/float(height);
     if (p.vignette.x != 0.f) {
         float radius = sqrt((x*2.f-1.f)*(x*2.f-1.f)+(y*2.f-1.f)*(y*2.f-1.f))/sqrt(2.f);

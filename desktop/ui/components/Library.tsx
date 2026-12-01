@@ -24,9 +24,8 @@ interface TileProps {
   source(path: string): string; load: ThumbnailLoader; sizeLabel: string;
   select(event?: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }): Promise<boolean>;
   menu(event: MouseEvent | KeyboardEvent): void; open(): Promise<void>;
-  element(node: HTMLButtonElement | null): void;
 }
-export function PhotoTile({ photo, index, film, visible, selected, active, adjusted, style, source, load, sizeLabel, select, menu, open, element }: TileProps) {
+export function PhotoTile({ photo, index, film, visible, selected, active, adjusted, style, source, load, sizeLabel, select, menu, open }: TileProps) {
   const flagLabel = photo.flag === -1 ? t('除外') : photo.flag === 1 ? t('採用') : '';
   const ratingLabel = photo.rating ? `${t('評価')} ${photo.rating}/5` : '';
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -60,7 +59,7 @@ export function PhotoTile({ photo, index, film, visible, selected, active, adjus
     }, () => mounted, () => inViewport.current, attempt > 0);
     return () => { mounted = false; };
   }, [photo.id, photo.modified, photo.size, attempt, load]);
-  return <button ref={element} className={`${film ? 'film-tile' : 'tile'}${selected ? ' selected' : ''}${active ? ' active-photo' : ''}${photo.flag === -1 ? ' rejected' : ''}`}
+  return <button className={`${film ? 'film-tile' : 'tile'}${selected ? ' selected' : ''}${active ? ' active-photo' : ''}${photo.flag === -1 ? ' rejected' : ''}`}
     aria-label={[`${film ? t('フィルム ') : ''}${photo.name}`, sizeLabel, flagLabel, ratingLabel, adjusted ? t('調整済み') : ''].filter(Boolean).join('、')} aria-pressed={selected} aria-haspopup="menu" title={photo.name} data-label={photo.label || ''} style={style}
     onClick={event => { void select(event); }} onContextMenu={menu} onDoubleClick={() => { void open(); }}
     onKeyDown={event => { if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.stopPropagation(); menu(event); } }}>

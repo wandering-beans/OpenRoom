@@ -786,15 +786,19 @@ PRAGMA user_version=9; COMMIT;")?;
             "SELECT r.path,i.path,i.missing,i.extension FROM items i JOIN roots r ON r.id=i.root_id WHERE i.id=?",
             [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+        Self::resolve_source(&root, &relative, missing, &extension)
+    }
+
+    fn resolve_source(root: &str, relative: &str, missing: bool, extension: &str) -> Result<PathBuf> {
         ensure!(
-            supported(&extension),
+            supported(extension),
             "写真ライブラリの対応形式ではありません。"
         );
         ensure!(!missing, "ファイルが見つかりません。再走査してください。");
-        let base = std::fs::canonicalize(&root).with_context(|| {
+        let base = std::fs::canonicalize(root).with_context(|| {
             format!("写真の保存先にアクセスできません。ドライブ・共有フォルダの接続を確認してください：{root}")
         })?;
-        let path = std::fs::canonicalize(base.join(&relative)).with_context(|| {
+        let path = std::fs::canonicalize(base.join(relative)).with_context(|| {
             format!(
                 "元の写真にアクセスできません。保存場所とアクセス権を確認してください：{relative}"
             )
@@ -862,6 +866,26 @@ PRAGMA user_version=9; COMMIT;")?;
             .collect())
     }
     pub fn page(&self, q: &Query, limit: usize, cursor: Option<&Cursor>) -> Result<Page> {
+        Ok(self.read_page(q, limit, cursor, None)?.0)
+    }
+
+    pub fn page_with_adjustments(
+        &self,
+        q: &Query,
+        limit: usize,
+        cursor: Option<&Cursor>,
+        adjusted: impl Fn(&str) -> bool,
+    ) -> Result<(Page, Vec<i64>)> {
+        self.read_page(q, limit, cursor, Some(&adjusted))
+    }
+
+    fn read_page(
+        &self,
+        q: &Query,
+        limit: usize,
+        cursor: Option<&Cursor>,
+        adjusted: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<(Page, Vec<i64>)> {
         ensure!((1..=500).contains(&limit), "page size must be 1..500");
         let tx = self.conn.unchecked_transaction()?;
         let color_score = q.photo_color.map(photo_colors::score_sql);
@@ -907,16 +931,34 @@ PRAGMA user_version=9; COMMIT;")?;
             args.push(Value::Integer(c.id));
         }
         args.push(Value::Integer((limit + 1) as i64));
+        let recipe = if adjusted.is_some() {
+            ", (SELECT recipe FROM develop_edits WHERE item_id=items.id) AS saved_recipe"
+        } else {
+            ""
+        };
         let statement = format!(
-            "SELECT {COLUMNS}, {col} AS sort_key FROM items WHERE {sql} ORDER BY sort_key {direction},id {direction} LIMIT ?"
+            "SELECT {COLUMNS}, {col} AS sort_key{recipe} FROM items WHERE {sql} ORDER BY sort_key {direction},id {direction} LIMIT ?"
         );
         let mut color_key = None;
         let mut items = Vec::new();
+        let mut adjusted_ids = Vec::new();
         {
             let mut stmt = tx.prepare(&statement)?;
             let mut rows = stmt.query(params_from_iter(args))?;
             while let Some(row) = rows.next()? {
-                items.push(read_item(row)?);
+                let item = read_item(row)?;
+                if let Some(adjusted) = adjusted
+                    && items.len() < limit
+                {
+                    let value = row.get_ref("saved_recipe")?;
+                    // A damaged recipe still counts as a saved edit.
+                    if value != rusqlite::types::ValueRef::Null
+                        && workflow::decode_recipe(value).map_or(true, |recipe| adjusted(&recipe))
+                    {
+                        adjusted_ids.push(item.id);
+                    }
+                }
+                items.push(item);
                 if items.len() == limit && color_score.is_some() {
                     color_key = Some(row.get::<_, i64>("sort_key")?);
                 }
@@ -943,11 +985,14 @@ PRAGMA user_version=9; COMMIT;")?;
             None
         };
         tx.commit()?;
-        Ok(Page {
-            items,
-            next,
-            generation,
-        })
+        Ok((
+            Page {
+                items,
+                next,
+                generation,
+            },
+            adjusted_ids,
+        ))
     }
     pub fn check(&self) -> Result<()> {
         let result: String = self
@@ -1147,13 +1192,18 @@ fn insert_file(tx: &Transaction<'_>, root_id: i64, f: &FileRecord) -> Result<i64
     Ok(tx.last_insert_rowid())
 }
 fn file_record(root: &Root, p: &Path, extension: String) -> Result<FileRecord> {
-    let m = std::fs::metadata(p)?;
+    let (size, modified, identity) = file_stamp(p)?;
     let path = p
         .strip_prefix(&root.path)?
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("non-UTF8 filename"))?
         .to_owned();
     let name = p.file_name().and_then(|s| s.to_str()).unwrap().to_owned();
+    Ok(FileRecord { path, name, extension, size, modified, identity })
+}
+
+fn file_stamp(p: &Path) -> Result<(i64, i64, String)> {
+    let m = std::fs::metadata(p)?;
     let modified = unix_nanos(m.modified()?).clamp(i64::MIN.into(), i64::MAX.into()) as i64;
     #[cfg(unix)]
     let identity = {
@@ -1176,14 +1226,7 @@ fn file_record(root: &Root, p: &Path, extension: String) -> Result<FileRecord> {
     if m.len() > i64::MAX as u64 {
         bail!("file too large")
     }
-    Ok(FileRecord {
-        path,
-        name,
-        extension,
-        size: m.len() as i64,
-        modified,
-        identity,
-    })
+    Ok((m.len() as i64, modified, identity))
 }
 pub fn absolute_path(root: &Root, item: &Item) -> PathBuf {
     Path::new(&root.path).join(&item.path)

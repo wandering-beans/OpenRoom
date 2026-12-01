@@ -142,8 +142,9 @@ impl ColorTransform {
                     bits | (u32::from(*active) << (4 + i))
                 })
             | (u32::from(self.has_mixer) << 8)
-            | (u32::from(self.has_grading) << 9)
-            | (u32::from(self.raster.is_some()) << 10);
+            | (u32::from(self.has_global_grading) << 9)
+            | (u32::from(self.raster.is_some()) << 10)
+            | (u32::from(self.has_zone_grading) << 11);
         let params = Parameters {
             mask,
             dimensions_flags: [pixels.width(), pixels.height(), flags, 0],
@@ -170,12 +171,7 @@ impl ColorTransform {
             white_balance: self.raster_wb.unwrap_or_default().map(padded),
             to_wide: self.curve_to_wide.map(padded),
             from_wide: self.curve_from_wide.map(padded),
-            grading: settings.grading.map(|[hue, saturation, brightness]| {
-                padded(
-                    from_hsl(hue, 1., 0.5)
-                        .map(|v| (v - 0.5) * saturation / 100. * 0.3 + brightness / 100. * 0.2),
-                )
-            }),
+            grading: self.grading.map(padded),
             mixer: std::array::from_fn(|i| {
                 let [h, s, l] = settings.mixer[i];
                 [h, s, l, [0., 30., 60., 120., 180., 240., 270., 300.][i]]

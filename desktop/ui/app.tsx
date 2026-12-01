@@ -51,7 +51,9 @@ const firstThumbnails = new WeakMap<Promise<Preview>, Promise<Preview>>();
 const thumbnailRepairs = new WeakSet<Promise<Preview>>();
 const largePreviews = new Map<string, Preview>(), photoMetadata = new Map<string, Promise<PhotoMetadata>>();
 let pendingPhotoKey: string | null = null;
-const gridTiles = new Map<number, HTMLButtonElement>(), filmTiles = new Map<number, HTMLButtonElement>();
+let fullDrawPending = false;
+let gridStart = -1, gridEnd = -1, filmStart = -1, filmEnd = -1;
+let gridViewportWidth = -1;
 const thumbnailJobs: ThumbnailJob[] = [];
 let thumbnailWorkers = 0;
 let thumbnailPumpScheduled = false;
@@ -692,14 +694,20 @@ async function restartPages(token: number) {
 }
 function clearTiles() {
   gridView.render(null); filmView.render(null);
-  gridTiles.clear(); filmTiles.clear();
 }
 function scheduleDraw() {
-  if (!drawFrame) drawFrame = requestAnimationFrame(() => { drawFrame = 0; draw(); });
+  fullDrawPending = true;
+  scheduleScrollDraw();
 }
-function draw() {
-  if (viewMode === 'grid') drawGrid();
-  if (!filmstrip.hidden) drawFilmstrip();
+function scheduleScrollDraw() {
+  if (!drawFrame) drawFrame = requestAnimationFrame(() => {
+    const scrollOnly = !fullDrawPending;
+    drawFrame = 0; fullDrawPending = false; draw(scrollOnly);
+  });
+}
+function draw(scrollOnly = false) {
+  if (viewMode === 'grid') drawGrid(scrollOnly);
+  if (!filmstrip.hidden) drawFilmstrip(scrollOnly);
   if (thumbnailJobs.length && !thumbnailPumpScheduled) pumpThumbnails();
 }
 const loadThumbnail: ThumbnailLoader = (item, complete, failed, alive, visible, repair) => {
@@ -714,11 +722,10 @@ const loadThumbnail: ThumbnailLoader = (item, complete, failed, alive, visible, 
   }
 };
 function photoTile(index: number, film: boolean, visible: boolean, style: CSSProperties) {
-  const item = items[index], tiles = film ? filmTiles : gridTiles;
+  const item = items[index];
   const tile = <PhotoTile key={itemKey(item)} photo={item} index={index} film={film} selected={selectedPhotos.has(item.id)} active={selected === index}
     adjusted={adjustedPhotos.has(item.id)} visible={visible}
     style={film ? style : undefined} source={convertFileSrc} load={loadThumbnail} sizeLabel={bytes(item.size)}
-    element={node => { if (node) tiles.set(index, node); else tiles.delete(index); }}
     select={event => selectPhoto(index, event)} menu={event => { photoMenu(index, event).catch(showError); }}
     open={async () => { if (await selectPhoto(index)) await setViewMode('loupe'); }} />;
   if (film) return tile;
@@ -729,32 +736,45 @@ function photoTile(index: number, film: boolean, visible: boolean, style: CSSPro
     </div>}
   </div>;
 }
-function drawGrid() {
-  const size = Number($('tile-size').value);
-  const columns = Math.max(1, Math.floor(viewport.clientWidth / size));
-  const width = viewport.clientWidth / columns;
-  const rowHeight = Math.max(170, Math.round(width));
-  grid.style.setProperty('--thumb-height', `${rowHeight - 90}px`);
-  grid.style.height = `${Math.ceil(items.length / columns) * rowHeight}px`;
+function gridLayout() {
+  const available = viewport.clientWidth;
+  const columns = Math.max(1, Math.floor(available / Number($('tile-size').value)));
+  const width = available / columns;
+  return { columns, width, rowHeight: Math.max(170, Math.round(width)) };
+}
+function drawGrid(scrollOnly = false) {
+  const { columns, width, rowHeight } = gridLayout();
+  const height = Math.ceil(items.length / columns) * rowHeight;
+  const resized = gridViewportWidth !== viewport.clientWidth;
+  if (!scrollOnly || resized) {
+    gridViewportWidth = viewport.clientWidth;
+    grid.style.setProperty('--thumb-height', `${rowHeight - 90}px`);
+    grid.style.height = `${height}px`;
+  }
   const visibleStart = Math.floor(viewport.scrollTop / rowHeight) * columns;
   const visibleEnd = Math.ceil((viewport.scrollTop + viewport.clientHeight) / rowHeight) * columns;
+  if (hasMore && !loading && viewport.scrollTop + viewport.clientHeight > height - 500) more();
+  if (scrollOnly && !resized && visibleStart === gridStart && visibleEnd === gridEnd) return;
+  gridStart = visibleStart; gridEnd = visibleEnd;
   const first = Math.max(0, visibleStart - 2 * columns), end = Math.min(items.length, visibleEnd + 2 * columns);
   const tiles: ReactNode[] = [];
   for (let index = first; index < end; index++) tiles.push(photoTile(index, false, index >= visibleStart && index < visibleEnd, {
     width: `${width}px`, height: `${rowHeight}px`, left: `${index % columns * width}px`, top: `${Math.floor(index / columns) * rowHeight}px`,
   }));
   gridView.render(tiles);
-  if (hasMore && !loading && viewport.scrollTop + viewport.clientHeight > grid.offsetHeight - 500) more();
 }
-function drawFilmstrip() {
-  filmTrack.style.width = `${items.length * FILM_TILE_WIDTH}px`;
+function drawFilmstrip(scrollOnly = false) {
+  const width = items.length * FILM_TILE_WIDTH;
+  if (!scrollOnly) filmTrack.style.width = `${width}px`;
   const visibleStart = Math.floor(filmstrip.scrollLeft / FILM_TILE_WIDTH);
   const visibleEnd = Math.ceil((filmstrip.scrollLeft + filmstrip.clientWidth) / FILM_TILE_WIDTH);
+  if (hasMore && !loading && filmstrip.scrollLeft + filmstrip.clientWidth > width - 350) more();
+  if (scrollOnly && visibleStart === filmStart && visibleEnd === filmEnd) return;
+  filmStart = visibleStart; filmEnd = visibleEnd;
   const first = Math.max(0, visibleStart - 2), end = Math.min(items.length, visibleEnd + 2);
   const tiles: ReactNode[] = [];
   for (let index = first; index < end; index++) tiles.push(photoTile(index, true, index >= visibleStart && index < visibleEnd, { left: `${index * FILM_TILE_WIDTH}px` }));
   filmView.render(tiles);
-  if (hasMore && !loading && filmstrip.scrollLeft + filmstrip.clientWidth > filmTrack.offsetWidth - 350) more();
 }
 function ensureFilmVisible() {
   const left = selected * FILM_TILE_WIDTH;
@@ -1164,7 +1184,7 @@ async function setViewMode(mode: ViewMode, changeAllowed = false) {
       if (other) selectedPhotos.add(other.id);
     }
   }
-  if (viewMode === 'grid' && mode !== 'grid') { gridView.render(null); gridTiles.clear(); }
+  if (viewMode === 'grid' && mode !== 'grid') gridView.render(null);
   viewMode = mode;
   $('viewport').hidden = mode !== 'grid';
   $('viewer').hidden = mode !== 'loupe';
@@ -1420,7 +1440,14 @@ async function navigate(delta: number, fromId: number | null = null) {
   const token = epoch;
   if (index >= items.length && hasMore) await more();
   if (token !== epoch) return;
-  if (await selectPhoto(index) && viewMode === 'grid') gridTiles.get(selected)?.scrollIntoView({ block: 'nearest' });
+  if (await selectPhoto(index) && viewMode === 'grid') {
+    const { columns, rowHeight } = gridLayout();
+    const top = Math.floor(selected / columns) * rowHeight;
+    const alignBottom = top + rowHeight - viewport.clientHeight;
+    const lower = Math.min(top, alignBottom), upper = Math.max(top, alignBottom);
+    if (viewport.scrollTop < lower) viewport.scrollTop = lower;
+    else if (viewport.scrollTop > upper) viewport.scrollTop = upper;
+  }
 }
 function toggleFilters(show = $('filter-panel').hidden) {
   $('filter-panel').hidden = !show;
@@ -1470,7 +1497,7 @@ $('toggle-modulebar').onclick = () => {
 $('toggle-filters').onclick = () => toggleFilters();
 $('toggle-filmstrip').onclick = () => {
   filmstrip.hidden = !filmstrip.hidden;
-  if (filmstrip.hidden) { filmView.render(null); filmTiles.clear(); }
+  if (filmstrip.hidden) filmView.render(null);
   $('toggle-filmstrip').setAttribute('aria-expanded', String(!filmstrip.hidden));
   $('toggle-filmstrip').textContent = filmstrip.hidden ? '▴' : '▾';
   scheduleDraw();
@@ -1553,7 +1580,7 @@ loupeImage.onclick = event => {
   highQuality();
 };
 initSidebar(() => { scheduleDraw(); updateNavigatorViewport(); });
-viewport.onscroll = filmstrip.onscroll = scheduleDraw;
+viewport.onscroll = filmstrip.onscroll = scheduleScrollDraw;
 let filmWheelPixels = 0;
 let lastFilmWheel = -Infinity;
 filmstrip.addEventListener('click', () => {

@@ -275,6 +275,12 @@ export function createDevelop({
     change(settings);
     remember(previous, label); changed();
   }
+  function gradingControls(zone: number) {
+    return ['grading-wheels', ...[0, 1, 2].map(channel => `grading-${zone}-${channel}`)];
+  }
+  function resetGrading(zone: number) {
+    edit(s => { s.grading[zone] = [...(defaults?.grading[zone] ?? [0, 0, 0])]; }, t('カラーグレーディングをリセット'));
+  }
   function slider(path: SliderPath, label: string, min: number, max: number, step = 1, factor = 1) {
     const kelvin = path[0] === 'raw_temperature', key = path.join('-'), local = path[0] === 'local';
     const directions: Record<string, string> = {
@@ -304,7 +310,8 @@ export function createDevelop({
       return path[2] === 1 ? `linear-gradient(90deg,#888,${color})` : `linear-gradient(90deg,#171717,${color},#eee)`;
     }
     const controlKeys = path[0] === 'raw_temperature' || path[0] === 'raw_tint' ? ['raw_temperature', 'raw_tint']
-      : ['crop', 'curves', 'grading', 'grain'].includes(path[0]) ? undefined : [key];
+      : path[0] === 'grading' ? gradingControls(path[1])
+      : ['crop', 'curves', 'grain'].includes(path[0]) ? undefined : [key];
     return <AdjustmentSlider key={key} ref={controlRef(key)} id={local ? key : `develop-${key}`} label={label} title={title}
       min={min} max={max} step={step} kelvin={kelvin} local={local} angle={key === 'angle'}
       state={() => ({ value: Number((get(path) * factor).toFixed(path[0].startsWith('raw_') ? 0 : 3)), disabled: (local && !tools.selectedMask()) || (key === 'film_grain' && !!settings?.grain) || (path[0].startsWith('defringe_') && !settings?.defringe), hidden: path[0].startsWith('raw_') && !whiteBalanceReady, track: track() })}
@@ -363,11 +370,26 @@ export function createDevelop({
   createView($('develop-grading')).render(<ColorGrading ref={controlRef('grading-wheels')}
     values={() => (settings?.grading ?? Array.from({length: 4}, () => [0, 0, 0])).map(value => [...value])}
     blocked={() => !settings || loading || leaving || exporting} begin={beginGesture} finish={finishGesture}
+    beginPointer={(owner, zone) => {
+      beginGesture(owner);
+      const start = gesture, model = settings, saved = baseline, token = epoch;
+      const initialUndo = undo.slice(), initialRedo = redo, initialStep = pendingStep;
+      // A double-click includes two single clicks. Undo the reset as one gesture.
+      return () => {
+        if (!start || !settings || token !== epoch || loading || leaving || exporting) return;
+        if (settings !== model) { resetGrading(zone); return; }
+        undo = initialUndo; redo = initialRedo; pendingStep = baseline === saved ? initialStep : null;
+        settings.grading[zone] = [...start.grading[zone]];
+        resetGrading(zone);
+      };
+    }}
     change={(zone, hue, saturation) => {
       if (!settings || loading || leaving || exporting) return;
-      settings.grading[zone][0] = hue; settings.grading[zone][1] = saturation; changed();
+      const grade = settings.grading[zone];
+      if (grade[0] === hue && grade[1] === saturation) return;
+      grade[0] = hue; grade[1] = saturation; changed(gradingControls(zone));
     }}
-    reset={zone => edit(settings => { settings.grading[zone] = [...(defaults?.grading[zone] ?? [0, 0, 0])]; }, t('カラーグレーディングをリセット'))}
+    reset={resetGrading}
     sliders={Array.from({length: 4}, (_, zone) => [slider(['grading', zone, 0], t('色相'), 0, 360), slider(['grading', zone, 1], t('彩度'), 0, 100), slider(['grading', zone, 2], t('輝度'), -100, 100)])}
     blending={slider(['grading_blending'], t('ブレンド'), 0, 100)} balance={slider(['grading_balance'], t('バランス'), -100, 100)} />);
   createView($('develop-crop')).render([t('左位置 %'), t('上位置 %'), t('幅 %'), t('高さ %')].map((label, index) => slider(['crop', index], label, index < 2 ? 0 : 1, index < 2 ? 99 : 100, .1, 100)));

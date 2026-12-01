@@ -207,6 +207,49 @@ mod tests {
         assert!(decode_recipe(rusqlite::types::ValueRef::Blob(&bytes)).is_err());
     }
     #[test]
+    fn pages_keep_photos_with_damaged_recipes_and_only_mark_returned_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let photos = dir.path().join("photos");
+        std::fs::create_dir(&photos).unwrap();
+        for name in ["a.jpg", "b.jpg", "c.jpg", "d.jpg"] {
+            std::fs::write(photos.join(name), b"fixture").unwrap();
+        }
+        let mut catalog = Catalog::open(dir.path().join("catalog.db")).unwrap();
+        catalog.add_root(&photos).unwrap();
+        catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        let q = Query::default();
+        let all = catalog.page(&q, 4, None).unwrap().items;
+        let edited = "some saved edits".repeat(512);
+        for (index, value) in [
+            encode_recipe("neutral").unwrap(),
+            encode_recipe(&edited).unwrap(),
+            rusqlite::types::Value::Blob(b"broken stream".to_vec()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            catalog
+                .conn
+                .execute(
+                    "INSERT INTO develop_edits(item_id,recipe,revision,updated) VALUES(?,?,1,0)",
+                    params![all[index].id, value],
+                )
+                .unwrap();
+        }
+        let adjusted = |recipe: &str| recipe == edited;
+        let (first, ids) = catalog
+            .page_with_adjustments(&q, 2, None, adjusted)
+            .unwrap();
+        assert_eq!(first.items, all[..2]);
+        assert_eq!(ids, [all[1].id]);
+        let (last, ids) = catalog
+            .page_with_adjustments(&q, 2, first.next.as_ref(), adjusted)
+            .unwrap();
+        assert_eq!(last.items, all[2..]);
+        assert!(last.next.is_none());
+        assert_eq!(ids, [all[2].id]);
+    }
+    #[test]
     fn batch_is_atomic_and_named_recipes_survive_backup() {
         let dir = tempfile::tempdir().unwrap();
         let photos = dir.path().join("photos");

@@ -20,19 +20,11 @@ pub fn photo_page(
     query: &Query,
     cursor: Option<&advanced_explorer::Cursor>,
 ) -> anyhow::Result<LibraryPage> {
-    let page = catalog.page(query, 200, cursor)?;
-    let mut adjusted_ids = Vec::new();
     let defaults = advanced_explorer_develop::Settings::default();
-    for item in &page.items {
-        if let Some(recipe) = catalog.develop_recipe(item.id)?.0 {
-            // Keep photos with unreadable recipes visible and marked as having saved edits.
-            let adjusted = serde_json::from_str::<advanced_explorer_develop::Settings>(&recipe)
-                .map_or(true, |settings| settings != defaults);
-            if adjusted {
-                adjusted_ids.push(item.id);
-            }
-        }
-    }
+    let (page, adjusted_ids) = catalog.page_with_adjustments(query, 200, cursor, |recipe| {
+        serde_json::from_str::<advanced_explorer_develop::Settings>(recipe)
+            .map_or(true, |settings| settings != defaults)
+    })?;
     Ok(LibraryPage { page, adjusted_ids })
 }
 

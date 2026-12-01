@@ -48,16 +48,28 @@ impl Catalog {
         Ok(())
     }
     pub fn refresh_preview_source(&self, id: i64) -> Result<bool> {
-        let path = self.source_path(id)?;
-        let item = self.detail(id)?.item;
-        let root = self
-            .roots()?
-            .into_iter()
-            .find(|root| root.id == item.root_id)
-            .ok_or_else(|| anyhow::anyhow!("登録フォルダが見つかりません。"))?;
-        let record = crate::file_record(&root, &path, item.extension)?;
+        let (root, path, missing, extension, stored) = self.conn.query_row(
+            "SELECT r.path,i.path,i.missing,i.extension,i.size,i.modified,i.identity
+             FROM items i JOIN roots r ON r.id=i.root_id WHERE i.id=?",
+            [id],
+            |row| {
+                let stored: (i64, i64, String) = (row.get(4)?, row.get(5)?, row.get(6)?);
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get(2)?,
+                    row.get::<_, String>(3)?, stored))
+            },
+        )?;
+        let source = Self::resolve_source(&root, &path, missing, &extension)?;
+        let current = crate::file_stamp(&source)?;
+        if current == stored {
+            return Ok(false);
+        }
         let tx = self.conn.unchecked_transaction()?;
-        let changed = tx.execute("UPDATE items SET size=?,modified=?,identity=? WHERE id=? AND (size!=? OR modified!=? OR identity!=?)",params![record.size,record.modified,record.identity,id,record.size,record.modified,record.identity])? != 0;
+        // A scan or relink may have replaced the catalog entry while the disk was being read.
+        let changed = tx.execute(
+            "UPDATE items SET size=?,modified=?,identity=? WHERE id=? AND missing=0 AND path=?
+             AND root_id=(SELECT id FROM roots WHERE path=?) AND size=? AND modified=? AND identity=?",
+            params![current.0, current.1, current.2, id, path, root, stored.0, stored.1, stored.2],
+        )? != 0;
         if changed {
             tx.execute("UPDATE state SET generation=generation+1", [])?;
         }
@@ -200,6 +212,29 @@ impl Catalog {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn preview_validation_reads_only_source_attributes_and_skips_unchanged_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("image.jpg");
+        std::fs::write(&photo, b"photo").unwrap();
+        let db = dir.path().join("catalog.db");
+        let mut catalog = Catalog::open(&db).unwrap();
+        catalog.add_root(dir.path()).unwrap();
+        catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        let id = catalog.page(&crate::Query::default(), 1, None).unwrap().items[0].id;
+        let before = catalog.preview_stamp(id).unwrap();
+        let mut connection = rusqlite::Connection::open(&db).unwrap();
+        let writer = connection.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        catalog.conn.busy_timeout(std::time::Duration::from_millis(50)).unwrap();
+        assert!(!catalog.refresh_preview_source(id).unwrap());
+        writer.rollback().unwrap();
+        catalog.conn.execute("UPDATE items SET tags='unreadable' WHERE id=?", [id]).unwrap();
+        std::fs::write(&photo, b"updated photo").unwrap();
+        assert!(catalog.refresh_preview_source(id).unwrap());
+        assert_ne!(catalog.preview_stamp(id).unwrap(), before);
+        assert!(!catalog.refresh_preview_source(id).unwrap());
+    }
 
     #[test]
     fn startup_candidates_use_catalog_changes_without_opening_photos() {

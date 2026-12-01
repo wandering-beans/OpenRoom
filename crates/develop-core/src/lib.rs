@@ -1129,18 +1129,19 @@ fn export_working(
         let mut writer = std::io::BufWriter::new(file);
         let profile = moxcms::ColorProfile::new_srgb().encode()?;
         match format {
+            "jpeg" if options.max_bytes == 0 => {
+                write_jpeg(&mut writer, &image.into_rgb8(), options.quality, profile)?;
+            }
             "jpeg" => {
-                let pixels = image.to_rgb8();
+                let pixels = image.into_rgb8();
                 let encode = |quality| -> Result<Vec<u8>> {
                     let mut bytes = Vec::new();
-                    let mut encoder =
-                        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality);
-                    encoder.set_icc_profile(profile.clone())?;
-                    encoder.encode_image(&pixels)?;
+                    write_jpeg(&mut bytes, &pixels, quality, profile.clone())?;
                     Ok(bytes)
                 };
                 let mut bytes = encode(options.quality)?;
-                if options.max_bytes > 0 && bytes.len() as u64 > options.max_bytes {
+                if bytes.len() as u64 > options.max_bytes {
+                    drop(bytes);
                     let mut best = None;
                     let (mut low, mut high) = (1, options.quality - 1);
                     while low <= high {
@@ -1164,12 +1165,12 @@ fn export_working(
             "png" => {
                 let mut encoder = image::codecs::png::PngEncoder::new(&mut writer);
                 encoder.set_icc_profile(profile)?;
-                DynamicImage::ImageRgba16(image.to_rgba16()).write_with_encoder(encoder)?;
+                DynamicImage::ImageRgba16(image.into_rgba16()).write_with_encoder(encoder)?;
             }
             "tiff" => {
                 let mut encoder = image::codecs::tiff::TiffEncoder::new(&mut writer);
                 encoder.set_icc_profile(profile)?;
-                DynamicImage::ImageRgba16(image.to_rgba16()).write_with_encoder(encoder)?;
+                DynamicImage::ImageRgba16(image.into_rgba16()).write_with_encoder(encoder)?;
             }
             _ => unreachable!(),
         }
@@ -1184,6 +1185,18 @@ fn export_working(
         let _ = std::fs::remove_file(destination);
     }
     result
+}
+
+fn write_jpeg(
+    writer: impl Write,
+    pixels: &image::RgbImage,
+    quality: u8,
+    profile: Vec<u8>,
+) -> Result<()> {
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(writer, quality);
+    encoder.set_icc_profile(profile)?;
+    encoder.encode_image(pixels)?;
+    Ok(())
 }
 
 fn add_export_border(

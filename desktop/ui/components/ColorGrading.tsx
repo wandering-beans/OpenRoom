@@ -7,6 +7,7 @@ interface Props {
   values(): number[][];
   blocked(): boolean;
   begin(owner: HTMLElement): void;
+  beginPointer(owner: HTMLElement, zone: number): () => void;
   change(zone: number, hue: number, saturation: number): void;
   finish(): void;
   reset(zone: number): void;
@@ -20,6 +21,8 @@ export function ColorGrading(props: Props) {
   const [mode, setMode] = useState(-1);
   const [values, setValues] = useState(props.values);
   const pointer = useRef<number | null>(null);
+  const pointerReset = useRef<(() => void) | null>(null);
+  const doubleClickReset = useRef<(() => void) | null>(null);
   useImperativeHandle(props.ref, () => ({ sync() { setValues(props.values()); } }), []);
 
   function move(zone: number, element: HTMLButtonElement, x: number, y: number) {
@@ -32,8 +35,8 @@ export function ColorGrading(props: Props) {
     const hue = saturation === 0 ? props.values()[zone][0] : (Math.round(Math.atan2(dy, dx) * 180 / Math.PI) + 360) % 360;
     props.change(zone, hue, saturation);
   }
-  function release() {
-    if (pointer.current === null) return;
+  function release(event: React.PointerEvent<HTMLButtonElement>) {
+    if (pointer.current !== event.pointerId) return;
     pointer.current = null;
     props.finish();
   }
@@ -59,15 +62,25 @@ export function ColorGrading(props: Props) {
               aria-label={t('{0}の色相と彩度。左右キーで色相、上下キーで彩度を調整', t(labels[zone]))}
               title={t('色相 {0}°・彩度 {1}。ダブルクリックでリセット', hue, saturation)}
               onPointerDown={event => {
-                if (event.button !== 0 || props.blocked()) return;
+                if (event.button !== 0 || !event.isPrimary || pointer.current !== null || props.blocked()) return;
                 event.preventDefault(); event.currentTarget.focus();
                 pointer.current = event.pointerId; event.currentTarget.setPointerCapture(event.pointerId);
-                props.begin(event.currentTarget); move(zone, event.currentTarget, event.clientX, event.clientY);
+                pointerReset.current = props.beginPointer(event.currentTarget, zone);
+                move(zone, event.currentTarget, event.clientX, event.clientY);
               }}
               onPointerMove={event => { if (pointer.current === event.pointerId) move(zone, event.currentTarget, event.clientX, event.clientY); }}
               onPointerUp={release} onPointerCancel={release} onLostPointerCapture={release}
-              onBlur={() => { release(); props.finish(); }}
-              onDoubleClick={() => { if (!props.blocked()) props.reset(zone); }}
+              onBlur={() => {
+                pointer.current = null; pointerReset.current = null; doubleClickReset.current = null;
+                props.finish();
+              }}
+              onClick={event => { if (event.detail === 1) doubleClickReset.current = pointerReset.current; pointerReset.current = null; }}
+              onDoubleClick={() => {
+                const reset = doubleClickReset.current;
+                doubleClickReset.current = null;
+                if (props.blocked()) return;
+                if (reset) reset(); else props.reset(zone);
+              }}
               onKeyDown={event => {
                 if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
                 event.preventDefault(); event.stopPropagation();
