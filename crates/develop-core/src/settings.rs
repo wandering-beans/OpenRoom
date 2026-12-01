@@ -80,7 +80,7 @@ impl Default for Settings {
         Self {
             version: 1,
             film_look: None,
-            film_grain: 35.,
+            film_grain: crate::film::DEFAULT_GRAIN_STRENGTH,
             masks: Vec::new(),
             aspect: 0.,
             offset_x: 0.,

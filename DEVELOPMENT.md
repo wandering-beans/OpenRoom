@@ -4,6 +4,12 @@
 
 READMEと操作ガイドには、利用者がインストールや操作、データの保存に必要な情報を載せます。実装の経緯や検証手順は開発ガイドに記載します。
 
+## フィルムルックの調整
+
+6銘柄の階調、RGB別の色の強さ、暗部・明部の色味、粒の強さと大きさは [profiles.rs](crates/develop-core/src/film/profiles.rs) にまとめています。`tone` は入力の明るさ0、25、50、75、100%に対応する5点です。`grain` はスライダーが100%のときの振幅、`DEFAULT_GRAIN_STRENGTH` は写真に適用する初期値です。
+
+調整前後は同じRAW、露出、ホワイトバランスで比較します。色と階調は粒を0%にして、粒は標準の35%に戻して原寸で確認できます。公開済みのルックを改版するときは旧IDの定義を残し、新しい値に別のバージョンIDを割り当てると、保存済みの写真の仕上がりを維持できます。
+
 ## ビルドと起動
 Rust stable、Node.js 22.12以上と対象OSのビルド環境が必要です。デスクトップはTauri 2＋React＋TypeScript＋Viteです。ライブラリの未編集プレビューはmacOSでSwiftとImageIO/Core Imageを使用します。macOSとWindows x64の現像はrtengineとRustの組み合わせで、RAWには同じコミットとパッチで固定したrtengineを使います。Linuxと`--no-default-features`では従来のRAW現像を使います。rawlerは埋め込みプレビューやメタデータの読み込みにも必要なため残しています。HEIF/AVIFは全OSでlibheifを使います。
 

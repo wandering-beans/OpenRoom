@@ -1,4 +1,7 @@
 //! Display-referred OpenRoom interpretations. Serialized IDs freeze each look's rendering version.
+mod profiles;
+pub(crate) use profiles::DEFAULT_GRAIN_STRENGTH;
+
 use crate::{BaseInfo, Settings};
 use anyhow::{Result, ensure};
 use image::Rgba32FImage;
@@ -38,70 +41,7 @@ pub(crate) fn source_seed(source: &Path) -> Result<u32> {
     }))
 }
 
-struct Profile {
-    // Master curve at evenly spaced input levels, relative chroma gains, split tone in sRGB.
-    tone: [f32; 5],
-    chroma: [f32; 3],
-    shadows: [f32; 3],
-    lights: [f32; 3],
-    grain: f32,
-    radius: f32,
-}
-
 impl FilmLook {
-    fn profile(self) -> Profile {
-        match self {
-            Self::Portra => Profile {
-                tone: [0.024, 0.266, 0.545, 0.784, 0.977],
-                chroma: [0.99, 0.92, 0.89],
-                shadows: [0.004, 0.002, 0.007],
-                lights: [0.022, 0.003, -0.019],
-                grain: 0.029,
-                radius: 1.65,
-            },
-            Self::Pro400H => Profile {
-                tone: [0.031, 0.26, 0.535, 0.79, 0.989],
-                chroma: [0.86, 0.97, 0.91],
-                shadows: [-0.010, 0.012, 0.009],
-                lights: [-0.009, 0.010, 0.008],
-                grain: 0.027,
-                radius: 1.50,
-            },
-            Self::TriX => Profile {
-                tone: [0.016, 0.205, 0.49, 0.805, 0.988],
-                chroma: [0.; 3],
-                shadows: [0.; 3],
-                lights: [0.; 3],
-                grain: 0.071,
-                radius: 2.15,
-            },
-            Self::Velvia => Profile {
-                tone: [0.004, 0.198, 0.49, 0.802, 0.993],
-                chroma: [1.30, 1.27, 1.36],
-                shadows: [0.002, -0.005, 0.010],
-                lights: [0.008, 0.002, -0.003],
-                grain: 0.016,
-                radius: 1.15,
-            },
-            Self::Provia => Profile {
-                tone: [0.006, 0.236, 0.502, 0.768, 0.99],
-                chroma: [1.07, 1.09, 1.11],
-                shadows: [-0.004, 0., 0.007],
-                lights: [0.; 3],
-                grain: 0.014,
-                radius: 1.05,
-            },
-            Self::Ultramax => Profile {
-                tone: [0.019, 0.23, 0.541, 0.808, 0.986],
-                chroma: [1.18, 1.08, 1.22],
-                shadows: [-0.004, 0.003, 0.012],
-                lights: [0.024, 0.008, -0.021],
-                grain: 0.046,
-                radius: 1.80,
-            },
-        }
-    }
-
     pub(crate) fn apply(
         self,
         pixels: &mut Rgba32FImage,
@@ -128,12 +68,7 @@ impl FilmLook {
             (info.grain_seed & 65535) as f32 / 256.,
             (info.grain_seed >> 16) as f32 / 256.,
         ];
-        let curve_points = p
-            .tone
-            .into_iter()
-            .enumerate()
-            .map(|(i, y)| [i as f32 * 0.25, y])
-            .collect::<Vec<_>>();
+        let curve_points: [_; 5] = std::array::from_fn(|i| [i as f32 * 0.25, p.tone[i]]);
         let lut: [f32; 1025] =
             std::array::from_fn(|i| crate::curve::sample(i as f32 / 1024., &curve_points));
         pixels
@@ -144,11 +79,7 @@ impl FilmLook {
                 ensure!(!cancelled(), "Film look render cancelled");
                 for (x, rgba) in row.chunks_exact_mut(4).enumerate() {
                     let [r, g, b] = [rgba[0], rgba[1], rgba[2]];
-                    let l = if self == Self::TriX {
-                        0.30 * r + 0.58 * g + 0.12 * b
-                    } else {
-                        0.2126 * r + 0.7152 * g + 0.0722 * b
-                    };
+                    let l = p.luma[0] * r + p.luma[1] * g + p.luma[2] * b;
                     let pos = l.clamp(0., 1.) * 1024.;
                     let i = (pos as usize).min(1023);
                     let tone = lut[i] + (pos - i as f32) * (lut[i + 1] - lut[i]);
