@@ -19,7 +19,7 @@ const lensLabel = (name: string) => name.replace(/^(\S+) \1 /i, '$1 ');
 const clone = <T,>(value: T): T => structuredClone(value);
 const equal = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 const fields: Record<string, [NumericSetting, string, number, number, number?][]> = {
-  film: [['film_grain', t('粒の強さ（%）'), 0, 100]],
+  film: [['film_grain', t('粒状感（%）'), 0, 100]],
   basic: [
     ['raw_temperature', t("色温度（K）"), 2000, 60000], ['raw_tint', t("色かぶり補正"), -150, 150],
     ['exposure', t("露光量"), -5, 5, .05], ['contrast', t("コントラスト"), -100, 100],
