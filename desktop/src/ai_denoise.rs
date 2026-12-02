@@ -12,12 +12,14 @@ use std::{
     time::Duration,
 };
 use tauri::State;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(ai_denoise)]
 use {crate::develop, std::path::Path};
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(ai_denoise)]
 mod bayer;
-pub const SUPPORTED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+#[cfg(ai_denoise)]
+pub use bayer::GPU_PROVIDER;
+pub const SUPPORTED: bool = cfg!(ai_denoise);
 
 struct Candidate {
     id: i64,
@@ -51,6 +53,7 @@ impl DenoiseState {
 
 #[derive(Deserialize, Serialize)]
 pub struct Metrics {
+    provider: String,
     tiles: usize,
     denoise_ms: u64,
     peak_rss_bytes: Option<u64>,
@@ -201,7 +204,7 @@ pub async fn accept_ai_denoise(
     .await
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(ai_denoise)]
 pub fn run_worker(
     source: &Path,
     directory: &Path,
@@ -209,9 +212,10 @@ pub fn run_worker(
     crop: bool,
     strength: u8,
 ) -> Result<()> {
-    use std::{mem::MaybeUninit, time::Instant};
+    use std::time::Instant;
+    #[cfg(target_os = "macos")]
     fn swap_used() -> Option<i64> {
-        let mut swap = MaybeUninit::<libc::xsw_usage>::uninit();
+        let mut swap = std::mem::MaybeUninit::<libc::xsw_usage>::uninit();
         let mut size = size_of::<libc::xsw_usage>();
         // The kernel writes this fixed-size structure on success.
         unsafe {
@@ -226,10 +230,27 @@ pub fn run_worker(
             .then(|| swap.assume_init().xsu_used as i64)
         }
     }
+    #[cfg(target_os = "linux")]
+    fn swap_used() -> Option<i64> {
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kib = |key| {
+            info.lines()
+                .find_map(|line| line.strip_prefix(key))?
+                .split_whitespace()
+                .next()?
+                .parse::<i64>()
+                .ok()
+        };
+        Some((kib("SwapTotal:")? - kib("SwapFree:")?) * 1024)
+    }
+    #[cfg(target_os = "windows")]
+    fn swap_used() -> Option<i64> {
+        None
+    }
     let swap = swap_used();
     let start = Instant::now();
     let result = directory.join("result.dng");
-    let tiles = bayer::denoise(source, &result, provider, crop, strength)?;
+    let (tiles, provider) = bayer::denoise(source, &result, provider, crop, strength)?;
     let denoise_ms = start.elapsed().as_millis() as u64;
     if !crop {
         let settings: Settings =
@@ -243,17 +264,45 @@ pub fn run_worker(
             advanced_explorer_media::write_preview(&directory.join(name), &frame.image)?;
         }
     }
-    let mut usage = MaybeUninit::<libc::rusage>::uninit();
+    #[cfg(target_os = "macos")]
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // Darwin reports ru_maxrss in bytes. This includes both full-resolution renders.
+    #[cfg(target_os = "macos")]
     let peak_rss_bytes = unsafe {
         (libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0)
             .then(|| usage.assume_init().ru_maxrss as u64)
+    };
+    #[cfg(target_os = "linux")]
+    let peak_rss_bytes = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmHWM:"))?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(1024)
+        });
+    #[cfg(target_os = "windows")]
+    let peak_rss_bytes = {
+        use windows::Win32::System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        };
+        let mut usage = PROCESS_MEMORY_COUNTERS::default();
+        let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut usage, size) }
+            .ok()
+            .map(|()| usage.PeakWorkingSetSize as u64)
     };
     println!(
         "{}",
         serde_json::to_string(&Metrics {
             tiles,
             denoise_ms,
+            provider,
             peak_rss_bytes,
             swap_delta_bytes: swap.zip(swap_used()).map(|(before, after)| after - before)
         })?

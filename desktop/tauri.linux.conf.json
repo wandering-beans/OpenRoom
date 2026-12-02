@@ -6,6 +6,8 @@
     "linux": {
       "appimage": {
         "files": {
+          "usr/share/openroom/ai-denoise/model_bayer.onnx": "../.tools/ai-denoise/model_bayer.onnx",
+          "usr/share/openroom/ai-denoise/libonnxruntime.so.1": "../.tools/ai-denoise/libonnxruntime.so.1",
           "usr/bin/openroomctl": "../dist/ubuntu/openroomctl",
           "usr/lib/libopenroom_rtengine.so": "../.tools/rtengine/build-linux/libopenroom_rtengine.so",
           "usr/share/openroom/rtengine": "../.tools/rtengine/data",

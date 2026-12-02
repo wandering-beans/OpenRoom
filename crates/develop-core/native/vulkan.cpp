@@ -184,6 +184,22 @@ struct Vulkan {
 };
 }
 
+// A software Vulkan ICD can run WebGPU much more slowly than ONNX Runtime's CPU provider.
+extern "C" bool openroom_has_vulkan_gpu() noexcept {
+    try {
+        vk::raii::Context context;
+        vk::raii::Instance instance(context, vk::InstanceCreateInfo{});
+        for (const auto& device : instance.enumeratePhysicalDevices()) {
+            const auto type = device.getProperties().deviceType;
+            if (type == vk::PhysicalDeviceType::eDiscreteGpu || type == vk::PhysicalDeviceType::eIntegratedGpu ||
+                type == vk::PhysicalDeviceType::eVirtualGpu) return true;
+        }
+    } catch (const std::exception&) {
+        // The Vulkan loader or a working driver is optional.
+    }
+    return false;
+}
+
 extern "C" bool openroom_gpu_color(float* pixels, size_t bytes, const uint32_t* params, size_t paramsBytes,
                                    const float* tone, size_t toneBytes, const float* curves, size_t curvesBytes,
                                    const float* transfer, size_t transferBytes, const unsigned char* shader,

@@ -13,6 +13,10 @@ on:
       - .github/workflows/ubuntu-release-build.yml
       - crates/develop-core/**
       - scripts/build-ubuntu.sh
+      - scripts/prepare-ai-denoise.py
+      - scripts/test-ai-denoise-worker.py
+      - desktop/src/ai_denoise*
+      - desktop/src/ai_denoise/**
       - desktop/tauri.linux.conf.json
 permissions:
   contents: read
@@ -64,6 +68,10 @@ jobs:
         run: |
           python3 scripts/test-rtengine-contract.py .tools/rtengine/build-linux/libopenroom_rtengine.so
           python3 scripts/test-highlight-recovery.py target/release/advanced-explorer-desktop
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -f "$VK_ICD_FILENAMES"
+          VK_DRIVER_FILES="$VK_ICD_FILENAMES" python3 scripts/test-ai-denoise-worker.py target/release/advanced-explorer-desktop --software-vulkan
+          unset VK_ICD_FILENAMES
           cargo test --locked --manifest-path crates/develop-core/Cargo.toml
           OPENROOM_TEST_CLI="$PWD/dist/ubuntu/openroomctl" xvfb-run -a cargo test --workspace --locked --manifest-path desktop/Cargo.toml
           AE_TEST_EXECUTABLE="$PWD/target/release/advanced-explorer-desktop" cargo test --locked --manifest-path desktop/Cargo.toml resident_worker_recovers_after_exit_and_cancellation -- --ignored
@@ -110,6 +118,10 @@ jobs:
           mkdir -p /tmp/写真
           curl -fLsS --retry 3 "$NEF_URL" -o /tmp/写真/nikon.nef
           echo "$NEF_SHA  /tmp/写真/nikon.nef" | sha256sum -c -
+          mkdir /tmp/denoise
+          "$image" --ai-denoise /tmp/写真/nikon.nef /tmp/denoise auto --crop > /tmp/denoise.json
+          python3 -c 'import json; m=json.load(open("/tmp/denoise.json")); assert m["tiles"] == 1 and m["provider"] in ("cpu", "webgpu"), m'
+          test -s /tmp/denoise/result.dng
           "$image" --develop-base /tmp/写真/nikon.nef /tmp/base.tif 1600 > /tmp/base.json
           python3 -c 'import json; d=json.load(open("/tmp/base.json")); assert d["source_kind"] == "raw-rtengine-linear" and max(d["width"], d["height"]) == 1600, d'
           sha256sum -c - <<< "$NEF_SHA  /tmp/写真/nikon.nef"

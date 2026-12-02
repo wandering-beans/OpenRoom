@@ -13,7 +13,7 @@ module.exports = async function testAiDenoise(page, url) {
         window.denoiseCalls.push({name, ...args});
         if (name === 'preview_ai_denoise') {
           if (window.holdTrial) await new Promise(resolve => { window.finishTrial = resolve; });
-          return {before:'before', after:'after', metrics:{tiles:1, denoise_ms:45, peak_rss_bytes:1024, swap_delta_bytes:0}};
+          return {before:'before', after:'after', metrics:{provider:'cpu', tiles:1, denoise_ms:45, peak_rss_bytes:1024, swap_delta_bytes:0}};
         }
         return name === 'accept_ai_denoise' ? 2 : null;
       }

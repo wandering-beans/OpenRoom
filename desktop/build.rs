@@ -1,11 +1,20 @@
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(ai_denoise)");
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    if matches!(
+        (os.as_str(), arch.as_str()),
+        ("macos", "aarch64") | ("windows" | "linux", "x86_64")
+    ) {
+        println!("cargo:rustc-cfg=ai_denoise");
+    }
     println!("cargo:rustc-check-cfg=cfg(desktop_rtengine)");
-    if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("windows" | "macos" | "linux")) {
+    if matches!(os.as_str(), "windows" | "macos" | "linux") {
         println!("cargo:rustc-cfg=desktop_rtengine");
     }
     println!("cargo:rerun-if-changed=native/Preview.swift");
-    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
-        let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+    if os == "macos" {
+        let arch = match arch.as_str() {
             "aarch64" => "arm64",
             "x86_64" => "x86_64",
             other => panic!("Unsupported macOS architecture: {other}"),
