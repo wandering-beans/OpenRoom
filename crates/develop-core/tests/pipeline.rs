@@ -70,11 +70,20 @@ fn film_looks_round_trip_and_follow_the_photo() {
     let mut images = vec![plain.clone()];
     for id in [
         "portra-400-v1",
+        "portra-400-v2",
         "pro-400h-v1",
+        "pro-400h-v2",
         "tri-x-400-v1",
+        "tri-x-400-v2",
+        "tri-x-400-v3",
         "velvia-50-v1",
+        "velvia-50-v2",
         "provia-100f-v1",
+        "provia-100f-v2",
         "ultramax-400-v1",
+        "ultramax-400-v2",
+        "gold-200-v1",
+        "gold-200-v2",
     ] {
         let settings = Settings {
             film_look: Some(serde_json::from_value(serde_json::json!(id)).unwrap()),
@@ -94,7 +103,7 @@ fn film_looks_round_trip_and_follow_the_photo() {
             }
         }
         assert!(!images.contains(&pixels));
-        if id == "tri-x-400-v1" {
+        if id.starts_with("tri-x-400-") {
             assert!(pixels.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
         }
         let recipe = settings.catalog_recipe().unwrap();

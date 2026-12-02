@@ -616,8 +616,12 @@ async function run() {
       await page.fill('#develop-exposure-value', '0.75');
       await page.locator('#develop-exposure-value').blur();
       if (!await page.locator('#sidebar').isVisible()) await page.click('#toggle-sidebar');
+      const curve = page.locator('.tone-curve');
+      await curve.click({ position: { x: 64, y: 96 } });
+      await page.waitForFunction(() => document.querySelectorAll('#curve-handles circle').length === 3);
+      const userCurve = await page.locator('#develop-curve-line').getAttribute('points');
       const buttons = page.locator('#film-looks button');
-      assert.equal(await buttons.count(), 7);
+      assert.equal(await buttons.count(), 8);
       const grain = page.locator('#develop-film_grain-value');
       assert.equal(await grain.isVisible(), false);
       for (const button of (await buttons.all()).slice(1)) {
@@ -626,6 +630,7 @@ async function run() {
         await page.waitForFunction(id => calls.some(call => call.command === 'save_develop'
           && call.args.settings.film_look === id && call.args.settings.exposure === 0.75), id);
         assert.equal(await button.getAttribute('aria-pressed'), 'true');
+        assert.equal(await page.locator('#develop-curve-line').getAttribute('points'), userCurve);
       }
       assert.equal(await grain.inputValue(), '35');
       const heading = page.locator('#film-looks > summary');
@@ -651,7 +656,7 @@ async function run() {
       assert.equal(await grain.inputValue(), '0');
       await page.click('#module-library');
       await page.click('#module-develop');
-      await page.waitForFunction(() => document.querySelector('[data-film-look="ultramax-400-v1"]').getAttribute('aria-pressed') === 'true');
+      await page.waitForFunction(() => document.querySelector('[data-film-look="gold-200-v2"]').getAttribute('aria-pressed') === 'true');
       assert.deepEqual(failures, []);
       return;
     }

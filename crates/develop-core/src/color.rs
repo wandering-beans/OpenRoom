@@ -84,6 +84,7 @@ impl ColorTransform {
                 ((output - haze * 0.025) / (1. - haze * 0.15)).max(0.)
             })
             .collect();
+        let film_points: [_; 4] = std::array::from_fn(|i| settings.film_look.and_then(|look| look.curve_points(i)));
         let srgb_profile = moxcms::ColorProfile::new_srgb();
         let wide_profile = moxcms::ColorProfile::new_pro_photo_rgb();
         let active_grades = settings.grading.map(|[_, s, l]| s != 0. || l != 0.);
@@ -97,18 +98,30 @@ impl ColorTransform {
             has_tone,
             has_curves: std::array::from_fn(|channel| {
                 let points = &settings.point_curves[channel];
-                if points.is_empty() {
+                if film_points[channel].is_some() {
+                    true
+                } else if points.is_empty() {
                     settings.curves[channel] != [0., 0.25, 0.5, 0.75, 1.]
                 } else {
                     points.iter().any(|p| p[0] != p[1])
                 }
             }),
             curve_tables: std::array::from_fn(|channel| {
-                if settings.point_curves[channel].is_empty() {
+                let points = &settings.point_curves[channel];
+                if film_points[channel].is_none() && points.is_empty() {
                     return Vec::new();
                 }
-                let curve = crate::curve::PointCurve::new(&settings.point_curves[channel]);
-                (0..=4096).map(|i| curve.sample(i as f32 / 4096.)).collect()
+                let user_curve = (!points.is_empty()).then(|| crate::curve::PointCurve::new(points));
+                let film_curve = film_points[channel].as_ref().map(|p| crate::curve::PointCurve::new(p));
+                (0..=4096).map(|i| {
+                    let input = i as f32 / 4096.;
+                    let value = film_curve.as_ref().map_or(input, |c| c.sample(input));
+                    match &user_curve {
+                        Some(c) => c.sample(value),
+                        None if settings.curves[channel] == [0., 0.25, 0.5, 0.75, 1.] => value,
+                        None => curve(value, &settings.curves[channel]),
+                    }
+                }).collect()
             }),
             curve_to_wide: srgb_profile
                 .transform_matrix(&wide_profile)

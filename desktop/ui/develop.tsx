@@ -217,7 +217,8 @@ export function createDevelop({
     // MCP completion and native close guards must observe the committed controls.
     flushSync(() => { for (const control of controls.values()) control.sync(); });
     for (const button of $('film-looks').querySelectorAll<HTMLButtonElement>('button[data-film-look]')) {
-      button.setAttribute('aria-pressed', String(button.dataset.filmLook === (settings.film_look ?? '')));
+      const family = (id: string) => id.replace(/-v\d+$/, '');
+      button.setAttribute('aria-pressed', String(family(button.dataset.filmLook ?? '') === family(settings.film_look ?? '')));
     }
     $('develop-film').hidden = !settings.film_look;
     $('film-grain-override').hidden = !settings.film_look || settings.grain === 0;
@@ -787,7 +788,7 @@ export function createDevelop({
   $('film-looks').onclick = event => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-film-look]');
     if (!button || !settings) return;
-    const id = (button.dataset.filmLook || null) as Settings['film_look'];
+    const id = (button.dataset.filmLook || null) as keyof typeof filmLooks | null;
     if ((settings.film_look ?? null) === id) return;
     edit(s => {
       s.film_look = id;
