@@ -1,10 +1,10 @@
 {
-  "version": "0.7.27",
-  "notes": "レンズ補正データの更新だけで、保存済みのRAWプレビューを起動時にすべて作り直す問題を修正しました。新しい補正は写真を表示するときに反映します。未生成のプレビューや、中断した読み込みは引き続き起動時に処理します。",
+  "version": "0.7.28",
+  "notes": "RAW写真を切り替えたときに、デコード済みのプレビューを再利用します。100%表示では画面に見える範囲を先に描画し、写真全体を現像したときと色が一致するようにしました。\n\nWindowsとUbuntuでは、ベイヤー配列のRAW写真にAIノイズ除去をかけるとき、対応するGPUを優先します。GPUを使えない場合はCPUで処理します。\n\nフィルムシミュレーションの色と階調を調整しました。以前のバージョンで保存した写真には、従来の設定を適用します。",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.27/OpenRoom-0.7.27-windows-x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbXZQd0l5MGxYSm91L3RRb3BvcVRGMWR4eTFXNXBRWFNRN0s5OTltbmtaMGo0bXYvZjhlM3QvY2lNaUdFeXpQZUZNYTQrMTFIRUlEb2hxYjB2cFA0SkFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTg1OTI3CWZpbGU6T3BlblJvb20tMC43LjI3LXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4yNwpjYTFhQkNvdHc4QWp3ZkNEaXNBWVp3TGZvNGtpWldPRmYyQjQvV0Zla0gwN2IrellHOU5rVFRwVERqTklZbDBlbDlpWlMzYkdlRGdHRGs4L25VZG5BZz09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.28/OpenRoom-0.7.28-windows-x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbWw4VFE5YjIxZlhBNlZ5RUR1Qkh1aEZsaGFGSm1pOGhMbmNXS21WeDQ5OVZCSGZmMjB2ZnJEZzdWdm1VMUsrM0ZFUEVjNzR0OC9FRXJwU2xOc0ltcUFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjE4MTA2CWZpbGU6T3BlblJvb20tMC43LjI4LXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4yOApwY3ZqU3RjN2xQZm41MncvZlVQTWpyYkZuNHpXTXZ0Wm51RWtXTEhpdFNHdWQ5SVNaM0UyN1ZOdlAyLzRzUXh4VFlXQitGQWdyeDlFYzAxc1lMRlVBQT09Cg=="
     }
   }
 }
