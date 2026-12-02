@@ -3,7 +3,14 @@ use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
+const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ae-preview"));
+pub(super) static HELPER_NAME: LazyLock<String> = LazyLock::new(|| {
+    let mut hash = DefaultHasher::new();
+    HELPER.hash(&mut hash);
+    format!("renderer-{:x}", hash.finish())
+});
 #[derive(Clone)]
 pub struct Renderer {
     path: PathBuf,
@@ -11,10 +18,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn new(cache: &Path) -> anyhow::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
-        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/ae-preview"));
-        let mut hash = DefaultHasher::new();
-        bytes.hash(&mut hash);
-        let path = cache.join(format!("renderer-{:x}", hash.finish()));
+        let path = cache.join(HELPER_NAME.as_str());
         if path.exists() {
             anyhow::ensure!(
                 std::fs::symlink_metadata(&path)?.is_file(),
@@ -22,10 +26,10 @@ impl Renderer {
             );
         }
         // A supplied catalog may contain working files; execute only our bundled helper.
-        if std::fs::read(&path).ok().as_deref() != Some(bytes) {
+        if std::fs::read(&path).ok().as_deref() != Some(HELPER) {
             use std::io::Write;
             let mut temporary = tempfile::NamedTempFile::new_in(cache)?;
-            temporary.write_all(bytes)?;
+            temporary.write_all(HELPER)?;
             temporary
                 .as_file()
                 .set_permissions(std::fs::Permissions::from_mode(0o755))?;

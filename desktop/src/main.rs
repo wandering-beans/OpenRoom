@@ -299,11 +299,6 @@ fn source(catalog: &Catalog, id: i64) -> anyhow::Result<PathBuf> {
         anyhow::anyhow!("原本を読み込めません。NAS接続と保存先を確認してください。\n{error:#}")
     })
 }
-fn prune(cache: &Path) {
-    if let Err(error) = library_previews::clear_work_space(cache) {
-        eprintln!("Could not clear abandoned development files: {error:#}");
-    }
-}
 struct RenderRequest {
     source: PathBuf,
     image: PathBuf,
@@ -413,6 +408,9 @@ async fn preview(
     if ![384, 1600].contains(&size) {
         return Err("Invalid preview size".into());
     }
+    let version = large.then(|| {
+        state.preview_version.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+    });
     let request = preview_inner(&state, id, large, bound);
     tokio::pin!(request);
     let notification = state.library.subscribe(id, size);
@@ -458,24 +456,20 @@ async fn preview(
         }
     };
     // Source validation must never delay showing an already saved library image.
-    if large && let Ok(permit) = state.previews.clone().try_acquire_owned() {
+    if let Some(version) = version {
         let copied = (*state).clone();
-        let version = copied.preview_version.load(Ordering::SeqCst);
-        tauri::async_runtime::spawn_blocking(move || {
-            let _permit = permit;
-            let updated = (|| -> anyhow::Result<bool> {
-                let catalog = Catalog::open(&copied.db)?;
-                if !catalog.refresh_preview_source(id)? {
-                    return Ok(false);
-                }
-                copied.library.generate(
-                    &copied,
-                    id,
-                    &|| copied.preview_version.load(Ordering::SeqCst) != version,
-                    true,
-                )
-            })();
-            if matches!(updated, Ok(true)) {
+        tauri::async_runtime::spawn(async move {
+            let Ok(permit) = copied.previews.clone().acquire_owned().await else { return };
+            if copied.preview_version.load(Ordering::SeqCst) != version {
+                return;
+            }
+            let updated = tauri::async_runtime::spawn_blocking(move || {
+                let _permit = permit;
+                copied.library.refresh_viewed(&copied, id, &|| {
+                    copied.preview_version.load(Ordering::SeqCst) != version
+                })
+            }).await;
+            if matches!(updated, Ok(Ok(true))) {
                 let _ = app.emit("library-preview-updated", id);
             }
         });
@@ -491,9 +485,6 @@ async fn preview_inner(
     let size = if large { bound.unwrap_or(1600) } else { 384 };
     if ![384, 1600].contains(&size) {
         return Err("Invalid preview size".into());
-    }
-    if large {
-        state.preview_version.fetch_add(1, Ordering::SeqCst);
     }
     let copied = state.clone();
     let hit = work(move || copied.library.lookup(&Catalog::open(&copied.db)?, id, size)).await?;
@@ -588,7 +579,6 @@ fn initialize_workspace(app: &tauri::AppHandle, data: PathBuf) -> anyhow::Result
     std::fs::create_dir_all(&cache)?;
     let renderer = Renderer::new(&cache)?;
     app.asset_protocol_scope().allow_directory(&library.directory,true)?;
-    prune(&cache);
     let develop = develop::DevelopState::new()?;
     app.manage(mcp::McpState::new(data.clone()));
     app.manage(catalogs::CatalogSelection { data, temporary });
@@ -789,6 +779,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("desktop app failed")
         .run(|app, event| {
+            #[cfg(windows)]
+            if matches!(event, tauri::RunEvent::Ready) {
+                updates::clean_installed_update(app);
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 if let Some(state) = app.try_state::<mcp::McpState>() { state.shutdown(); }
                 if let Some(state) = app.try_state::<develop::DevelopState>() { state.shutdown(); }
@@ -816,15 +810,18 @@ mod tests {
                 .set_len(300_000_000)
                 .unwrap();
         }
-        let renderer = dir.path().join("renderer-bundled");
-        std::fs::write(&renderer, b"renderer").unwrap();
+        Renderer::new(dir.path()).unwrap();
+        let old_renderer = dir.path().join("renderer-obsolete");
+        std::fs::write(&old_renderer, b"old renderer").unwrap();
         let abandoned = dir.path().join("develop-prefetch-abandoned");
         std::fs::create_dir(&abandoned).unwrap();
         std::fs::write(abandoned.join("base.tif"), b"abandoned decode").unwrap();
-        prune(dir.path());
+        library_previews::clear_work_space(dir.path()).unwrap();
         assert!(!abandoned.exists());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-        assert_eq!(std::fs::read(renderer).unwrap(), b"renderer");
+        assert!(!old_renderer.exists());
+        let remaining: Vec<_> = std::fs::read_dir(dir.path()).unwrap()
+            .map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(remaining, Renderer::helper_name().into_iter().collect::<Vec<_>>());
     }
     #[test]
     #[ignore = "requires AE_FORMAT_ASSETS or AE_RAW_ASSETS"]

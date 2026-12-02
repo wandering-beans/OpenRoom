@@ -8,6 +8,23 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
 
+#[cfg(any(windows, test))]
+mod windows_cleanup;
+#[cfg(windows)]
+pub fn clean_installed_update(app: &tauri::AppHandle) {
+    if std::env::current_exe().is_ok_and(|path| installed_application(&path, "windows-x86_64")) {
+        let package = app.package_info().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let temp = std::env::temp_dir();
+            // NSIS can restart the new app just before it releases its own executable.
+            for delay in [0, 1, 2, 4, 8] {
+                std::thread::sleep(Duration::from_secs(delay));
+                if !windows_cleanup::remove_installers(&temp, &package) { break }
+            }
+        });
+    }
+}
+
 #[derive(Default)]
 pub struct UpdateState {
     pending: Mutex<Option<Update>>,

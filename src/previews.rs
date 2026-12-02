@@ -17,6 +17,14 @@ impl Catalog {
             }))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn clear_verified_preview_error(&self, id: i64, record: &PreviewRecord) -> Result<()> {
+        self.conn.execute(
+            "UPDATE library_previews SET error=NULL WHERE item_id=? AND stamp=? AND data=? AND error=?",
+            params![id, record.stamp, record.data, record.error],
+        )?;
+        Ok(())
+    }
+
     pub fn preview_update(&self, id: i64) -> Result<Option<(i64, bool)>> {
         Ok(self
             .conn
@@ -163,18 +171,18 @@ impl Catalog {
     }
 
     /// Select startup work from catalog records only, without opening originals or preview files.
-    /// Completed RAW previews are refreshed on demand when only the renderer changes.
+    /// Completed previews are refreshed on demand when only the renderer changes.
     pub fn pending_library_preview_items(
         &self,
         root_id: Option<i64>,
         version: &str,
-        render_version: &str,
+        _render_version: &str,
     ) -> Result<Vec<i64>> {
         let raw_extensions = serde_json::to_string(crate::RAW_EXTENSIONS)?;
         Ok(self.conn.prepare(
             "WITH recorded AS (
                 SELECT i.id,i.extension,i.path,i.size,i.modified,i.identity,r.path AS root_path,
-                    COALESCE(d.revision,0) AS revision,d.item_id AS edited,
+                    COALESCE(d.revision,0) AS revision,
                     p.error,
                     CASE WHEN json_valid(p.stamp) THEN p.stamp END AS stamp,
                     CASE WHEN json_valid(p.data) THEN p.data END AS data
@@ -190,19 +198,20 @@ impl Catalog {
                 OR json_extract(stamp,'$[2]') IS NOT size
                 OR json_extract(stamp,'$[3]') IS NOT modified
                 OR json_extract(stamp,'$[4]') IS NOT identity
-                OR json_extract(stamp,'$[5]') IS NOT revision
+                OR (json_extract(stamp,'$[5]') IS NOT revision AND NOT EXISTS (
+                    SELECT 1 FROM develop_preview_updates u
+                    WHERE u.item_id=recorded.id AND u.revision=recorded.revision AND u.ready=0
+                ))
                 OR json_extract(data,'$.version') IS NOT ?2
                 OR COALESCE(json_extract(data,'$.extension'),'') NOT IN ('avif','jpg')
                 OR COALESCE(json_extract(data,'$.large_bytes'),0)<=0
                 OR COALESCE(json_extract(data,'$.thumbnail_bytes'),0)<=0
-                OR CASE WHEN extension IN (SELECT value FROM json_each(?4)) THEN
-                    COALESCE(json_extract(data,'$.raw_developed'),0)=0
+                OR (extension IN (SELECT value FROM json_each(?3))
+                    AND COALESCE(json_extract(data,'$.raw_developed'),0)=0
                     AND COALESCE(json_extract(data,'$.camera_fallback'),0)=0
-                   WHEN edited IS NOT NULL THEN
-                    json_extract(data,'$.render_version') IS NOT ?3
-                   ELSE 0 END
+                )
             ORDER BY id"
-        )?.query_map(params![root_id,version,render_version,raw_extensions], |row| row.get(0))?
+        )?.query_map(params![root_id,version,raw_extensions], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 }
@@ -256,6 +265,8 @@ mod tests {
         catalog.conn.execute("UPDATE library_previews SET stamp='broken JSON' WHERE item_id=6", []).unwrap();
         catalog.conn.execute("UPDATE library_previews SET data=json_set(data,'$.large_bytes',0) WHERE item_id=7", []).unwrap();
         catalog.conn.execute("UPDATE items SET rating=5,flag=1 WHERE id=8", []).unwrap();
+        assert_eq!(pending(&catalog), vec![1,2,3,5,6,7], "editing retains its saved preview until selection changes");
+        catalog.release_preview_updates(0).unwrap();
         assert_eq!(pending(&catalog), vec![1,2,3,4,5,6,7]);
         catalog.conn.execute("UPDATE items SET missing=1 WHERE id=1", []).unwrap();
         assert_eq!(pending(&catalog), vec![2,3,4,5,6,7]);
@@ -263,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_defers_raw_renderer_changes_but_still_recovers_incomplete_previews() {
+    fn startup_defers_renderer_changes_but_still_recovers_incomplete_previews() {
         let dir = tempfile::tempdir().unwrap();
         let mut catalog = Catalog::open(dir.path().join("catalog.db")).unwrap();
         let root = catalog.add_root(dir.path()).unwrap();
@@ -278,11 +289,11 @@ mod tests {
         }
         assert!(pending(&catalog).is_empty());
         catalog.conn.execute("UPDATE library_previews SET data=json_set(data,'$.render_version','old')", []).unwrap();
-        assert_eq!(pending(&catalog), vec![2], "a renderer update must not enqueue completed RAW photos");
+        assert!(pending(&catalog).is_empty(), "a renderer update must not enqueue completed RAW or edited JPEG photos");
         catalog.conn.execute("UPDATE library_previews SET data=json_set(data,'$.raw_developed',0,'$.camera_fallback',1) WHERE item_id=1", []).unwrap();
-        assert_eq!(pending(&catalog), vec![2], "supported camera fallbacks remain reusable");
+        assert!(pending(&catalog).is_empty(), "supported camera fallbacks remain reusable");
         catalog.conn.execute("UPDATE library_previews SET data=json_set(data,'$.camera_fallback',0) WHERE item_id=1", []).unwrap();
-        assert_eq!(pending(&catalog), vec![1,2]);
+        assert_eq!(pending(&catalog), vec![1]);
     }
 
     #[test]

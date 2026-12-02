@@ -19,6 +19,45 @@ fn macos_versions_compare_numerically_and_reject_invalid_metadata() {
     }
 }
 
+#[test]
+fn windows_cleanup_only_reclaims_completed_openroom_installers() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut context = tauri::test::mock_context::<tauri::test::MockRuntime, _>(tauri::test::noop_assets());
+    let package = context.package_info_mut();
+    package.name = "OpenRoom".into();
+    package.version = "0.7.10".parse().unwrap();
+    let installer = |app, version, suffix| {
+        let dir = temp.path().join(format!("{app}-{version}-updater-{suffix}"));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join(format!("{app}-{version}-installer.exe"));
+        std::fs::write(&file, b"installer").unwrap();
+        file
+    };
+    let older = installer("OpenRoom", "0.7.9", "abC123");
+    let current = installer("OpenRoom", "0.7.10", "dEf456");
+    let newer = installer("OpenRoom", "0.7.11", "Ghi789");
+    let other = installer("AnotherApp", "0.7.9", "JkL123");
+    let manual = installer("OpenRoom", "0.7.9", "downloads");
+    let keep = current.with_file_name("my-catalog.openroom");
+    std::fs::write(&keep, b"catalog").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(manual.parent().unwrap(), temp.path().join("OpenRoom-0.7.9-updater-XYZ123")).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let running = std::fs::OpenOptions::new().read(true).share_mode(0).open(&current).unwrap();
+        assert!(windows_cleanup::remove_installers(temp.path(), package));
+        assert!(current.exists());
+        drop(running);
+    }
+    for _ in 0..2 {
+        assert!(!windows_cleanup::remove_installers(temp.path(), package));
+        assert!(!older.parent().unwrap().exists() && !current.exists());
+        assert!(newer.is_file() && other.is_file() && manual.is_file());
+        assert_eq!(std::fs::read(&keep).unwrap(), b"catalog");
+    }
+}
+
 fn loopback_updater_config(config: &serde_json::Value) -> serde_json::Value {
     let mut updater = config["plugins"]["updater"].clone();
     assert_ne!(updater["dangerousInsecureTransportProtocol"], true);
@@ -225,10 +264,33 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
     let executable = temp.path().join("OpenRoom.AppImage");
     #[cfg(target_os = "macos")]
     let executable = bundle.join("Contents/MacOS/OpenRoom");
-    std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
-    std::fs::write(&executable, b"old application").unwrap();
+    #[cfg(target_os = "macos")]
+    if let Some(previous) = std::env::var_os("OPENROOM_PREVIOUS_MACOS_APP") {
+        assert!(std::process::Command::new("/usr/bin/ditto")
+            .arg(previous).arg(&bundle).status().unwrap().success());
+        assert!(executable.is_file());
+    }
+    if !executable.exists() {
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&executable, b"old application").unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(target_os = "macos")]
+    let obsolete = bundle.join("Contents/MacOS/obsolete-test-helper");
+    #[cfg(target_os = "macos")]
+    std::fs::write(&obsolete, b"old version only").unwrap();
     let catalog = temp.path().join("catalog.openroom");
     std::fs::write(&catalog, b"keep this catalog").unwrap();
+    let preview_dir = temp.path().join("catalog.openroom.previews/large");
+    std::fs::create_dir_all(&preview_dir).unwrap();
+    let preview = preview_dir.join("existing.jpg");
+    std::fs::write(&preview, b"cached preview").unwrap();
+    let original = temp.path().join("original.nef");
+    std::fs::write(&original, b"original photo").unwrap();
     let updater = app
         .updater_builder()
         .target(target)
@@ -245,9 +307,14 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
     validate_verified_package(&update, target, &bytes).unwrap();
     update.install(bytes).unwrap();
     #[cfg(target_os = "linux")]
-    assert_eq!(std::fs::read(&executable).unwrap().as_slice(), expected_bytes.as_slice());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::read(&executable).unwrap().as_slice(), expected_bytes.as_slice());
+        assert_eq!(std::fs::metadata(&executable).unwrap().permissions().mode() & 0o777, 0o755);
+    }
     #[cfg(target_os = "macos")]
     {
+        assert!(!obsolete.exists(), "an old bundle resource survived the update");
         assert!(
             std::process::Command::new("codesign")
                 .args(["--verify", "--deep", "--strict"])
@@ -267,6 +334,8 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
         );
     }
     assert_eq!(std::fs::read(catalog).unwrap(), b"keep this catalog");
+    assert_eq!(std::fs::read(preview).unwrap(), b"cached preview");
+    assert_eq!(std::fs::read(original).unwrap(), b"original photo");
     server.abort();
     let _ = server.await;
 }

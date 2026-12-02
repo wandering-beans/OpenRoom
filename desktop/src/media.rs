@@ -17,6 +17,12 @@ pub struct Renderer {
     native: macos::Renderer,
 }
 impl Renderer {
+    pub fn helper_name() -> Option<&'static std::ffi::OsStr> {
+        #[cfg(target_os = "macos")]
+        { Some(macos::HELPER_NAME.as_str().as_ref()) }
+        #[cfg(not(target_os = "macos"))]
+        { None }
+    }
     pub fn new(_cache: &Path) -> anyhow::Result<Self> {
         Ok(Self {
             #[cfg(target_os = "macos")]

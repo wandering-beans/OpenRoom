@@ -134,6 +134,15 @@ pub struct ColorBatch {
 }
 
 impl Images {
+    fn outdated(&self, raw: bool) -> bool {
+        if raw {
+            (!self.raw_developed && !self.camera_fallback)
+                || self.render_version != format!("{}-raw-library-v1", advanced_explorer_develop::RAW_RENDER_VERSION)
+        } else {
+            self.render_version != advanced_explorer_develop::RENDER_VERSION
+        }
+    }
+
     fn disk_stamp<'a>(&'a self, fallback: &'a str) -> &'a str {
         self.binding.as_ref().map_or(fallback, |binding| &binding.storage_stamp)
     }
@@ -153,11 +162,21 @@ struct Usage {
     reserved: u64,
 }
 
+impl Usage {
+    fn record(&mut self, path: &Path) -> Result<()> {
+        let bytes = allocated(path)?;
+        self.bytes -= self.files.insert(path.to_owned(), bytes).unwrap_or(0);
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
 pub struct Store {
     #[cfg(test)]
     counts: Mutex<HashMap<i64, WorkCounts>>,
     pub updates: crate::deferred_previews::Updates,
     pub directory: PathBuf,
+    session: std::fs::File,
     waiters: Mutex<HashMap<(i64, u32), Weak<tokio::sync::Notify>>>,
     pub batch: Arc<tokio::sync::Mutex<()>>,
     pub batch_generation: AtomicUsize,
@@ -188,6 +207,22 @@ pub fn directory(db: &Path) -> PathBuf {
     let mut name = db.file_name().unwrap_or_default().to_os_string();
     name.push(".previews");
     db.with_file_name(name)
+}
+
+fn cache_lock(directory: &Path, name: &str) -> Result<std::fs::File> {
+    ensure!(std::fs::symlink_metadata(directory)?.is_dir(), "Invalid preview directory");
+    let path = directory.join(name);
+    if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+        ensure!(metadata.is_file(), "Invalid preview lock file");
+    }
+    Ok(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?)
+}
+
+fn share(lock: &std::fs::File) -> Result<()> {
+    match lock.lock_shared() {
+        Err(error) if error.kind() != std::io::ErrorKind::Unsupported => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 fn allocated(path: &Path) -> Result<u64> {
@@ -259,6 +294,11 @@ fn database_bytes(db: &Path) -> Result<u64> {
 // (imports and prefetch entries), so runtime cleanup must never walk into them.
 fn working_files(cache: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
+    match std::fs::symlink_metadata(cache) {
+        Ok(metadata) => ensure!(metadata.is_dir(), "作業領域にシンボリックリンクは使えません。"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
+        Err(error) => return Err(error.into()),
+    }
     for entry in std::fs::read_dir(cache)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -290,9 +330,7 @@ fn reclaim_work_space(cache: &Path) -> Result<()> {
         }
     }
     for path in paths {
-        if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("renderer-"))
-            || retained.contains(&path)
-        {
+        if retained.contains(&path) {
             continue;
         }
         if path.extension().and_then(|value| value.to_str())
@@ -310,7 +348,7 @@ pub(crate) fn clear_work_space(cache: &Path) -> Result<()> {
     files(cache, &mut paths)?; // Validate the entire tree before deleting anything.
     for entry in std::fs::read_dir(cache)? {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with("renderer-") {
+        if Some(entry.file_name().as_os_str()) == crate::Renderer::helper_name() {
             continue;
         }
         if entry.file_type()?.is_dir() {
@@ -354,10 +392,18 @@ impl Store {
                 "作業領域にシンボリックリンクは使えません。"
             );
         }
+        let session = cache_lock(&directory, ".workspace.lock")?;
+        let exclusive = match session.try_lock() {
+            Ok(()) => Some(true),
+            Err(std::fs::TryLockError::WouldBlock) => Some(false),
+            Err(std::fs::TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Unsupported => None,
+            Err(error) => return Err(error.into()),
+        };
         let store = Self {
             #[cfg(test)]
             counts: Mutex::default(),
             directory,
+            session,
             waiters: Default::default(),
             batch: Default::default(),
             batch_generation: Default::default(),
@@ -373,12 +419,23 @@ impl Store {
             encoder_available,
             protected: Mutex::new(None),
         };
-        if db.is_file() {
-            let catalog = Catalog::open(db)?;
-            if let Err(err) = store.finish_trash_cleanup(&catalog, &working) {
-                eprintln!("Pending trash preview cleanup: {err:#}");
+        // Only the first session may remove abandoned job directories and obsolete helpers.
+        // On filesystems without advisory locks, retain the existing startup cleanup.
+        if exclusive != Some(false) {
+            if db.is_file() {
+                let catalog = Catalog::open(db)?;
+                if let Err(err) = store.finish_trash_cleanup(&catalog, &working) {
+                    eprintln!("Pending trash preview cleanup: {err:#}");
+                }
+            }
+            if working.is_dir() && let Err(error) = clear_work_space(&working) {
+                eprintln!("Could not clear abandoned development files: {error:#}");
             }
         }
+        if exclusive == Some(true) {
+            store.session.unlock()?;
+        }
+        share(&store.session)?;
         Ok(store)
     }
 
@@ -484,7 +541,9 @@ impl Store {
             return Ok(None);
         }
         if let Some(revision) = revision {
-            if images.camera_fallback || catalog.develop_recipe(id)?.1 != revision {
+            if images.camera_fallback || catalog.develop_recipe(id)?.1 != revision
+                || images.outdated(catalog.is_raw_photo(id)?)
+            {
                 return Ok(None);
             }
             let source = catalog.source_path(id)?;
@@ -492,10 +551,8 @@ impl Store {
                 return Ok(None);
             }
         }
-        // Keep old RAW previews usable offline, but update their tone before online display.
-        let raw_version = format!("{}-raw-library-v1", advanced_explorer_develop::RAW_RENDER_VERSION);
-        if (images.render_version != raw_version
-            || (!images.raw_developed && !images.camera_fallback))
+        // A completed library image can be displayed while the selected photo is refreshed.
+        if !images.raw_developed && !images.camera_fallback
             && catalog.is_raw_photo(id)?
             && catalog.source_path(id).is_ok()
         {
@@ -567,13 +624,44 @@ impl Store {
         Ok(())
     }
 
-    fn reserve(&self, state: &AppState, usage: &mut Usage, bytes: u64, evict: bool) -> Result<()> {
-        let other = database_bytes(&state.db)?;
-        let limit = IMAGE_LIMIT.min(TOTAL_LIMIT.saturating_sub(other));
-        if usage.bytes + bytes <= limit {
-            return Ok(());
+    fn reclaim_orphans(&self, catalog: &Catalog, usage: &mut Usage) -> Result<()> {
+        // Keep unfamiliar records intact. They may refer to images written by another version.
+        let Ok(retained) = self.referenced_images(catalog) else { return Ok(()) };
+        let protected = self.protected.lock().unwrap().clone();
+        let mut paths = Vec::new();
+        for folder in ["large", "thumbnails"] {
+            files(&self.directory.join(folder), &mut paths)?;
         }
-        if evict {
+        for path in paths {
+            if retained.contains(&path) || protected.as_ref() == Some(&path) { continue }
+            let Some(key) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if key.len() != 16 || !key.bytes().all(|b| b.is_ascii_hexdigit())
+                || path.parent().and_then(Path::file_name).is_none_or(|shard| shard != &key[..2])
+                || !matches!(path.extension().and_then(|s| s.to_str()), Some("avif" | "jpg"))
+            {
+                continue;
+            }
+            // Older releases publish without the lock. Leave their newest files alone.
+            if std::fs::metadata(&path)?.modified()?.elapsed().unwrap_or_default().as_secs() >= 60
+                && let Err(error) = Self::remove(usage, &path)
+            {
+                eprintln!("Could not remove unreferenced preview: {error:#}");
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve(&self, state: &AppState, usage: &mut Usage, bytes: u64, evict: bool) -> Result<std::fs::File> {
+        let limit = IMAGE_LIMIT.min(TOTAL_LIMIT.saturating_sub(database_bytes(&state.db)?));
+        let lock = cache_lock(&self.directory, ".publication.lock")?;
+        if usage.bytes + bytes > limit && usage.reserved == 0 && lock.try_lock().is_ok() {
+            self.reclaim_orphans(&Catalog::open(&state.db)?, usage)?;
+            lock.unlock()?;
+        }
+        // Hold a shared lock until publication or rollback completes. Volumes without
+        // advisory locks can still store images and never undertake exclusive reclamation.
+        share(&lock)?;
+        if usage.bytes + bytes > limit && evict {
             let mut candidates: Vec<_> = usage
                 .files
                 .keys()
@@ -603,7 +691,7 @@ impl Store {
                 "プレビューの保存容量が上限に達しました。カタログを分けて取り込んでください。"
             )
         );
-        Ok(())
+        Ok(lock)
     }
 
     pub(crate) fn discard_work_directory(&self, path: &Path) {
@@ -733,20 +821,14 @@ impl Store {
         }).map_err(|err| anyhow::anyhow!("プレビューを削除できませんでした。次回このカタログを開くときに再試行します。{err:#}"))
     }
 
-    fn clean_removed_previews(
-        &self,
-        cache: &Path,
-        catalog: &Catalog,
-        usage: &mut Usage,
-    ) -> Result<()> {
-        ensure!(!std::fs::symlink_metadata(&self.directory)?.file_type().is_symlink(),
-            "プレビュー保存先にシンボリックリンクは使えません。");
+    fn referenced_images(&self, catalog: &Catalog) -> Result<std::collections::HashSet<PathBuf>> {
         let mut retained = std::collections::HashSet::new();
         for record in catalog.library_preview_records()? {
             if let Some(data) = record.data {
                 let images: Images = serde_json::from_str(&data)?;
                 ensure!(
-                    ["avif", "jpg"].contains(&images.extension.as_str()),
+                    (images.version == VERSION || images.version.is_empty())
+                        && ["avif", "jpg"].contains(&images.extension.as_str()),
                     "Invalid preview format"
                 );
                 for bound in [384, 1600] {
@@ -759,12 +841,26 @@ impl Store {
                 }
             }
         }
+        Ok(retained)
+    }
+
+    fn clean_removed_previews(
+        &self,
+        cache: &Path,
+        catalog: &Catalog,
+        usage: &mut Usage,
+    ) -> Result<()> {
+        ensure!(!std::fs::symlink_metadata(&self.directory)?.file_type().is_symlink(),
+            "プレビュー保存先にシンボリックリンクは使えません。");
+        let retained = self.referenced_images(catalog)?;
         let mut paths = Vec::new();
         for folder in ["thumbnails", "large"] {
             files(&self.directory.join(folder), &mut paths)?;
         }
-        // Legacy working files have no photo ownership index; clear this disposable cache too.
-        files(cache, &mut paths)?;
+        // Shared outputs have no photo index. Private job directories and renderers may still be in use.
+        paths.extend(working_files(cache)?.into_iter().filter(|path| {
+            !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("renderer-"))
+        }));
         for path in paths.into_iter().filter(|path| !retained.contains(path)) {
             Self::remove(usage, &path)?;
         }
@@ -830,6 +926,19 @@ impl Store {
 
     pub fn generate_explicit(&self, state: &AppState, id: i64) -> Result<bool> {
         self.generate_inner(state, &Catalog::open(&state.db)?, id, &|| false, true, false, 2)
+    }
+
+    pub fn refresh_viewed(
+        &self,
+        state: &AppState,
+        id: i64,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool> {
+        let catalog = Catalog::open(&state.db)?;
+        if cancelled() || (!catalog.refresh_preview_source(id)? && !self.outdated_development(&catalog, id)?) {
+            return Ok(false);
+        }
+        self.generate_inner(state, &catalog, id, cancelled, true, true, 1)
     }
 
     pub fn generate_visible(&self, state: &AppState, id: i64, large: bool) -> Result<bool> {
@@ -914,8 +1023,9 @@ impl Store {
                 || (deferred.is_some()
                     && self.updates.generation.load(Ordering::SeqCst) != generation)
         };
+        let recorded = catalog.library_preview(id)?;
         let mut outdated = self.outdated_development(catalog, id)?
-            || catalog.library_preview(id)?.is_some_and(|record| {
+            || recorded.as_ref().is_some_and(|record| {
                 catalog
                     .preview_stamp(id)
                     .is_ok_and(|stamp| stamp != record.stamp)
@@ -925,6 +1035,9 @@ impl Store {
         }
         let large = self.lookup_stored(catalog, id, 1600)?;
         if !outdated && large.is_some() && self.lookup_stored(catalog, id, 384)?.is_some() {
+            if let Some(record) = recorded.filter(|record| record.error.is_some()) {
+                catalog.clear_verified_preview_error(id, &record)?;
+            }
             return Ok(false);
         }
         if large.is_none() {
@@ -988,15 +1101,13 @@ impl Store {
         {
             reclaim_work_space(&state.cache)?;
         }
-        self.reserve(state, &mut usage, required, evict)?;
+        let _publication = self.reserve(state, &mut usage, required, evict)?;
         usage.reserved += IMPORT_RESERVE;
         drop(usage);
         let _reservation = Reservation { store: self, id };
+        let temporary = tempfile::Builder::new().prefix("import-").tempdir_in(&state.cache)?;
         let mut written = Vec::new();
         let result = (|| -> Result<()> {
-            let temporary = tempfile::Builder::new()
-                .prefix("import-")
-                .tempdir_in(&state.cache)?;
             let request = if stored.is_none() {
                 Some(crate::prepare_render(
                     state.db.clone(),
@@ -1165,14 +1276,20 @@ impl Store {
                 let _publish = advanced_explorer_develop::timing::start("publish");
                 let file = temporary.path().join(format!("{bound}.{extension}"));
                 std::fs::write(&file, bytes)?;
+                // A large-image repair can replace a still-valid thumbnail at the same path.
+                let backup = if target.try_exists()? {
+                    ensure!(std::fs::symlink_metadata(&target)?.is_file(), "Invalid preview file");
+                    let backup = temporary.path().join(format!("previous-{bound}"));
+                    if std::fs::hard_link(&target, &backup).is_err() {
+                        std::fs::copy(&target, &backup)?;
+                    }
+                    Some(backup)
+                } else {
+                    None
+                };
                 std::fs::rename(&file, &target)?;
-                written.push(target.clone());
-                if let Some(size) = usage.files.remove(&target) {
-                    usage.bytes -= size;
-                }
-                let size = allocated(&target)?;
-                usage.bytes += size;
-                usage.files.insert(target.clone(), size);
+                written.push((target.clone(), backup));
+                usage.record(&target)?;
                 if bound == 384 {
                     images.thumbnail_bytes = std::fs::metadata(&target)?.len();
                 } else {
@@ -1231,23 +1348,31 @@ impl Store {
                     || images.render_version != render_version)
             {
                 for bound in [384, 1600] {
-                    Self::remove(
+                    if let Err(error) = Self::remove(
                         &mut usage,
                         &self.path(images.disk_stamp(&old.stamp), &images.extension, bound, &images.render_version),
-                    )?;
+                    ) {
+                        // The catalog already points at the new pair. Retry during reclamation.
+                        eprintln!("Could not remove superseded preview: {error:#}");
+                    }
                 }
             }
             Ok(())
         })();
         if let Err(error) = &result {
             let mut usage = self.usage.lock().unwrap();
-            if old.as_ref().is_none_or(|record| record.stamp == stamp) {
+            if old.as_ref().is_none_or(|record| record.stamp == stamp && (record.data.is_none() || !cancelled())) {
                 let retained = old.as_ref().and_then(|record| record.data.as_deref());
                 let _ =
                     catalog.save_library_preview(id, &stamp, retained, Some(&error.to_string()));
             }
-            for path in written {
-                let _ = Self::remove(&mut usage, &path);
+            for (path, backup) in written {
+                if let Some(backup) = backup {
+                    std::fs::rename(backup, &path)?;
+                    usage.record(&path)?;
+                } else {
+                    Self::remove(&mut usage, &path)?;
+                }
             }
         }
         result.map(|_| true)
@@ -1258,19 +1383,11 @@ impl Store {
         if !raw && catalog.develop_recipe(id)?.0.is_none() {
             return Ok(false);
         }
-        let expected = if raw {
-            format!("{}-raw-library-v1", advanced_explorer_develop::RAW_RENDER_VERSION)
-        } else {
-            advanced_explorer_develop::RENDER_VERSION.into()
-        };
         Ok(catalog
             .library_preview(id)?
             .and_then(|record| record.data)
             .and_then(|data| serde_json::from_str::<Images>(&data).ok())
-            .is_some_and(|images| {
-                images.render_version != expected
-                    || (raw && !images.raw_developed && !images.camera_fallback)
-            }))
+            .is_some_and(|images| images.outdated(raw)))
     }
 
 }
@@ -1501,8 +1618,14 @@ mod tests {
         assert_eq!((second.total, second.ready, second.generated), (0, 0, 0));
         let mut catalog = Catalog::open(&state.db).unwrap();
         let id = catalog.preview_items(None, 0).unwrap()[0];
+        let good = catalog.library_preview(id).unwrap().unwrap();
+        catalog.save_library_preview(id, &good.stamp, good.data.as_deref(), Some("interrupted repair")).unwrap();
+        let verified = prepare_pending(&state, |_| {}).unwrap();
+        assert_eq!((verified.total, verified.generated, verified.failed), (1, 0, 0));
+        assert_eq!(prepare_pending(&state, |_| {}).unwrap().total, 0);
         let settings = advanced_explorer_develop::Settings { exposure: 1., ..Default::default() };
         catalog.save_develop_recipe(id, &settings.catalog_recipe().unwrap(), 0).unwrap();
+        assert_eq!(prepare_pending(&state, |_| {}).unwrap().total, 0);
         catalog.release_preview_updates(0).unwrap();
         let changed = prepare_pending(&state, |_| {}).unwrap();
         assert_eq!((changed.total, changed.generated, changed.failed), (1, 1, 0));
@@ -1724,6 +1847,9 @@ mod tests {
         }).collect();
         let working = state.cache.join("old-development.png");
         std::fs::write(&working, b"disposable").unwrap();
+        let trial = tempfile::Builder::new().prefix("ai-denoise-").tempdir_in(&state.cache).unwrap();
+        let candidate = trial.path().join("candidate.tif");
+        std::fs::write(&candidate, b"trial for another photo").unwrap();
         let orphan = state.library.directory.join("large/obsolete.jpg");
         std::fs::write(&orphan, b"old preview").unwrap();
         let originals: Vec<_> = std::fs::read_dir(&root).unwrap().map(|entry| {
@@ -1736,8 +1862,12 @@ mod tests {
         assert!(catalog.detail(ids[0]).is_err());
         assert!(!orphan.exists() && !working.exists());
         let mut paths = Vec::new();
-        files(&state.library.directory, &mut paths).unwrap();
+        for folder in ["thumbnails", "large"] {
+            files(&state.library.directory.join(folder), &mut paths).unwrap();
+        }
         assert_eq!(paths.len(), 2);
+        assert_eq!(std::fs::read(candidate).unwrap(), b"trial for another photo");
+        state.renderer.render(&offline.join("portrait.jpg"), &offline.with_extension("png"), 384, &|| false).unwrap();
         for (path, bytes) in retained {
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
@@ -1747,7 +1877,9 @@ mod tests {
         let root_id = catalog.roots().unwrap()[0].id;
         state.library.remove_catalog_items(&state, &advanced_explorer::removal::Removal::Folder { root_id, path: String::new() }).unwrap();
         paths.clear();
-        files(&state.library.directory, &mut paths).unwrap();
+        for folder in ["thumbnails", "large"] {
+            files(&state.library.directory.join(folder), &mut paths).unwrap();
+        }
         assert!(paths.is_empty());
         assert_eq!(state.library.usage.lock().unwrap().bytes, 0);
     }
@@ -1848,11 +1980,31 @@ mod tests {
                 .is_err()
         );
         assert!(preview.exists());
-        Store::new(&state.db).unwrap();
+        let db = state.db.clone();
+        drop(state);
+        Store::new(&db).unwrap();
         assert!(!preview.exists());
         catalog
             .finish_trash_cleanup(|_| panic!("cleanup repeated after success"))
             .unwrap();
+    }
+
+    #[test]
+    fn opening_another_catalog_session_preserves_live_work_until_the_next_cold_start() {
+        let (_dir, state, _) = fixture();
+        let db = state.db.clone();
+        let active = state.cache.join("develop-prefetch-running");
+        std::fs::create_dir(&active).unwrap();
+        let base = active.join("base.tif");
+        std::fs::write(&base, b"active decode").unwrap();
+        let other = Store::new(&db).unwrap();
+        assert_eq!(std::fs::read(&base).unwrap(), b"active decode");
+        drop(state);
+        let third = Store::new(&db).unwrap();
+        assert!(base.is_file());
+        drop((other, third));
+        Store::new(&db).unwrap();
+        assert!(!active.exists());
     }
 
     #[cfg(unix)]
@@ -2008,7 +2160,9 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_none());
+            assert_eq!(state.library.lookup(&catalog, id, 1600).unwrap().is_some(), raw_developed);
+            assert_eq!(state.library.early_preview(&catalog, id, false).unwrap().is_some(), raw_developed);
+            assert!(state.library.lookup_recipe(&catalog, id, 1600, Some(0)).unwrap().is_none());
             let offline = dir.path().join("offline");
             std::fs::rename(&root, &offline).unwrap();
             assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_some());
@@ -2017,7 +2171,8 @@ mod tests {
             if raw_developed {
                 assert_eq!(prepare_pending(&state, |_| {}).unwrap().total, 0);
             }
-            assert!(state.library.generate_visible(&state, id, true).unwrap());
+            assert!(state.library.refresh_viewed(&state, id, &|| false).unwrap());
+            assert!(!state.library.refresh_viewed(&state, id, &|| false).unwrap());
             assert!(!state.library.outdated_development(&catalog, id).unwrap());
         }
         assert_eq!(catalog.develop_recipe(id).unwrap(), (None, 0));
@@ -2264,6 +2419,8 @@ mod tests {
             .unwrap();
         let preview = state.library.lookup(&catalog, id, 1600).unwrap().unwrap();
         let bytes = std::fs::read(&preview.path).unwrap();
+        assert!(!catalog.pending_library_preview_items(None, VERSION, advanced_explorer_develop::RENDER_VERSION).unwrap().contains(&id));
+        assert!(state.library.lookup_recipe(&catalog, id, 1600, Some(1)).unwrap().is_none());
         let offline = dir.path().join("offline");
         std::fs::rename(&root, &offline).unwrap();
         assert!(
@@ -2288,12 +2445,9 @@ mod tests {
         );
         assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_some());
         assert_eq!(bytes, std::fs::read(&preview.path).unwrap());
-        assert!(
-            state
-                .library
-                .generate(&state, id, &|| false, false)
-                .unwrap()
-        );
+        assert!(state.library.refresh_viewed(&state, id, &|| false).unwrap());
+        assert!(!state.library.refresh_viewed(&state, id, &|| false).unwrap());
+        assert!(!Path::new(&preview.path).exists());
         assert!(!state.library.outdated_development(&catalog, id).unwrap());
         assert_eq!(catalog.develop_recipe(id).unwrap().1, 1);
     }
@@ -2844,6 +2998,69 @@ mod tests {
         assert!(state.library.generate(&state, id, &|| false, true).unwrap());
         assert!(!large.exists() && small.exists());
         assert!(state.db.exists());
+    }
+
+    #[test]
+    fn storage_pressure_recovers_unreferenced_thumbnail_without_evicting_a_photo() {
+        let (_dir, mut state, _) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let ids = catalog.preview_items(None, 0).unwrap();
+        state.library.generate_explicit(&state, ids[0]).unwrap();
+        let kept = [384, 1600].map(|bound| state.library.lookup(&catalog, ids[0], bound).unwrap().unwrap().path);
+        let orphan = state.library.path("interrupted publication", "jpg", 384, "obsolete");
+        std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(&orphan).unwrap();
+        file.set_len(IMAGE_LIMIT).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(120)).unwrap();
+        drop(file);
+        state.library = Arc::new(Store::new(&state.db).unwrap());
+        let other_publisher = std::fs::File::open(state.library.directory.join(".publication.lock")).unwrap();
+        other_publisher.lock_shared().unwrap();
+        assert!(state.library.generate(&state, ids[1], &|| false, false).is_err());
+        assert!(orphan.exists());
+        drop(other_publisher);
+        assert!(state.library.generate(&state, ids[1], &|| false, false).unwrap());
+        assert!(!orphan.exists());
+        assert!(kept.iter().all(|path| Path::new(path).is_file()));
+        assert!(state.library.usage.lock().unwrap().bytes < IMAGE_LIMIT);
+    }
+
+    #[test]
+    fn cancelled_large_repair_keeps_published_thumbnail_and_its_quota() {
+        let (_dir, state, _) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        state.library.set_avif_supported(false);
+        state.library.generate_explicit(&state, id).unwrap();
+        let thumb = state.library.lookup(&catalog, id, 384).unwrap().unwrap().path;
+        let bytes = std::fs::read(&thumb).unwrap();
+        state.library.invalidate(&catalog, id, 1600).unwrap();
+        let usage = state.library.usage.lock().unwrap().bytes;
+        let before = state.library.counts.lock().unwrap()[&id].encodes;
+        let cancel = || state.library.counts.lock().unwrap()[&id].encodes > before;
+        assert!(state.library.generate(&state, id, &cancel, true).is_err());
+        assert_eq!(std::fs::read(&thumb).unwrap(), bytes);
+        assert_eq!(state.library.usage.lock().unwrap().bytes, usage);
+        assert!(catalog.library_preview(id).unwrap().unwrap().error.is_none());
+        assert!(state.library.generate_explicit(&state, id).unwrap());
+    }
+
+    #[test]
+    fn cleanup_failure_after_commit_preserves_the_new_pair() {
+        let (_dir, state, _) = fixture();
+        let mut catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        state.library.set_avif_supported(false);
+        state.library.generate_explicit(&state, id).unwrap();
+        let obsolete = state.library.lookup(&catalog, id, 1600).unwrap().unwrap().path;
+        std::fs::remove_file(&obsolete).unwrap();
+        std::fs::create_dir(&obsolete).unwrap(); // remove_file will fail after the next commit.
+        catalog.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0).unwrap();
+        assert!(state.library.generate_explicit(&state, id).unwrap());
+        for bound in [384, 1600] {
+            assert!(state.library.lookup(&catalog, id, bound).unwrap().is_some());
+        }
+        assert!(catalog.library_preview(id).unwrap().unwrap().error.is_none());
     }
 
     #[test]

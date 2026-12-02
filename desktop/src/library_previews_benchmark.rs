@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 fn state(directory: &Path) -> AppState {
     std::fs::create_dir_all(directory).unwrap();
     let db = directory.join("catalog.db");
-    std::fs::copy(std::env::var_os("AE_BENCH_DB").unwrap(), &db).unwrap();
+    if !db.exists() {
+        std::fs::copy(std::env::var_os("AE_BENCH_DB").unwrap(), &db).unwrap();
+    }
     let library = Arc::new(Store::new(&db).unwrap());
     let cache = library.directory.join("working");
     std::fs::create_dir_all(&cache).unwrap();
@@ -22,6 +24,51 @@ fn state(directory: &Path) -> AppState {
         preview_version: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
         metadata_version: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    }
+}
+
+#[test]
+#[ignore = "requires AE_BENCH_DB with a completed catalog and its previews"]
+fn reopen_completed_catalog_without_rendering_or_cache_growth() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = PathBuf::from(std::env::var_os("AE_BENCH_DB").unwrap());
+    copy(&original, &dir.path().join("catalog.db")).unwrap();
+    let snapshot = |store: &Store| {
+        let mut files = std::collections::BTreeMap::new();
+        for path in store.usage.lock().unwrap().files.keys() {
+            let data = std::fs::read(path).unwrap();
+            files.insert(path.clone(), (data.len(), crc32fast::hash(&data)));
+        }
+        files
+    };
+    let before = snapshot(&state(dir.path()).library);
+    assert!(!before.is_empty());
+    for run in 1..=3 {
+        let state = state(dir.path());
+        let catalog = Catalog::open(&state.db).unwrap();
+        assert_eq!(prepare_pending(&state, |_| {}).unwrap().total, 0);
+        let mut after = 0;
+        let mut viewed = 0;
+        loop {
+            let ids = catalog.preview_items(None, after).unwrap();
+            let Some(&last) = ids.last() else { break };
+            for id in ids {
+                let thumbnail = state.library.early_preview(&catalog, id, false).unwrap().unwrap();
+                let path = Path::new(thumbnail["path"].as_str().unwrap());
+                advanced_explorer_media::preview::read_thumbnail(path).unwrap();
+                let large = tauri::async_runtime::block_on(crate::preview_inner(&state, id, true, Some(1600))).unwrap();
+                let display = dir.path().join("display.png");
+                let info = advanced_explorer_media::render(Path::new(&large.path), &display, 1600).unwrap();
+                assert_eq!((info.render_width, info.render_height), (large.render_width, large.render_height));
+                std::fs::remove_file(display).unwrap();
+                viewed += 1;
+            }
+            after = last;
+        }
+        assert!(viewed > 0 && state.library.counts.lock().unwrap().is_empty());
+        assert_eq!(snapshot(&state.library), before);
+        let bytes: usize = before.values().map(|(bytes, _)| *bytes).sum();
+        println!("Reopen {run}: {viewed} photos, {} files, {bytes} bytes, zero renders", before.len());
     }
 }
 
