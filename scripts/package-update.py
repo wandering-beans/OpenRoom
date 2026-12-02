@@ -115,7 +115,10 @@ def package_installer(installer, args, root, config):
         if (installer.name != expected or len(header) != 64 or not header.startswith(b'\x7fELF\x02\x01\x01')
                 or header[8:11] != b'AI\x02' or header[18:20] != b'\x3e\x00'):
             raise ValueError('Expected the versioned x86_64 Linux AppImage')
-        if (installer.parent / 'SHA256SUMS.txt').read_text().strip() != checksum_line(installer).strip():
+        entries = (installer.parent / 'SHA256SUMS.txt').read_text().splitlines()
+        matches = [parts[0] for line in entries if len(parts := line.split(maxsplit=1)) == 2
+                   and parts[1].removeprefix('*') == installer.name]
+        if matches != [checksum_line(installer).split()[0]]:
             raise ValueError('Prepared AppImage checksum mismatch')
     elif installer.name != expected or not header.startswith(b'MZ'):
         raise ValueError('Expected the versioned Windows x64 NSIS installer from build-windows.py')

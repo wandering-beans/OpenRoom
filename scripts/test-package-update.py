@@ -109,6 +109,18 @@ class LinuxUpdates(unittest.TestCase):
             (work / 'SHA256SUMS.txt').write_text('wrong')
             with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
                 package.package_installer(image, None, ROOT, config)
+            checksum = package.checksum_line(image)
+            manifest = work / 'SHA256SUMS.txt'
+            manifest.write_text(checksum + checksum)
+            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                package.package_installer(image, None, ROOT, config)
+            manifest.write_text('0' * 64 + '  openroomctl\n' + checksum)
+            key = work / 'wrong.key'
+            key.touch()
+            Path(str(key) + '.pub').write_text('wrong public key')
+            with patch.dict(os.environ, {'TAURI_SIGNING_PRIVATE_KEY_PATH': str(key)}):
+                with self.assertRaisesRegex(ValueError, 'Signing key does not match'):
+                    package.package_installer(image, None, ROOT, config)
 
 
 class MacUpdates(unittest.TestCase):
