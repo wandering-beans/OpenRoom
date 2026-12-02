@@ -138,7 +138,7 @@ pub fn render_raw_display(
     let (mut base, matched) = prepare_raw_adjusted(source, 1600, &adjustments(settings, true, 1.), gain)?;
     let info = base.info.clone();
     finish_raw_stage(&mut base, matched);
-    let frame = crate::render_working(std::borrow::Cow::Owned(base), &remaining(settings, true), &|| false)?;
+    let frame = crate::render_working(std::borrow::Cow::Owned(base), &remaining(settings, true), &|| false, false)?;
     Ok((frame, info))
 }
 
@@ -183,7 +183,7 @@ impl RawPreviewStage {
             *cached = Some(Self { key, adjustments, base, info, region, shared_draft });
         }
         let stage = cached.as_ref().unwrap();
-        let mut frame = crate::render(&stage.base, &remaining(settings, true), &|| false)?;
+        let mut frame = crate::render_working(std::borrow::Cow::Borrowed(&stage.base), &remaining(settings, true), &|| false, region.is_some())?;
         frame.info.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
         Ok((frame, stage.info.clone()))
     }

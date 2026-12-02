@@ -8,6 +8,7 @@ use crate::Settings;
 mod gpu;
 
 pub struct ColorTransform {
+    pub(crate) gpu_reference_pixels: Option<u64>,
     camera_saturation: f32,
     raster: Option<crate::raster_tone::RasterTone>,
     raw: Option<crate::raw_color::RawTransform>,
@@ -91,6 +92,7 @@ impl ColorTransform {
         let wide_profile = moxcms::ColorProfile::new_pro_photo_rgb();
         let active_grades = settings.grading.map(|[_, s, l]| s != 0. || l != 0.);
         Self {
+            gpu_reference_pixels: None,
             camera_saturation: 1.,
             raster: None,
             raw: None,

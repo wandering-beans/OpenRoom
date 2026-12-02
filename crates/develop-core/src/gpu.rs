@@ -277,9 +277,10 @@ impl ColorTransform {
     }
 
     fn gpu_supported(&self, pixels: &Rgba32FImage) -> bool {
-        // Small previews are cheaper on CPU. Legacy sensor calibration also uses the CPU path.
+        // A region uses the same backend as its full image, including at rounding boundaries.
+        // Standalone small previews are cheaper on CPU.
         static DISABLED: OnceLock<bool> = OnceLock::new();
-        pixels.len() / 4 >= 512 * 512 && self.raw.is_none()
+        self.gpu_reference_pixels.unwrap_or((pixels.len() / 4) as u64) >= 512 * 512 && self.raw.is_none()
             && !*DISABLED.get_or_init(|| std::env::var("OPENROOM_DISABLE_GPU").as_deref() == Ok("1"))
     }
 }
@@ -298,7 +299,7 @@ mod tests {
         ]));
         let original = input.clone();
         for settings in [Settings::default(), Settings {contrast: 18., saturation: 22., ..Default::default()}] {
-            let transform = ColorTransform::new(&settings);
+            let mut transform = ColorTransform::new(&settings);
             let mut reference = input.clone();
             assert!(transform.apply_gpu(&mut reference, &settings));
             let reference = crate::preview_pixels(&reference);
@@ -306,6 +307,11 @@ mod tests {
             assert!(input.as_raw() == original.as_raw(), "the cached linear pixels must stay reusable");
             assert!(reference.as_raw() == packed.as_raw());
             assert_eq!(crate::histogram(&reference), bins);
+            let tile = image::imageops::crop_imm(&input, 11, 23, 203, 151).to_image();
+            assert!(transform.gpu_preview(&tile, &settings).is_none());
+            transform.gpu_reference_pixels = Some((input.len() / 4) as u64);
+            let (tile, _) = transform.gpu_preview(&tile, &settings).expect("GPU viewport");
+            assert_eq!(tile, image::imageops::crop_imm(&packed, 11, 23, 203, 151).to_image());
         }
         // A 4096-square original crosses Direct3D's 65535-group X limit by one group.
         let mut large = Rgba32FImage::from_pixel(4096, 4096, Rgba([0.2, 0.3, 0.4, 1.]));

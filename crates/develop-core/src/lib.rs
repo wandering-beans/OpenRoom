@@ -677,7 +677,7 @@ fn process_with<T>(
     mut working: Cow<'_, WorkingImage>,
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
-    finish: impl FnOnce(Cow<'_, Rgba32FImage>, &color::ColorTransform, &Settings, &BaseInfo) -> Result<T>,
+    finish: impl FnOnce(Cow<'_, Rgba32FImage>, &mut color::ColorTransform, &Settings, &BaseInfo) -> Result<T>,
 ) -> Result<T> {
     #[cfg(all(desktop_rtengine, feature = "rtengine"))]
     if rtengine::required(&working, settings) {
@@ -779,7 +779,7 @@ fn process_with<T>(
                 Ok(())
             })?;
     }
-    let transform = if let Some(raw) = raw_transform {
+    let mut transform = if let Some(raw) = raw_transform {
         color::ColorTransform::for_raw(settings, raw)
     } else if info.source_kind == "rtengine-raw-linear" {
         color::ColorTransform::for_native_raw(settings)
@@ -789,7 +789,7 @@ fn process_with<T>(
         color::ColorTransform::new(settings)
     }
     .with_camera_saturation(info.camera_saturation.unwrap_or(1.));
-    finish(pixels, &transform, settings, &info)
+    finish(pixels, &mut transform, settings, &info)
 }
 
 fn finish_color(
@@ -898,14 +898,17 @@ pub fn render(
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RenderedImage> {
-    render_working(Cow::Borrowed(working), settings, cancelled)
+    render_working(Cow::Borrowed(working), settings, cancelled, false)
 }
 
 fn render_working(
-    working: Cow<'_, WorkingImage>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync),
+    working: Cow<'_, WorkingImage>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync), is_region: bool,
 ) -> Result<RenderedImage> {
     let start = Instant::now();
     let (image, histogram) = process_with(true, working, settings, cancelled, |pixels, transform, settings, info| {
+        if is_region {
+            transform.gpu_reference_pixels = Some(u64::from(info.source_width) * u64::from(info.source_height));
+        }
         finish_preview(pixels, transform, settings, info, cancelled)
     })?;
     let info = RenderInfo {
