@@ -19,6 +19,14 @@ fn macos_versions_compare_numerically_and_reject_invalid_metadata() {
     }
 }
 
+fn loopback_updater_config(config: &serde_json::Value) -> serde_json::Value {
+    let mut updater = config["plugins"]["updater"].clone();
+    assert_ne!(updater["dangerousInsecureTransportProtocol"], true);
+    // The test server serves its signed fixtures over HTTP on loopback.
+    updater["dangerousInsecureTransportProtocol"] = json!(true);
+    updater
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn signed_updates_reject_tampering_and_replace_only_the_temporary_app() {
@@ -64,7 +72,7 @@ async fn signed_updates_reject_tampering_and_replace_only_the_temporary_app() {
     context.package_info_mut().version = "1.0.0".parse().unwrap();
     let config: serde_json::Value =
         serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
-    let mut updater_config = config["plugins"]["updater"].clone();
+    let mut updater_config = loopback_updater_config(&config);
     assert_eq!(updater_config["requireSignedVersion"], true);
     updater_config["pubkey"] = json!(PUBLIC_KEY);
     context
@@ -205,7 +213,7 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
         .config_mut()
         .plugins
         .0
-        .insert("updater".into(), config["plugins"]["updater"].clone());
+        .insert("updater".into(), loopback_updater_config(&config));
     let app = tauri::test::mock_builder()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .build(context)
@@ -340,7 +348,7 @@ async fn update_selection_never_crosses_os_and_verifies_signature_before_payload
     context.package_info_mut().version = "1.0.0".parse().unwrap();
     let config: serde_json::Value =
         serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
-    let mut updater_config = config["plugins"]["updater"].clone();
+    let mut updater_config = loopback_updater_config(&config);
     assert_eq!(updater_config["requireSignedVersion"], true);
     updater_config["pubkey"] = json!(PUBLIC_KEY);
     context
