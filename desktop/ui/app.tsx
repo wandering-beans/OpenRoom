@@ -42,7 +42,7 @@ let viewMode: ViewMode = 'loupe', zoom = 0, currentPreview: Preview | null = nul
 let zoomAnchor: Anchor | null = null;
 let pendingPhotoAnchor: Anchor | null = null;
 // Each module keeps its own panel layout during the session.
-const sidebarVisible = { library: true, develop: false };
+const sidebarVisible = { library: true, develop: true };
 let epoch = 0, selectionEpoch = 0, viewEpoch = 0, qualityEpoch = 0;
 let metadataDirty = false, metadataReady = false, saving = false;
 let appliedFilters: ReturnType<typeof filterState> | null = null, searchTimer: ReturnType<typeof setTimeout> | undefined, drawFrame = 0;
@@ -921,7 +921,7 @@ async function selectAll() {
     if (token !== epoch || intent !== selectionIntent) return;
     selectedPhotos.clear();
     for (const item of items) selectedPhotos.add(item.id);
-    $('selection-count').textContent = t('/ {0}枚選択 /', selectedPhotos.size);
+    updateSelectionCount();
     updateRatingStars(); updatePhotoAttributes(); syncReview(); draw();
   } finally { selectingAll = false; }
 }
@@ -994,7 +994,7 @@ async function selectPhoto(index: number, event: { reviewFocus?: boolean; metaKe
     const id = items[index].id;
     if (selectedPhotos.has(id) && index !== selected) selectedPhotos.delete(id);
     else selectedPhotos.add(id);
-    $('selection-count').textContent = t("/ {0}枚選択 /", selectedPhotos.size);
+    updateSelectionCount();
     draw();
     return true;
   }
@@ -1002,7 +1002,7 @@ async function selectPhoto(index: number, event: { reviewFocus?: boolean; metaKe
     if (!await develop.allowChange()) return false;
     selectedPhotos.clear();
     selectedPhotos.add(items[index].id);
-    $('selection-count').textContent = t("/ 1枚選択 /");
+    updateSelectionCount();
     draw();
     return true;
   }
@@ -1061,6 +1061,13 @@ function updateDevelopPrefetch() {
   void invoke('set_develop_prefetch', {ids}).catch(() => {});
   if (develop.active && selected >= 0 && selected + 3 >= items.length && hasMore && !loading) void more();
 }
+function updateSelectionCount() {
+  const source = items[selected];
+  const count = selectedPhotos.size || (source ? 1 : 0);
+  $('selection-count').textContent = source ? t("/ {0}枚選択 /", count) : '';
+  const targets = source ? selectedPhotos.size - Number(selectedPhotos.has(source.id)) : 0;
+  develop.updateSyncSelection(source?.name ?? '', targets);
+}
 function updateSelection() {
   pendingPhotoAnchor = capturePhotoAnchor();
   const token = ++selectionEpoch;
@@ -1070,7 +1077,7 @@ function updateSelection() {
   updateDevelopPrefetch();
   $('selection-empty').hidden = Boolean(item);
   $('selection-content').hidden = !item;
-  $('selection-count').textContent = item ? t("/ {0}枚選択 /", selectedPhotos.size || 1) : '';
+  updateSelectionCount();
   $('view-title').textContent = item?.name || '';
   updatePhotoAttributes();
   $('navigator-image').hidden = true;
@@ -1212,7 +1219,7 @@ async function setViewMode(mode: ViewMode, changeAllowed = false) {
   $('grid-tools').hidden = mode !== 'grid';
   $('loupe-tools').hidden = mode !== 'loupe' && mode !== 'compare';
   review.show(['compare', 'survey'].includes(mode) ? mode : '', items.filter(item => selectedPhotos.has(item.id)), items[selected]?.id);
-  $('selection-count').textContent = items[selected] ? t("/ {0}枚選択 /", selectedPhotos.size) : '';
+  updateSelectionCount();
   for (const id of ['grid', 'loupe', 'compare', 'survey']) {
     $(id + '-view').classList.toggle('active', mode === id);
     $(id + '-view').setAttribute('aria-pressed', String(mode === id));
@@ -1795,7 +1802,7 @@ async function refreshMcpPhotos(ids: number[]) {
   await refresh(keepId, true);
   const loaded = new Set(items.map(item => item.id));
   for (const id of selectedIds) if (loaded.has(id)) selectedPhotos.add(id);
-  $('selection-count').textContent = t("/ {0}枚選択 /", selectedPhotos.size);
+  updateSelectionCount();
   syncReview(); draw();
   await developSelectionTask;
 }
@@ -1831,7 +1838,7 @@ try {
       renderFolders(); await refresh(ids[0], true);
       if (items[selected]?.id !== ids[0]) throw Error(t("指定した写真を選択できませんでした"));
       selectedPhotos.clear(); for (const id of ids) selectedPhotos.add(id);
-      $('selection-count').textContent = t("/ {0}枚選択 /", ids.length); syncReview(); draw();
+      updateSelectionCount(); syncReview(); draw();
       await developSelectionTask;
     },
     async view(name) {

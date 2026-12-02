@@ -11,7 +11,6 @@ export function StartupScreen() {
     <div id="startup-loading" className="startup-status"><div className="startup-track" aria-hidden="true"></div><span>カタログを読み込んでいます…</span></div>
     <div id="catalog-setup" className="catalog-setup" hidden>
       <h2>カタログを作成</h2>
-      <p>カタログ名と保存先を指定してください。</p>
       <button id="catalog-setup-new">新規作成</button>
       <button id="catalog-setup-open">既存のカタログを開く</button>
       <WarningBanner id="catalog-setup-error" />

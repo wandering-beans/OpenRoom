@@ -3,8 +3,18 @@ const assert = require('node:assert/strict');
 module.exports = async function testUiAlignment(page) {
   await page.goto(new URL('/', page.url()).href);
   await page.locator('.film-tile.active-photo').waitFor();
+  const weight = selector => page.locator(selector).first().evaluate(el => getComputedStyle(el).fontWeight);
+  const panelWeight = await weight('#folder-panel > summary h2');
+  assert.equal(await weight('#library-inspector .panel > summary'), panelWeight);
+  const subsectionWeight = await weight('.filter-heading strong');
+  const selectedWeight = await weight('.folder-row.active');
   await page.click('#module-develop');
   await page.locator('#develop-controls:not([disabled])').waitFor();
+  for (const selector of ['#navigator-panel h2', '#film-looks > summary', '.histogram-panel > summary', '#tone-curve-panel > summary']) {
+    assert.equal(await weight(selector), panelWeight, selector);
+  }
+  assert.equal(await weight('#develop-basic .adjustment-heading'), subsectionWeight);
+  assert.equal(await weight('#film-looks button[aria-pressed=true]'), selectedWeight);
   await page.locator('#color-grading-panel > summary').click();
 
   async function centered(selector, square = false) {

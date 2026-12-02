@@ -84,7 +84,7 @@ module.exports = async function testCropPan(page, url) {
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   });
   await pan(-20, -20);
-  await page.click('#toggle-sidebar');
+  if (!await page.locator('#sidebar').isVisible()) await page.click('#toggle-sidebar');
   await page.click('#navigator-fit');
   await page.waitForFunction(() => { const photo=document.getElementById('full-image').getBoundingClientRect(), overlay=document.getElementById('develop-overlay').getBoundingClientRect(); return Math.abs(photo.x-overlay.x)<1 && Math.abs(photo.y-overlay.y)<1 && Math.abs(photo.width-overlay.width)<1 && Math.abs(photo.height-overlay.height)<1; });
   const beforeResize = await savedCrop();

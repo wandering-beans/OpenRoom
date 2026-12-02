@@ -2,7 +2,10 @@
 const assert = require('node:assert/strict');
 module.exports = async function testUpdates(page, url) {
   const ready = () => page.waitForFunction(() => window.listeners['open-preferences'] && !document.querySelector('#app-shell').inert);
-  const preferences = () => page.evaluate(() => window.listeners['open-preferences']({payload:null}));
+  const preferences = async () => {
+    await page.evaluate(() => window.listeners['open-preferences']({payload:null}));
+    await page.click('#preferences-updates');
+  };
   const status = text => page.waitForFunction(text => document.querySelector('#update-status').textContent.includes(text), text);
   const count = command => page.evaluate(command => calls.filter(call => call.command === command).length, command);
   await page.goto(url); await ready(); await preferences();
@@ -65,7 +68,7 @@ module.exports = async function testUpdates(page, url) {
   await page.reload(); await ready(); await preferences();
   assert.equal(await page.locator('#update-title').textContent(), 'Version and Updates');
   await page.click('#check-update'); await status('up to date');
-  assert.match(await page.locator('label:has(#auto-update)').textContent(), /Check for updates at startup/);
+  assert.match(await page.locator('label:has(#auto-update)').textContent(), /Install updates automatically at startup/);
   await page.uncheck('#auto-update');
   await page.waitForFunction(() => localStorage.getItem('test-auto-update') === 'false');
   await page.evaluate(() => { sessionStorage.removeItem('test-startup-checked'); localStorage.removeItem('test-language'); });

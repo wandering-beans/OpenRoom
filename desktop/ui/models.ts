@@ -99,7 +99,7 @@ export interface RawInfo { camera: string; neutral: [number, number, number]; xy
 export interface DevelopedPreview { path: string; source_version: string; inline_image?: string; blob?: Blob; image_bytes?: number; info: { width: number; height: number; histogram: number[][]; clipped_shadows: number; clipped_highlights: number; elapsed_ms: number }; base: { lens_profiles?: [string, number][]; auto_ca_supported?: boolean; width: number; height: number; source_width: number; source_height: number; source_kind: string; color_note: string; raw?: RawInfo; raster_wb_temperature?: number } }
 export interface Recipe { ai_denoise: boolean; settings: Settings; defaults: Settings; revision: number; undo: Settings[] }
 export interface HistoryRow { id: number; label: string; created: number }
-export interface SavedRecipe { id: number; name: string; recipe: string }
+export interface SavedRecipe { created?: number; id: number; name: string; recipe: string }
 export interface PreviewProgress { total: number; ready: number; generated: number; retained: number; failed: number; cancelled: boolean; paused: boolean; error: string | null; last_ready_id: number | null }
 export interface ScanProgress { visited: number; indexed: number; unchanged: number; missing: number; errors: string[]; cancelled: boolean }
 export interface IndexProgress { after: number; processed: number; failed: number; remaining: boolean }

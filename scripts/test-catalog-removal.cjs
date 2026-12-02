@@ -2,6 +2,18 @@ const assert = require('node:assert/strict');
 
 module.exports = async function testCatalogRemoval(page) {
   await page.goto(new URL(page.url()).origin);
+  async function checkMenuWidth() {
+    const excess = await page.locator('#photo-menu').evaluate(menu => {
+      const rows = Array.from(menu.querySelectorAll('button')).filter(button => button.offsetWidth);
+      const widths = rows.map(button => {
+        const text = document.createRange();
+        text.selectNodeContents(button);
+        return text.getBoundingClientRect().width;
+      });
+      return menu.offsetWidth - Math.max(...widths);
+    });
+    assert.ok(excess >= 0 && excess <= 32, `Menu exceeds its longest label by ${excess}px`);
+  }
   const first = page.locator('.film-tile[title="photo-0000.jpg"]');
   const second = page.locator('.film-tile[title="photo-0001.jpeg"]');
   await first.waitFor();
@@ -50,6 +62,7 @@ module.exports = async function testCatalogRemoval(page) {
   for (const key of ['Shift+F10','ContextMenu']) {
     await parent.press(key);
     await page.locator('#photo-menu').waitFor();
+    await checkMenuWidth();
     await page.keyboard.press('Escape');
     assert(await parent.evaluate(el => el === document.activeElement));
     assert.equal(await parent.getAttribute('aria-expanded'), 'false');
@@ -100,6 +113,7 @@ module.exports = async function testCatalogRemoval(page) {
   await page.keyboard.press('ContextMenu');
   await page.locator('#photo-menu').waitFor();
   assert.equal(await page.locator('#catalog-relink').isVisible(), false);
+  await checkMenuWidth();
   await page.keyboard.press('Escape');
   await first.click({button:'right'});
   await page.click('#disk-remove');

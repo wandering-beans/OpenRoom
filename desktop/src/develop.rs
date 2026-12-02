@@ -548,18 +548,28 @@ fn ready_frame(
     Ok(Some((render_frame(&base, settings, bound, cancelled)?, base.info.clone())))
 }
 
+enum PreviewTarget {
+    Display(u32),
+    RecipeThumbnail,
+}
+
 async fn render_preview(
     state: &AppState,
     develop: &DevelopState,
     id: i64,
     settings: Settings,
-    bound: u32,
+    target: PreviewTarget,
     binary: bool,
 ) -> Reply<DevelopedPreview> {
     let _foreground = state.library.updates.foreground();
     // Releasing a slider can start the final frame while its last draft is still rendering.
+    let bound = match target { PreviewTarget::Display(bound) => bound, PreviewTarget::RecipeThumbnail => 384 };
     let generation = if bound == 384 { &develop.draft_generation } else { &develop.generation }.clone();
-    let version = generation.fetch_add(1, Ordering::SeqCst) + 1;
+    // A thumbnail yields to the next slider draft without superseding one already in flight.
+    let version = match target {
+        PreviewTarget::Display(_) => generation.fetch_add(1, Ordering::SeqCst) + 1,
+        PreviewTarget::RecipeThumbnail => generation.load(Ordering::SeqCst),
+    };
     let (db, cache, renderer) = (
         state.db.clone(),
         state.cache.clone(),
@@ -820,10 +830,17 @@ pub async fn develop_preview(
     binary: Option<bool>,
 ) -> Reply<tauri::ipc::InvokeResponseBody> {
     let binary = binary.unwrap_or(false);
-    render_preview(&state, &develop, id, settings, bound, binary)
+    render_preview(&state, &develop, id, settings, PreviewTarget::Display(bound), binary)
         .await?
         .response(binary)
         .map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub async fn recipe_thumbnail(
+    state: State<'_, AppState>, develop: State<'_, DevelopState>, id: i64, settings: Settings,
+) -> Reply<tauri::ipc::InvokeResponseBody> {
+    render_preview(&state, &develop, id, settings, PreviewTarget::RecipeThumbnail, true)
+        .await?.response(true).map_err(|e| e.to_string())
 }
 #[cfg(test)]
 async fn preview_inner(
@@ -833,7 +850,7 @@ async fn preview_inner(
     settings: Settings,
     bound: u32,
 ) -> Reply<DevelopedPreview> {
-    render_preview(state, develop, id, settings, bound, true).await
+    render_preview(state, develop, id, settings, PreviewTarget::Display(bound), true).await
 }
 // One finished full-display frame can pass to the library without a PNG round-trip.
 pub(super) struct DisplayHandoff {

@@ -8,16 +8,18 @@ pub struct SavedRecipe {
     pub id: i64,
     pub name: String,
     pub recipe: String,
+    pub created: i64,
 }
 impl Catalog {
     pub fn saved_recipes(&self, item_id: Option<i64>) -> Result<Vec<SavedRecipe>> {
         Ok(self
             .conn
             .prepare(
-                "SELECT id,name,recipe FROM saved_recipes WHERE item_id IS ? ORDER BY name,id",
+                "SELECT id,name,recipe,created FROM saved_recipes WHERE item_id IS ? ORDER BY name,id",
             )?
             .query_map([item_id], |r| {
                 Ok(SavedRecipe {
+                    created: r.get(3)?,
                     id: r.get(0)?,
                     name: r.get(1)?,
                     recipe: decode_recipe(r.get_ref(2)?)?,

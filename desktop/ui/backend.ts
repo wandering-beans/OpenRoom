@@ -88,6 +88,7 @@ export interface Commands {
   develop_history: { args: { id: number; before: number | null }; result: HistoryRow[] };
   history_settings: { args: { id: number; historyId: number }; result: Settings };
   develop_preview: { args: { id: number; settings: Settings; bound: number }; result: DevelopedPreview };
+  recipe_thumbnail: { args: { id: number; settings: Settings }; result: DevelopedPreview };
   warm_develop_preview: { args: { id: number; settings: Settings }; result: void };
   stored_develop_preview: { args: { id: number; revision: number }; result: Preview | null };
   cancel_develop_preview: { args: undefined; result: void };
@@ -135,7 +136,7 @@ export function command<K extends keyof Commands>(
   name: K,
   ...args: Commands[K]['args'] extends undefined ? [] : [Commands[K]['args']]
 ): Promise<Commands[K]['result']> {
-  if (name === 'develop_preview') {
+  if (name === 'develop_preview' || name === 'recipe_thumbnail') {
     return window.__TAURI__.core.invoke<DevelopedPreview | ArrayBuffer | number[]>(name, {...args[0], binary:true})
       .then(decodePreview) as Promise<Commands[K]['result']>;
   }

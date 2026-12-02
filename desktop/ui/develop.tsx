@@ -20,7 +20,7 @@ const lensLabel = (name: string) => name.replace(/^(\S+) \1 /i, '$1 ');
 const clone = <T,>(value: T): T => structuredClone(value);
 const equal = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 const fields: Record<string, [NumericSetting, string, number, number, number?][]> = {
-  film: [['film_grain', t('粒状感（%）'), 0, 100]],
+  film: [['film_grain', t('粒子（%）'), 0, 100]],
   basic: [
     ['raw_temperature', t("色温度（K）"), 2000, 60000], ['raw_tint', t("色かぶり補正"), -150, 150],
     ['exposure', t("露光量"), -5, 5, .05], ['contrast', t("コントラスト"), -100, 100],
@@ -94,7 +94,7 @@ export function createDevelop({
   const tools = createDevelopTools({ invoke, error, edit, refresh:schedule, save, status, saved, selectedIds,
     selectionChanged() { finishGesture(); sync(); },
     get:()=>({settings,defaults}),
-    rendering: () => Boolean(running || pending || loading),
+    rendering: () => Boolean(running || pending || loading || interacting),
     finishGesture() { if (gestureOwner === null) finishGesture(); },
     interact(change) {
       if (!settings || loading || leaving || exporting) return;
@@ -175,6 +175,7 @@ export function createDevelop({
   function buttons() {
     const ready = Boolean(item && settings && !loading && !leaving && !exporting);
     $('develop-controls').disabled = !ready;
+    $<HTMLFieldSetElement>('sync-bar').disabled = !ready;
     $<HTMLFieldSetElement>('mask-palette').disabled = !ready;
     $<HTMLFieldSetElement>('develop-left-controls').disabled = !ready;
     $('develop-reload').hidden = !conflict;
@@ -233,17 +234,16 @@ export function createDevelop({
     $('develop-lens-profile').disabled = !lensProfiles.length;
     const flags = profile?.[1] ?? 0;
     const effects = [flags & 1 && t('歪曲'), flags & 2 && t('倍率色収差'), t(flags & 4 ? '周辺光量' : '周辺光量のデータなし')].filter(Boolean);
-    $('develop-lens-status').textContent = !whiteBalanceReady ? t('写真の対応状況を確認中…')
+    const lensStatus = $('develop-lens-status');
+    lensStatus.textContent = !whiteBalanceReady ? t('写真の対応状況を確認中…')
       : !lensProfiles.length ? t('対応するレンズプロファイルがありません')
-      : !settings.lens_profile ? t('プロファイル補正はオフです')
+      : !settings.lens_profile ? ''
       : profile ? [lensLabel(profile[0]), ...effects].join(' · ') : t('撮影に使用したレンズを選んでください');
+    lensStatus.hidden = !lensStatus.textContent;
     $('develop-ca-auto').checked = settings.ca_auto;
     const profileCorrectsCa = settings.lens_profile && Boolean(flags & 2);
     $('develop-ca-auto').disabled = !autoCaSupported || profileCorrectsCa;
-    $('develop-ca-status').textContent = !whiteBalanceReady ? t('写真の対応状況を確認中…')
-      : profileCorrectsCa ? t('倍率色収差はレンズプロファイルで補正します。') : autoCaSupported
-      ? t('自動補正後に、赤・青の色ずれを微調整できます。')
-      : t('この写真は赤・青の手動補正を使用してください。自動補正はBayer RAWに対応しています。');
+    $('develop-ca-auto').title = whiteBalanceReady && !autoCaSupported ? t('Bayer RAWのみ対応') : '';
     $('develop-defringe').checked = settings.defringe;
     $('develop-flip-h').checked = settings.flip_h;
     $('develop-flip-v').checked = settings.flip_v;
@@ -795,21 +795,12 @@ export function createDevelop({
       if (!id && defaults) s.film_grain = defaults.film_grain;
     }, t('フィルムルック：{0}', id ? filmLooks[id] : t('なし')));
   };
-  $('develop-preset').onchange = event => {
-    const preset = (event.target as HTMLSelectElement).value; if (!preset) return;
-    edit(current => {
-      if (preset === 'neutral') settings = clone(defaults);
-      if (preset === 'mono') { current.monochrome = true; current.contrast = 20; }
-      if (preset === 'vivid') { current.vibrance = 25; current.contrast = 12; current.sharpen = 30; }
-    });
-    (event.target as HTMLSelectElement).value = '';
-  };
   document.addEventListener('keydown', event => {
     if ($('app-shell').inert || $('workspace').inert || document.querySelector('dialog[open]') || !$('photo-menu').hidden || document.body.dataset.catalogBusy) return;
     if (!active || event.defaultPrevented || event.isComposing) return;
     if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
         && !loading && !exporting && !leaving
-        && !(event.target as Element).closest('input, textarea, select, button:not([data-tool="crop"]), summary, a[href], [contenteditable]:not([contenteditable="false"]), [role="textbox"]')
+        && !(event.target as Element).closest('input:not(#develop-angle), textarea, select, button:not([data-tool="crop"]), summary, a[href], [contenteditable]:not([contenteditable="false"]), [role="textbox"]')
         && tools.finishCrop()) {
       // Prevent Enter from clicking the still-focused crop toolbar button and reopening it.
       event.preventDefault();
@@ -827,6 +818,7 @@ export function createDevelop({
     get dirty() { return dirty(); },
     get busy() { return loading || saving || exporting || leaving || Boolean(gesture); },
     select,
+    updateSyncSelection: tools.updateSyncSelection,
     revealSidebar() { if (active) { revealHistory(); tools.loadVisibleLists(); } },
     copySettings,
     pasteSettings,

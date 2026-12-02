@@ -1,3 +1,4 @@
+import { RecipeThumbnail } from './components/RecipeThumbnail';
 import { MaskLayerActions, MaskToolIcon, maskTools, operationLabels, type MaskOperation } from './components/MaskLayerActions';
 import { createView } from './components/view';
 import { DevelopToolsLayout } from './components/DevelopToolsLayout';
@@ -159,9 +160,11 @@ export function createDevelopTools({
     t("効果"),
     t("部分補正"),
   ];
-  createView($('copy-fields')).render(Object.keys(groups).map((key, index) => <label key={key}><input type="checkbox" defaultChecked data-group={key} />{labels[index]}</label>));
-  function fields() {
-    return [...$("copy-fields").querySelectorAll<HTMLInputElement>("input:checked")].flatMap(
+  for (const host of ['copy-fields', 'sync-fields']) {
+    createView($(host)).render(Object.keys(groups).map((key, index) => <label key={key}><input type="checkbox" defaultChecked data-group={key} />{labels[index]}</label>));
+  }
+  function fields(host = "copy-fields") {
+    return [...$(host).querySelectorAll<HTMLInputElement>("input:checked")].flatMap(
       (input) => groups[input.dataset.group!],
     );
   }
@@ -175,6 +178,7 @@ export function createDevelopTools({
   const svg = $<SVGSVGElement>('develop-overlay');
   const overlayView = createView(svg);
   function draw() {
+    $('snapshot-end').hidden = !$('compare-mode').value;
     const state = get();
     const cropping = mode === 'crop' || mode === 'straighten';
     const masking = Boolean(mode && !cropping);
@@ -849,14 +853,6 @@ export function createDevelopTools({
     if (s.masks[maskIndex]) s.masks[maskIndex].amount = Number((event.target as HTMLInputElement).value);
   });
   $("mask-amount").onchange = $("mask-amount").onblur = $("mask-amount").onpointercancel = finishGesture;
-  const optionViews = new Map<HTMLSelectElement, ReturnType<typeof createView>>();
-  function options(select: HTMLSelectElement, rows: SavedRecipe[], empty: string) {
-    const old = select.value;
-    let view = optionViews.get(select);
-    if (!view) { view = createView(select); optionViews.set(select, view); }
-    view.render(<><option value="">{empty}</option>{rows.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</>);
-    if (rows.some(row => String(row.id) === old)) select.value = old;
-  }
   const imageAspect = () => Number($('full-image').getAttribute('width')) / Number($('full-image').getAttribute('height')) || 1;
   let layerAspect = 1;
   const partNames: Record<string,string> = {...maskTools, color:'色域マスク', luminance:'輝度域マスク', group:'結合した範囲'};
@@ -932,23 +928,60 @@ export function createDevelopTools({
 
   type ListKind = 'preset' | 'snapshot';
   const listVersions = {preset:0, snapshot:0};
-  async function loadList(kind: ListKind) {
+  const selectedRow: Record<ListKind, string> = {preset:'', snapshot:''};
+  const listViews = {preset:createView($('user-presets')), snapshot:createView($('snapshot-list'))};
+  const builtinPresets = [
+    {id:'neutral', name:t('初期設定')}, {id:'mono', name:t('モノクロ・コントラスト')}, {id:'vivid', name:t('鮮やか')},
+  ];
+  let thumbRevision = 0;
+  function recipeSettings(kind: ListKind, key: string, base: Settings, defaults: Settings) {
+    const result = copy(base);
+    if (key === 'neutral') return copy(defaults);
+    if (key === 'mono') return Object.assign(result, {monochrome:true, contrast:20});
+    if (key === 'vivid') return Object.assign(result, {vibrance:25, contrast:12, sharpen:30});
+    const record = (kind === 'preset' ? presets : snapshots).find(r => String(r.id) === key)!;
+    return Object.assign(kind === 'preset' ? result : copy(defaults), JSON.parse(record.recipe));
+  }
+  function renderList(kind: ListKind) {
+    const preset = kind === 'preset';
+    const rows = preset ? [...builtinPresets, ...presets] : snapshots;
+    if (!rows.some(r => String(r.id) === selectedRow[kind])) selectedRow[kind] = '';
+    const selected = row(kind);
+    for (const action of preset ? ['rename','delete','export'] : ['restore','compare','rename','delete']) {
+      $<HTMLButtonElement>(kind+'-'+action).disabled = !selected;
+    }
+    listViews[kind].render(rows.map(record => {
+      const key = String(record.id), id = currentId;
+      return <button key={key} className="recipe-row" aria-pressed={selectedRow[kind] === key}
+        onClick={() => {
+          selectedRow[kind] = key;
+          $(preset ? 'recipe-name' : 'snapshot-name').value = record.name;
+          if (preset && !$('presets-panel').querySelector('.recipe-editor[data-mode=manage]')) edit(s => Object.assign(s, recipeSettings(kind,key,s,get().defaults!)), t('プリセット：{0}', record.name));
+          renderList(kind);
+        }}>
+        {id && <RecipeThumbnail version={id+':'+key+':'+(preset ? thumbRevision : 0)} waiting={rendering}
+          load={() => invoke('recipe_thumbnail', {id, settings:recipeSettings(kind,key,get().settings!,get().defaults!)})} />}
+        <span>{record.name}</span>{!preset && 'created' in record && record.created && <small>{new Date(record.created).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}</small>}
+      </button>;
+    }));
+  }
+  async function loadList(kind: ListKind, selectId?: number) {
     const id = currentId;
     const version = ++listVersions[kind];
-    const select = $(kind === 'preset' ? 'user-presets' : 'snapshot-list');
-    if (!id || $('sidebar').hidden || !select.closest('details')?.open) return;
+    if (!id || $('sidebar').hidden || !$<HTMLDetailsElement>(kind === 'preset' ? 'presets-panel' : 'snapshots-panel').open) return;
     try {
-      const rows = await workflow({ action: 'list', item_id: kind === 'preset' ? null : id });
+      const rows = await workflow({action:'list', item_id:kind === 'preset' ? null : id});
       if (id !== currentId || version !== listVersions[kind]) return;
       if (kind === 'preset') presets = rows; else snapshots = rows;
-      options(select, rows, kind === 'preset' ? t("プリセットを選択") : t("スナップショットを選択"));
+      if (selectId != null) selectedRow[kind] = String(selectId);
+      renderList(kind);
     } catch (failure) {
       if (id === currentId && version === listVersions[kind]) error(failure);
     }
   }
   function loadVisibleLists() { void loadList('preset'); void loadList('snapshot'); }
-  function name() {
-    const value = $("recipe-name").value.trim();
+  function name(kind: ListKind | 'history') {
+    const value = $(kind === 'preset' ? 'recipe-name' : kind === 'snapshot' ? 'snapshot-name' : 'history-name').value.trim();
     if (!value) throw new Error(t("保存名を入力してください"));
     return value;
   }
@@ -961,30 +994,30 @@ export function createDevelopTools({
       }
     };
   }
-  function row(kind: string) {
-    return (kind === "preset" ? presets : snapshots).find(
-      (row) =>
-        String(row.id) ===
-        $(kind === "preset" ? "user-presets" : "snapshot-list").value,
-    );
+  function row(kind: ListKind) {
+    return (kind === 'preset' ? presets : snapshots).find(record => String(record.id) === selectedRow[kind]);
   }
   for (const kind of ["preset", "snapshot"] as const) {
     const panel = $(kind === 'preset' ? 'user-presets' : 'snapshot-list').closest('details')!;
     panel.addEventListener('toggle', () => { if (panel.open) void loadList(kind); });
     action(`${kind}-save`, async () => {
-      await workflow({
+      const source = currentId;
+      const savedId = await workflow({
         action: "store",
         item_id: kind === "snapshot" ? currentId : null,
-        name: name(),
+        name: name(kind),
         settings: get().settings!,
         fields: fields(),
       });
-      await loadList(kind);
+      if (source === currentId) {
+        await loadList(kind, savedId);
+        $(kind === 'preset' ? 'presets-panel' : 'snapshots-panel').querySelector<HTMLButtonElement>('.recipe-commands button[aria-expanded=true]')?.click();
+      }
     });
     action(`${kind}-rename`, async () => {
       const value = row(kind);
       if (value) {
-        await workflow({ action: "rename", id: value.id, name: name() });
+        await workflow({ action: "rename", id: value.id, name: name(kind) });
         await loadList(kind);
       }
     });
@@ -996,14 +1029,11 @@ export function createDevelopTools({
       }
     });
   }
-  action("preset-apply", () => {
-    const value = row("preset");
-    if (value)
-      edit(
-        (s) => merge(s, JSON.parse(value.recipe)),
-        t("プリセット：{0}", value.name),
-      );
-  });
+  $('snapshot-end').onclick = () => {
+    $('compare-mode').value = '';
+    refresh();
+    draw();
+  };
   action("snapshot-restore", () => {
     const value = row("snapshot");
     if (value)
@@ -1018,7 +1048,7 @@ export function createDevelopTools({
       reference = { ...copy(get().defaults!), ...JSON.parse(value.recipe) };
       mode = "";
       $("photo-tool").value = "";
-      $("compare-mode").value = "side";
+      if (!$("compare-mode").value) $("compare-mode").value = "split";
       refresh();
       draw();
     }
@@ -1037,41 +1067,66 @@ export function createDevelopTools({
       await workflow({
         action: "store",
         item_id: null,
-        name: name(),
+        name: name("preset"),
         settings: { ...copy(get().defaults!), ...value },
         fields: Object.keys(value).filter((key) => key !== "version"),
       });
       await loadList('preset');
     }
   });
-  $("fields-modified").onclick = () => {
-    const s = get();
-    for (const input of $("copy-fields").querySelectorAll("input"))
-      input.checked = groups[input.dataset.group!].some(
-        (key) =>
-          JSON.stringify(s.settings![key]) !== JSON.stringify(s.defaults![key]),
-      );
+  for (const [button, host] of [['fields-modified','copy-fields'], ['sync-modified','sync-fields']]) {
+    $(button).onclick = () => {
+      const s = get();
+      for (const input of $(host).querySelectorAll('input')) input.checked = groups[input.dataset.group!].some(
+        key => JSON.stringify(s.settings![key]) !== JSON.stringify(s.defaults![key]));
+      $('develop-sync').disabled = !fields('sync-fields').length;
+    };
+  }
+  $('history-action').onchange = () => { $('history-name').hidden = $('history-action').value !== 'rename'; };
+  const syncDialog = $<HTMLDialogElement>('sync-dialog');
+  const syncOpen = $<HTMLButtonElement>('sync-open');
+  let syncKeys = fields('sync-fields');
+  let manualSync = false;
+  function updateSyncSelection(source: string, count: number) {
+    $('sync-source').textContent = source;
+    $('sync-targets').textContent = t('{0} → ほかの選択写真 {1}枚', source, count);
+    syncOpen.textContent = count ? t('ほかの{0}枚に同期…', count) : t('設定を同期…');
+    $('develop-sync').textContent = t('{0}枚に同期', count);
+    syncOpen.disabled = $('auto-sync').disabled = !count;
+    if (!count) { $('auto-sync').checked = false; syncDialog.close(); }
+  }
+  function positionSyncDialog() {
+    if (!syncDialog.open) return;
+    const anchor = syncOpen.getBoundingClientRect();
+    syncDialog.style.left = Math.max(8, Math.min(innerWidth - syncDialog.offsetWidth - 8, anchor.right - syncDialog.offsetWidth)) + 'px';
+    syncDialog.style.top = Math.max(8, anchor.top - syncDialog.offsetHeight - 4) + 'px';
+  }
+  syncOpen.onclick = () => {
+    for (const input of $('sync-fields').querySelectorAll('input')) input.checked = syncKeys.includes(groups[input.dataset.group!][0]);
+    $('develop-sync').disabled = !syncKeys.length;
+    syncDialog.showModal();
+    positionSyncDialog();
   };
-  async function synchronize(settings: Settings) {
-    const ids = selectedIds().filter((id) => id !== currentId);
+  window.addEventListener('resize', positionSyncDialog);
+  $('sync-fields').onchange = () => { $('develop-sync').disabled = !fields('sync-fields').length; };
+  async function synchronize(settings: Settings, ids = selectedIds().filter(id => id !== currentId), keys = syncKeys) {
     if (!ids.length) return;
-    await workflow({
-      action: "apply",
-      ids,
-      settings: copy(settings),
-      fields: fields(),
-    });
+    await workflow({action:'apply', ids, settings:copy(settings), fields:keys});
     for (const id of ids) saved(id);
     status(t("{0}枚に設定を同期しました", ids.length));
   }
   action("develop-sync", async () => {
-    if (!(await save())) return;
+    if (busy()) return;
+    const source = currentId, ids = selectedIds().filter(id => id !== source), keys = fields('sync-fields');
+    if (!keys.length) throw new Error(t('補正項目を選択してください'));
+    manualSync = true;
     busy(true);
     try {
-      await synchronize(get().settings!);
-    } finally {
-      busy(false);
-    }
+      if (!await save() || source !== currentId) return;
+      await synchronize(get().settings!, ids, keys);
+      syncKeys = keys;
+      syncDialog.close();
+    } finally { manualSync = false; busy(false); }
   });
   $("develop-previous").onclick = () => {
     if (previous)
@@ -1142,19 +1197,23 @@ export function createDevelopTools({
         action: "rename_history",
         item_id: currentId!,
         id,
-        name: name(),
+        name: name("history"),
       });
     },
+    updateSyncSelection,
     async afterSave(settings: Settings) {
-      if ($("auto-sync").checked) await synchronize(settings);
+      thumbRevision++;
+      if (currentId && !$("sidebar").hidden) renderList("preset");
+      if (!manualSync && $("auto-sync").checked) await synchronize(settings);
     },
     select(id: number | null | undefined, old: Settings | null) {
       if (old) previous = copy(old);
       currentId = id ?? null;
-      if (snapshots.length) {
-        snapshots = [];
-        options($("snapshot-list"), snapshots, t("スナップショットを選択"));
-      }
+      snapshots = [];
+      selectedRow.snapshot = selectedRow.preset = '';
+      $('snapshot-name').value = $('recipe-name').value = $('history-name').value = '';
+      renderList('snapshot'); renderList('preset');
+      syncDialog.close();
       surroundSource.clear();
       surround = null;
       displayedAngle = 0;

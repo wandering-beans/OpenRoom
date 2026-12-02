@@ -1,3 +1,4 @@
+import { RecipePanels } from './RecipePanels';
 import { maskTools, MaskToolIcon } from './MaskLayerActions';
 import { createPortal } from 'react-dom';
 import { t } from '../i18n';
@@ -37,23 +38,11 @@ export function DevelopToolsLayout() {
       <label id="mask-feather-row">{t("境界のぼかし")}<input id="mask-feather" type="range" min="0" max="1" step="0.01" defaultValue="0.5" /></label>
       <label>{t("効果量")}<input id="mask-amount" type="range" min="0" max="1" step="0.01" defaultValue="1" /></label>
       <h3 id="local-heading" className="adjustment-heading">{t("マスクの基本補正")}</h3>
-      <p className="panel-note">{t("以下の補正は選択中のマスクだけに適用します。色温度・色かぶりは全体のWBに対する相対補正です。")}</p>
+      <p className="panel-note">{t("色温度と色かぶりは、写真全体のホワイトバランスを基準に調整します。")}</p>
       <label><input id="local-monochrome" type="checkbox" />{t("白黒")}</label><div id="local-adjustments" />
       <details><summary>{t("詳細補正")}</summary><div id="local-detail" /></details>
       <div className="develop-actions"><button id="mask-reset">{t("補正をリセット")}</button><button id="mask-done">{t("閉じる")}</button></div>
-    </div></details>{createPortal(<><details className="panel" id="presets-panel"><summary>{t("プリセット・同期")}</summary><div className="tool-options">
-      <div id="copy-fields" /><button id="fields-modified">{t("変更済みのグループを選択")}</button>
-      <input id="recipe-name" placeholder={t("プリセット・スナップショット名")} maxLength={80} aria-label={t("保存名")} />
-      <select id="user-presets" aria-label={t("ユーザープリセット")} />
-      <div className="develop-actions"><button id="preset-save">{t("保存")}</button><button id="preset-apply">{t("適用")}</button><button id="preset-rename">{t("名前変更")}</button><button id="preset-delete">{t("削除")}</button></div>
-      <div className="develop-actions"><button id="preset-import">{t("読み込み…")}</button><button id="preset-export">{t("書き出し…")}</button></div>
-      <button id="develop-sync">{t("選択写真に同期")}</button><label><input id="auto-sync" type="checkbox" />{t("自動同期（選択した補正項目）")}</label>
-    </div></details><details className="panel" id="snapshots-panel"><summary>{t("比較・スナップショット")}</summary><div className="tool-options">
-      <label>{t("比較表示")}<select id="compare-mode"><option value="">{t("なし")}</option><option value="side">{t("左右に比較")}</option><option value="split">{t("分割して比較")}</option></select></label>
-      <button id="compare-current">{t("現在の状態を比較基準に")}</button><button id="compare-default">{t("初期状態を比較基準に")}</button>
-      <label>{t("履歴クリック時")}<select id="history-action"><option value="restore">{t("復元")}</option><option value="reference">{t("比較基準に指定")}</option><option value="rename">{t("名前変更")}</option></select></label>
-      <select id="snapshot-list" aria-label={t("スナップショット")} /><div className="develop-actions"><button id="snapshot-save">{t("保存")}</button><button id="snapshot-restore">{t("復元")}</button><button id="snapshot-compare">{t("比較")}</button><button id="snapshot-rename">{t("名前変更")}</button><button id="snapshot-delete">{t("削除")}</button></div>
-    </div></details></>, $('develop-left-panels'))}
+    </div></details><RecipePanels />
 {createPortal(<details className="panel" open><summary>{t('マスク')}</summary><div className="tool-options"><button id="mask-new" aria-expanded="false">{t("新しいマスクを作成")}</button><div id="mask-types" className="mask-types" hidden>
         {Object.entries(maskTools).map(([kind,label]) => <button key={kind} data-mask-type={kind}><MaskToolIcon kind={kind}/>{t(label)}</button>)}
       </div><div id="mask-layers" role="group" aria-label={t("マスクレイヤー")} />

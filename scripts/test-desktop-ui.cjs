@@ -405,6 +405,10 @@ async function run() {
               if (window.holdWarmup) await new Promise(resolve => { window.releaseWarmup = resolve; });
               return;
             }
+            if (command === 'recipe_thumbnail') {
+              const path = `develop-${args.id}-${args.settings.exposure}-384`;
+              return {path, inline_image:window.__TAURI__.core.convertFileSrc(path)};
+            }
             if (command === 'develop_preview') {
               if (window.failDevelopPreview) throw Error('Injected preview failure');
               if (window.holdFitUpgrade && [4096,0].includes(args.bound)) await window.holdFitUpgrade;
@@ -1300,9 +1304,8 @@ async function run() {
     }
     await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-1-0-1600'));
     assert.equal(await page.locator('#develop-panel').isVisible(), true);
-    assert.equal(await page.locator('#sidebar').isVisible(), false, 'first Develop view gives the photo the left panel space');
+    assert.equal(await page.locator('#sidebar').isVisible(), true, 'Develop shows the recipe panels on first entry');
     assert.equal(await page.locator('#photo-flags').isVisible(), false, 'Develop uses comparison tools instead of Library attributes');
-    await page.click('#toggle-sidebar');
     await page.click('#toggle-inspector');
     assert.equal(await page.getAttribute('#toggle-inspector', 'aria-expanded'), 'false');
     await page.click('#toggle-inspector');
@@ -1772,13 +1775,17 @@ async function run() {
     assert.equal(localRecipe.masks[0].adjustments.saturation,300);
     assert.ok(localRecipe.masks[0].amount > .5 && localRecipe.masks[0].amount < .7);
     assert.ok(localRecipe.crop[2]<.8);
-    await page.locator('summary').filter({hasText:/^プリセット・同期$/}).click();
-    await page.fill('#recipe-name','空の仕上げ');await page.click('#preset-save');
-    await page.waitForFunction(()=>document.querySelector('#user-presets').options.length===2);
-    await page.locator('summary').filter({hasText:/^比較・スナップショット$/}).click();
-    await page.click('#snapshot-save');await page.waitForFunction(()=>document.querySelector('#snapshot-list').options.length===2);
-    await page.selectOption('#snapshot-list',{label:'空の仕上げ'});await page.click('#snapshot-compare');
-    await page.waitForFunction(()=>!document.querySelector('#compare-image').hidden);
+    await page.click('#presets-panel .recipe-commands button:first-child');
+    await page.fill('#recipe-name','空のプリセット'); await page.click('#preset-save');
+    await page.locator('#user-presets button').filter({hasText:'空のプリセット'}).waitFor();
+    await page.click('#snapshots-panel .recipe-commands button:first-child');
+    await page.fill('#snapshot-name','空の仕上げ'); await page.click('#snapshot-save');
+    await page.locator('#snapshot-list button').filter({hasText:'空の仕上げ'}).click();
+    await page.click('#snapshot-compare');
+    await page.waitForFunction(()=>document.querySelector('#image-area').dataset.compare === 'split');
+    await page.click('.comparison-options > summary');
+    await page.selectOption('#compare-mode', 'side');
+    await page.waitForFunction(()=>document.querySelector('#image-area').dataset.compare === 'side');
     const comparison = await page.evaluate(() => {
       const main = document.querySelector('#full-image').getBoundingClientRect();
       const before = document.querySelector('#compare-image').getBoundingClientRect();
@@ -1790,8 +1797,17 @@ async function run() {
     await page.selectOption('#compare-mode','');
     await page.locator('.film-tile').filter({has:page.locator('.film-number', {hasText:/^2$/})}).click({modifiers:['Meta']});
     assert.match(await page.textContent('#selection-count'),/2枚/);
+    await page.click('#sync-open');
+    assert.equal(await page.textContent('#develop-sync'), '1枚に同期');
+    await page.uncheck('#sync-fields [data-group="masks"]');
+    await page.keyboard.press('Escape');
+    await page.click('#sync-open');
+    assert.equal(await page.isChecked('#sync-fields [data-group="masks"]'), true, 'cancel keeps the previous sync fields');
+    await page.uncheck('#sync-fields [data-group="detail"]');
     await page.click('#develop-sync');
     await page.waitForFunction(()=>calls.some(call=>call.command==='develop_workflow'&&call.args.request.action==='apply'));
+    const syncedFields = await page.evaluate(() => calls.filter(c => c.command === 'develop_workflow' && c.args.request.action === 'apply').at(-1).args.request.fields);
+    assert.ok(syncedFields.includes('masks') && !syncedFields.includes('sharpen'));
     const synced=await page.evaluate(async()=> (await __TAURI__.core.invoke('get_develop',{id:2})).settings);
     assert.deepEqual(synced.masks,localRecipe.masks);
     await page.check('#auto-sync');
@@ -2248,6 +2264,7 @@ async function run() {
     await page.click('#mcp-close');
     assert.equal(await page.locator('#preferences-open').count(), 0);
     await page.evaluate(() => window.listeners['open-preferences']({payload:null}));
+    await page.click('#preferences-ai');
     await page.check('#mcp-enabled'); await page.click('#mcp-apply');
     await page.waitForFunction(() => document.querySelector('#mcp-status').textContent.includes('接続を受け付け'));
     if (process.env.AE_UI_SCREENSHOT) await page.screenshot({path:process.env.AE_UI_SCREENSHOT.replace('.png','-mcp.png')});

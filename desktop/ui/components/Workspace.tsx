@@ -38,15 +38,15 @@ export function Workspace() {
               <p className="panel-note">カタログを切り替えると、編集を保存して再起動します。</p>
             </details>
           </details>
-          <fieldset id="develop-left-controls" className="develop-left"><label className="preset-picker">プリセット<select id="develop-preset"><option value="">選択…</option><option value="neutral">初期設定</option><option value="mono">モノクロ・コントラスト</option><option value="vivid">鮮やか</option></select></label>
+          <fieldset id="develop-left-controls" className="develop-left"><div id="develop-left-panels"></div>
             <details id="film-looks" className="panel film-looks" open><summary>フィルムルック</summary>
               <button type="button" data-film-look="" aria-pressed="true">なし</button>
               {Object.entries(filmLooks).map(([id, name]) =>
                 <button key={id} type="button" data-film-look={id} aria-pressed="false">{name}</button>)}
               <div id="develop-film" hidden></div>
               <p id="film-grain-override" className="panel-note" hidden>「効果」の粒子の適用量を0にすると、フィルムの粒を調整できます。</p>
-            </details><div id="develop-left-panels"></div></fieldset>
-          <details id="develop-history-panel" className="panel" open hidden><summary>ヒストリー</summary><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
+            </details></fieldset>
+          <details id="develop-history-panel" className="panel" open hidden><summary>ヒストリー</summary><details className="history-options"><summary>履歴の操作</summary><label>履歴クリック時<select id="history-action"><option value="restore">復元</option><option value="reference">比較基準に指定</option><option value="rename">名前変更</option></select></label><input id="history-name" maxLength={80} placeholder="新しい名前" aria-label="新しい名前" hidden /></details><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
           <details id="folder-panel" className="panel folder-panel" open>
             <summary className="panel-heading"><h2>フォルダー</h2><button id="add-small" className="small-icon" aria-label="フォルダを追加"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14" /></svg></button></summary>
             <div id="folder-content">
@@ -91,6 +91,7 @@ export function Workspace() {
           <div className="develop-save-tools"><p id="develop-status" role="status">写真を選択してください</p><button id="develop-reload" hidden>変更を破棄して読み直す</button><button id="develop-save">今すぐ保存</button></div>
           <button id="toggle-filters" className="toolbar-end" aria-label="ライブラリフィルターを切り替え" aria-expanded="false" title={"ライブラリフィルター (\\\\)"}><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 5 5" /></svg></button>
         </div>
+        <fieldset id="sync-bar" disabled />
       </main>
 
       <aside id="develop-panel" className="develop-panel" aria-label="現像設定" hidden>
@@ -121,11 +122,9 @@ export function Workspace() {
             <select id="develop-lens-model" aria-label="撮影レンズ" hidden></select>
             <p id="develop-lens-status" className="panel-note"></p>
             <label className="develop-check"><input id="develop-ca-auto" type="checkbox" />色収差を自動補正</label>
-            <p id="develop-ca-status" className="panel-note"></p>
             <div id="develop-lens" className="develop-group"></div>
             <label className="develop-check"><input id="develop-defringe" type="checkbox" />フリンジを除去</label>
             <div id="develop-fringe" className="develop-group"></div>
-            <p className="panel-note">効果は100%以上に拡大して確認してください。</p>
           </details>
           <details className="panel"><summary>変形</summary><div id="develop-geometry" className="develop-group"></div></details>
           <details className="panel"><summary>効果</summary><div id="develop-effects" className="develop-group"></div></details>

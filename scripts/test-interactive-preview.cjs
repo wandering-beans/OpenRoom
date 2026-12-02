@@ -6,6 +6,7 @@ module.exports = async function testInteractivePreview(page) {
   });
   await page.click('#toggle-inspector');
   await page.waitForFunction(() => calls.some(c => c.command === 'photo_metadata' && c.args.id === 1));
+  await page.evaluate(() => { for (const id of ['presets-panel','snapshots-panel','develop-history-panel']) document.getElementById(id).open = false; });
   await page.click('#module-develop');
   await page.waitForFunction(() => document.getElementById('full-image').src.includes('develop-1-0-1600'));
   await page.waitForFunction(() => calls.some(c => c.command === 'warm_develop_preview'));
@@ -90,11 +91,13 @@ module.exports = async function testInteractivePreview(page) {
   await page.waitForFunction(() => document.getElementById('full-image').src.includes('develop-1-1-0'));
   // Comparing the same fixed reference across edits needs only the edited full-size frame.
   if (!await page.locator('#sidebar').isVisible()) await page.click('#toggle-sidebar');
+  await page.click('#develop-history-panel > summary');
   await page.waitForFunction(() => calls.some(c => c.command === 'develop_history'));
   await page.waitForFunction(() => document.getElementById('navigator-image').src === document.getElementById('full-image').src);
   await page.click('#snapshots-panel > summary');
   await page.waitForFunction(() => calls.some(c => c.command === 'develop_workflow' && c.args.request.action === 'list' && c.args.request.item_id === 1));
   assert.equal(await page.evaluate(() => calls.some(c => c.command === 'develop_workflow' && c.args.request.action === 'list' && c.args.request.item_id == null)), false);
+  await page.click('.comparison-options > summary');
   await page.selectOption('#compare-mode', 'side');
   await page.waitForFunction(() => document.getElementById('compare-image').src.endsWith('develop-1-0-0'));
   const reference = await page.locator('#compare-image').getAttribute('src');

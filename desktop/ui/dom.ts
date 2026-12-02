@@ -64,7 +64,8 @@ interface Controls {
   'develop-mixer-channel': HTMLSelectElement;
   'develop-mono': HTMLInputElement;
   'develop-paste': HTMLButtonElement;
-  'develop-preset': HTMLSelectElement;
+  'history-name': HTMLInputElement;
+  'snapshot-name': HTMLInputElement;
   'develop-previous': HTMLButtonElement;
   'develop-redo': HTMLButtonElement;
   'develop-reset': HTMLButtonElement;
@@ -150,7 +151,7 @@ interface Controls {
   'selection-reveal': HTMLButtonElement;
   'snapshot-compare': HTMLButtonElement;
   'snapshot-delete': HTMLButtonElement;
-  'snapshot-list': HTMLSelectElement;
+  'snapshot-list': HTMLDivElement;
   'snapshot-rename': HTMLButtonElement;
   'snapshot-restore': HTMLButtonElement;
   'snapshot-save': HTMLButtonElement;
@@ -165,7 +166,7 @@ interface Controls {
   'tone-curve-panel': HTMLDetailsElement;
   'tool-done': HTMLButtonElement;
   'ui-language': HTMLSelectElement;
-  'user-presets': HTMLSelectElement;
+  'user-presets': HTMLDivElement;
   'zoom-in': HTMLButtonElement;
   'zoom-out': HTMLButtonElement;
 }

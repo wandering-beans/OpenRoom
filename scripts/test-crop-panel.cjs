@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 module.exports = async function testCropPanel(page, url) {
+  await page.setViewportSize({width:1320, height:880});
   await page.goto(url);
   await page.click('#module-develop');
   await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-'));
@@ -38,6 +39,14 @@ module.exports = async function testCropPanel(page, url) {
   assert.deepEqual(await shadedPoints(), [true,false]);
   assert.equal(await page.locator('[data-level-grid]').count(), 0);
   assert.equal(await page.locator('[data-crop-grid]').first().isVisible(), false, 'restore the previous overlay preference');
+  async function confirmSliderAngle() {
+    const adjusted = await angleBar.inputValue();
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('#develop-overlay').isVisible(), false, 'Enter after adjusting the slider must finish cropping');
+    await page.locator('.develop-toolstrip [data-tool="crop"]').click();
+    assert.equal(await angleBar.inputValue(), adjusted, 'the confirmed angle must survive reopening');
+  }
+  await confirmSliderAngle();
   await angleBar.focus(); await page.keyboard.down('ArrowRight');
   assert.equal(await page.locator('[data-level-grid]').count(), 2, 'native change must not end a held keyboard gesture');
   const firstKeyAngle = Number(await angleBar.inputValue());
@@ -47,6 +56,7 @@ module.exports = async function testCropPanel(page, url) {
   assert.equal(await page.locator('[data-level-grid]').count(), 2, 'releasing a modifier must not end the angle gesture');
   await page.keyboard.up('ArrowRight');
   assert.equal(await page.locator('[data-level-grid]').count(), 0);
+  await confirmSliderAngle();
   await angleBar.dispatchEvent('pointerdown'); await angleBar.dispatchEvent('pointercancel');
   assert.equal(await page.locator('[data-level-grid]').count(), 0);
   await page.selectOption('#crop-overlay', 'auto');

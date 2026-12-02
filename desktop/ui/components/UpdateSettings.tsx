@@ -114,8 +114,7 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate }: 
     <p className="panel-note">{t('更新を適用すると、編集を保存してアプリを再起動します。')}</p>
     <label className="mcp-enable"><input id="auto-update" type="checkbox" checked={autoUpdate}
       disabled={!preferenceReady || savingPreference || installed}
-      onChange={event => { void savePreference(event.target.checked); }} />{t('起動時に更新を確認')}</label>
-    <p className="panel-note">{t('オンの場合、起動時に更新が見つかると自動で適用し、再起動します。初期設定はオンです。')}</p>
+      onChange={event => { void savePreference(event.target.checked); }} />{t('起動時に自動更新')}</label>
     <p id="auto-update-status" role="status">{preferenceStatus}</p>
     {pendingAuto && <p id="auto-update-waiting" role="status">{t('処理や編集が終わると自動更新します。')}</p>}
     <div className="mcp-actions">
