@@ -1289,10 +1289,7 @@ pub fn prepare_pending(
     progress: impl Fn(&Progress),
 ) -> Result<Progress> {
     let catalog = Catalog::open(&state.db)?;
-    let render_version = advanced_explorer_develop::RENDER_VERSION;
-    let ids = catalog.pending_library_preview_items(
-        None, VERSION, render_version, &format!("{}-raw-library-v1", advanced_explorer_develop::RAW_RENDER_VERSION),
-    )?;
+    let ids = catalog.pending_library_preview_items(None, VERSION, advanced_explorer_develop::RENDER_VERSION)?;
     prepare_batch(state, None, false, Some(ids), progress)
 }
 
@@ -1324,6 +1321,9 @@ fn prepare_batch(
         total,
         ..Default::default()
     };
+    if total > 0 {
+        progress(&report);
+    }
     let mut last_progress = std::time::Instant::now();
     let mut publish = |report: &Progress, force: bool| {
         if force || last_progress.elapsed() >= std::time::Duration::from_millis(100) {
@@ -1977,6 +1977,7 @@ mod tests {
         assert!(!state.library.generate_explicit(&state, id).unwrap());
         let reused_ms = started.elapsed().as_secs_f64() * 1000.;
 
+        prepare_pending(&state, |_| {}).unwrap();
         for raw_developed in [false, true] {
             let record = catalog.library_preview(id).unwrap().unwrap();
             let mut images: Images = serde_json::from_str(record.data.as_ref().unwrap()).unwrap();
@@ -2013,7 +2014,10 @@ mod tests {
             assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_some());
             assert!(!state.library.generate_explicit(&state, id).unwrap());
             std::fs::rename(&offline, &root).unwrap();
-            assert!(state.library.generate_explicit(&state, id).unwrap());
+            if raw_developed {
+                assert_eq!(prepare_pending(&state, |_| {}).unwrap().total, 0);
+            }
+            assert!(state.library.generate_visible(&state, id, true).unwrap());
             assert!(!state.library.outdated_development(&catalog, id).unwrap());
         }
         assert_eq!(catalog.develop_recipe(id).unwrap(), (None, 0));

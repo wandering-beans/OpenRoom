@@ -1728,7 +1728,7 @@ async function preparePreviews(rootId: number | null, pendingOnly: boolean) {
     const avifSupported = await (avifSupport ??= checkAvifSupport());
     while (previewBatches.length) {
       const batch = previewBatches.shift()!;
-      previewProgress = t("プレビュー {0}/{1}枚を準備・{2}枚失敗", 0, '…', 0);
+      previewProgress = batch.pendingOnly ? '' : t("プレビュー {0}/{1}枚を準備・{2}枚失敗", 0, '…', 0);
       showPreviewProgress();
       try {
         const report = await invoke('prepare_library_previews', { ...batch, avifSupported });

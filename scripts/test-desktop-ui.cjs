@@ -500,6 +500,7 @@ async function run() {
     // Hold startup generation and then the first import batch while registering two folders.
     await page.goto(`http://127.0.0.1:${server.address().port}?holdPreviews`);
     await page.waitForFunction(() => window.releasePreviewBatch);
+    assert.equal(await page.locator('#progress').isVisible(), false, 'checking a saved catalog must not show preview preparation');
     await page.evaluate(() => window.listeners['preview-progress']({payload:{total:0,ready:0,failed:0}}));
     assert.equal(await page.locator('#progress').isVisible(), false, 'no startup work must not show a progress banner');
     await page.evaluate(() => window.listeners['preview-progress']({payload:{total:2,ready:1,failed:0}}));
