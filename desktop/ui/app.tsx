@@ -88,6 +88,13 @@ async function setPhotoAttributes(attributes: Partial<Pick<Photo, 'rating' | 'fl
 }
 let visibleDevelopSource = new PreviewSource();
 const comparisonSource = new PreviewSource();
+let regionSource = new PreviewSource();
+let sourceSize: {width: number; height: number} | null = null;
+function clearDevelopRegion() {
+  const image = $('develop-region');
+  if (!image.hidden) { image.hidden = true; image.removeAttribute('src'); }
+  regionSource.clear();
+}
 const develop = createDevelop({
   async addedPhoto(id) {
     await loadFolders();
@@ -95,6 +102,44 @@ const develop = createDevelop({
     $('status').textContent = t('AIノイズ除去した写真をカタログに追加しました。');
   },
   invoke, error: showError,
+  clearRegion: clearDevelopRegion,
+  viewport() {
+    if (!zoom || !sourceSize || currentPreview?.render_width !== sourceSize.width || $('full-image').hidden) return;
+    const photo = $('full-image').getBoundingClientRect(), area = $('image-area');
+    if (!photo.width || !photo.height) return;
+    const view = area.getBoundingClientRect();
+    const sx = sourceSize.width / photo.width, sy = sourceSize.height / photo.height;
+    const left = Math.max(0, Math.floor((view.left - photo.left) * sx));
+    const top = Math.max(0, Math.floor((view.top - photo.top) * sy));
+    const right = Math.min(sourceSize.width, Math.ceil((view.left + area.clientWidth - photo.left) * sx));
+    const bottom = Math.min(sourceSize.height, Math.ceil((view.top + area.clientHeight - photo.top) * sy));
+    const width = right - left, height = bottom - top;
+    if (width > 0 && height > 0 && width * height <= 12_000_000 && width * height < sourceSize.width * sourceSize.height / 2)
+      return [left, top, width, height];
+  },
+  async showRegion(result, current) {
+    const rect = result.region;
+    if (!rect || rect[2] !== result.info.width || rect[3] !== result.info.height) return;
+    const candidate = new PreviewSource();
+    try {
+      const decoded = new Image();
+      decoded.src = candidate.get(result);
+      await decoded.decode();
+      if (!current() || !zoom || $('full-image').hidden) return;
+      const area = $('image-area'), photo = $('full-image').getBoundingClientRect(), view = area.getBoundingClientRect();
+      const sx = photo.width / result.base.source_width, sy = photo.height / result.base.source_height;
+      const image = $('develop-region');
+      Object.assign(image.style, {
+        left: `${area.scrollLeft + photo.left - view.left - area.clientLeft + rect[0] * sx}px`,
+        top: `${area.scrollTop + photo.top - view.top - area.clientTop + rect[1] * sy}px`,
+        width: `${rect[2] * sx}px`, height: `${rect[3] * sy}px`,
+      });
+      clearDevelopRegion();
+      regionSource = candidate;
+      image.src = decoded.src;
+      image.hidden = false;
+    } finally { if (regionSource !== candidate) candidate.clear(); }
+  },
   fitPreviewBound(size, renderedBound = 1600) {
     if (zoom) return 0;
     const photo = size ?? $('full-image');
@@ -124,6 +169,7 @@ const develop = createDevelop({
     applyZoom();
   },
   placeholder(item) {
+    sourceSize = null;
     const key = item && itemKey(item);
     const image = $('full-image');
     image.onload = image.onerror = null;
@@ -167,13 +213,17 @@ const develop = createDevelop({
     decoded.src = src;
     try { await decoded.decode(); } catch (error) { candidate.clear(); throw error; }
     if (!current()) { candidate.clear(); return false; }
+    clearDevelopRegion();
+    sourceSize = {width: result.base.source_width, height: result.base.source_height};
     visibleDevelopSource.clear();
     visibleDevelopSource = candidate;
     // Changing preview resolution must not shrink a photo viewed at 100% while dragging.
     const displayScale = interactive && currentPreview
       ? Math.max(currentPreview.render_width, currentPreview.render_height) / Math.max(result.info.width, result.info.height) : 1;
+    const sameAspect = interactive && currentPreview && Math.abs(result.info.height - result.info.width * currentPreview.render_height / currentPreview.render_width) <= 1;
     currentPreview = { path: result.path, inline_image: src, width: result.info.width, height: result.info.height,
-      render_width: Math.round(result.info.width * displayScale), render_height: Math.round(result.info.height * displayScale), bound: 1600 };
+      render_width: Math.round(result.info.width * displayScale),
+      render_height: sameAspect ? currentPreview!.render_height : Math.round(result.info.height * displayScale), bound: 1600 };
     const image = $('full-image');
     image.alt = items[selected]?.name || t("現像プレビュー");
     $('view-message').hidden = true;
@@ -424,7 +474,7 @@ async function setModule(name: Module) {
   $('sidebar').hidden = !sidebarVisible[name];
   updatePanelButton('sidebar');
   ++viewEpoch; ++qualityEpoch;
-  if (!isDevelop) { $('full-image').hidden = true; visibleDevelopSource.clear(); }
+  if (!isDevelop) { $('full-image').hidden = true; visibleDevelopSource.clear(); clearDevelopRegion(); }
   $('library-inspector').hidden = true;
   document.body.classList.toggle('develop-mode', isDevelop);
   for (const module of ['library', 'develop']) {
@@ -1356,6 +1406,7 @@ function loupeViewport() {
   return {width, height};
 }
 function applyZoom() {
+  clearDevelopRegion();
   zoomAnchor = null;
   const image = $('full-image');
   image.classList.toggle('can-pan', Boolean(zoom) && viewMode === 'loupe');

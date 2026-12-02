@@ -57,7 +57,7 @@ def main():
         shutil.copytree(root / 'licenses', notices / 'third-party')
         for name in ['LICENSE', 'COPYRIGHT.md', 'THIRD_PARTY.md', 'DISCLAIMER.md', 'TERMS.md']:
             shutil.copy2(root / name, notices / name)
-        for name in ['source.json', 'float-preview.patch', 'metadata-time.patch', 'lens-candidates.patch', 'COPYING.GPL-3.0']:
+        for name in ['source.json', 'float-preview.patch', 'metadata-time.patch', 'lens-candidates.patch', 'preview-region.patch', 'COPYING.GPL-3.0']:
             shutil.copy2(root / 'native/rtengine' / name, notices / name)
         prefix = Path(os.environ['OPENROOM_MSYS2_PREFIX'])
         shutil.copytree(prefix / 'share/licenses', notices / 'msys2')

@@ -1,4 +1,4 @@
-//! Up to seven display-size inputs, with the interactive decoder warmed only for the selection.
+//! Prepare the selected display before its neighbors. Its RAW worker can also serve slider drafts.
 use super::*;
 use std::{
     collections::HashMap,
@@ -18,8 +18,6 @@ pub struct Prefetch {
     generation: AtomicUsize,
     selection: Mutex<Selection>,
     job: tokio::sync::Mutex<()>,
-    #[cfg(desktop_rtengine)]
-    warm_job: tokio::sync::Mutex<()>,
     pub(super) base_job: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -51,8 +49,6 @@ impl Prefetch {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.replace(Vec::new());
         let _job = self.job.lock().await;
-        #[cfg(desktop_rtengine)]
-        let _warm = self.warm_job.lock().await;
         let _base = self.base_job.lock().await;
         let mut selection = self.selection.lock().unwrap();
         selection.ids.clear();
@@ -171,38 +167,13 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
     let Some(version) = prefetch.replace(ids.clone()) else {
         return Ok(());
     };
-    // The selected photo must not queue behind a neighbor's full-size render.
-    #[cfg(desktop_rtengine)]
-    if let Some(&id) = ids.first()
-        && (!cfg!(test) || std::env::var_os("AE_TEST_EXECUTABLE").is_some())
-    {
-        let selected = prefetch.clone();
-        let db = state.db.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            let _warm = selected.warm_job.lock().await;
-            let selection = selected.clone();
-            let _ = work(move || {
-                let obsolete = || !selection.selected(id);
-                if obsolete() { return Ok(()); }
-                let catalog = Catalog::open(&db)?;
-                let source = catalog.source_path(id)?;
-                if !engine::is_native_raw(&source) { return Ok(()); }
-                let (recipe, _) = catalog.develop_recipe(id)?;
-                let settings = recipe.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
-                crate::rtengine_worker::warm_interactive(&source, &settings, None,
-                    || crate::library_previews::CameraMatch::lookup(&db, id, &source).and_then(|m| m.gain),
-                    &obsolete)
-            }).await;
-        });
-    }
     tauri::async_runtime::spawn(async move {
         let _job = prefetch.job.lock().await;
         let selected = ids.first().copied();
         for id in ids {
             // Prepare the selection as soon as navigation settles. Neighbors can wait.
             let quiet = if Some(id) == selected {
-                Duration::from_millis(150)
+                Duration::from_millis(40)
             } else {
                 Duration::from_secs(1)
             };
@@ -216,13 +187,6 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                 {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
-                }
-                // Give first input a head start before a speculative display renderer uses the same cores.
-                // No foreground request waits on this lock.
-                #[cfg(desktop_rtengine)]
-                if Some(id) == selected {
-                    drop(prefetch.warm_job.lock().await);
-                    if prefetch.generation.load(Ordering::SeqCst) != version { return; }
                 }
                 let foreground = state.library.updates.generation.load(Ordering::SeqCst);
                 let copied = state.clone();
@@ -250,9 +214,7 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                     let is_selected = Some(id) == selected;
                     let cancelled = || flight.removed.load(Ordering::SeqCst)
                         || (is_selected && !cache.selected(id));
-                    // Import is producing the same display-size photo. Leave the
-                    // interactive worker warm, but let an actual Develop request
-                    // decide whether another 1600px render is needed.
+                    // Let the current import finish the same display-size photo.
                     let display_needed = copied.library.batch.try_lock().is_ok()
                         && cache.get(id, &request).is_none() && cached(&request).is_none();
                     if display_needed {
@@ -365,6 +327,7 @@ fn write_frame(directory: &Path, rendered: engine::RenderedImage, mut info: Base
     advanced_explorer_media::write_preview(&output, &rendered.image)?;
     engine::refresh_raw_profile(&mut info);
     Ok(DevelopedPreview {
+        region: None,
         source_version: String::new(), // The parent attaches its validated source key on delivery.
         path: output.to_string_lossy().into_owned(),
         png: Vec::new(),

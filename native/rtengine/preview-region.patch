@@ -1,0 +1,175 @@
+diff --git a/rtengine/improccoordinator.cc b/rtengine/improccoordinator.cc
+index a2a4226..1a68310 100644
+--- a/rtengine/improccoordinator.cc
++++ b/rtengine/improccoordinator.cc
+@@ -355,7 +355,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
+         }
+     }
+ 
+-    if (((todo & ALL) == ALL) || (todo & M_MONITOR) || panningRelatedChange || (highDetailNeeded && prevdemo != PD_Sidecar)) {
++    if ((openroomLinearOnly && (todo & M_INIT)) || ((todo & ALL) == ALL) || (todo & M_MONITOR) || panningRelatedChange || (highDetailNeeded && prevdemo != PD_Sidecar)) {
+         bwAutoR = bwAutoG = bwAutoB = -9000.f;
+ 
+         if (todo == CROP && ipf.needsPCVignetting()) {
+@@ -762,7 +762,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
+ 
+             // Will (re)allocate the preview's buffers
+             setScale(scale);
+-            PreviewProps pp(0, 0, fw, fh, scale);
++            PreviewProps pp = previewArea(fw, fh, scale);
+             // Tells to the ImProcFunctions' tools what is the preview scale, which may lead to some simplifications
+             ipf.setScale(scale);
+             // Build the reduced sensor sums on the first WB edit, never during a one-shot render.
+@@ -856,7 +856,8 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
+             }
+ 
+ 
+-            ipf.firstAnalysis(orig_prev, *params, vhist16);
++            // OpenRoom publishes its histogram after the final color transform.
++            if (!openroomLinearOnly) ipf.firstAnalysis(orig_prev, *params, vhist16);
+         }
+   
+         oprevi = orig_prev;
+@@ -2873,7 +2874,7 @@ void ImProcCoordinator::setScale(int prevscale)
+     imgsrc->getFullSize(fw, fh, tr);
+ 
+     // OpenRoom explicitly selects its interactive preview bound.
+-    PreviewProps pp(0, 0, fw, fh, prevscale);
++    PreviewProps pp = previewArea(fw, fh, prevscale);
+     imgsrc->getSize(pp, nW, nH);
+ 
+     if (nW != pW || nH != pH) {
+diff --git a/rtengine/improccoordinator.h b/rtengine/improccoordinator.h
+index 4f49da9..c37a271 100644
+--- a/rtengine/improccoordinator.h
++++ b/rtengine/improccoordinator.h
+@@ -401,6 +401,10 @@ protected:
+ public:
+     // OpenRoom owns geometry and display conversion; borrow this until the next update.
+     bool openroomLinearOnly = false;
++    PreviewProps openroomRegion{0, 0, 0, 0, 1};
++    PreviewProps previewArea(int w, int h, int skip) const {
++        return openroomLinearOnly && openroomRegion.getWidth() ? openroomRegion : PreviewProps(0, 0, w, h, skip);
++    }
+     const Imagefloat* openroomFloat() const { return orig_prev; }
+ 
+     ImProcCoordinator ();
+diff --git a/rtengine/improcfun.h b/rtengine/improcfun.h
+index f8b1ed2..f7887d2 100644
+--- a/rtengine/improcfun.h
++++ b/rtengine/improcfun.h
+@@ -19,6 +19,7 @@
+  */
+ #pragma once
+ 
++#include <atomic>
+ #include <memory>
+ #include <vector>
+ 
+@@ -167,6 +168,8 @@ class ImProcFunctions
+ //   static cmsUInt8Number* Mempro = NULL;
+ 
+ public:
++    // Set only for an OpenRoom lens-corrected tile. Report any missing interpolation neighbors.
++    std::atomic_bool* openroomMissingSource = nullptr;
+     enum class Median {
+         TYPE_3X3_SOFT,
+         TYPE_3X3_STRONG,
+diff --git a/rtengine/iptransform.cc b/rtengine/iptransform.cc
+index cd921a4..f617a02 100644
+--- a/rtengine/iptransform.cc
++++ b/rtengine/iptransform.cc
+@@ -1274,6 +1274,11 @@ void ImProcFunctions::transformGeneral(bool highQuality, Imagefloat *original, I
+                 Dy -= yc;
+                 yc -= sy;
+ 
++                if (openroomMissingSource && xc + sx >= 0 && xc + sx < oW && yc + sy >= 0 && yc + sy < oH
++                    && ((sx > 0 && xc < 1) || (sx + original->getWidth() < oW && xc >= original->getWidth() - 2)
++                     || (sy > 0 && yc < 1) || (sy + original->getHeight() < oH && yc >= original->getHeight() - 2))) {
++                    openroomMissingSource->store(true, std::memory_order_relaxed);
++                }
+                 // Convert only valid pixels
+                 if (yc >= 0 && yc < original->getHeight() && xc >= 0 && xc < original->getWidth()) {
+                     // multiplier for vignetting correction
+diff --git a/rtengine/rawimagesource.cc b/rtengine/rawimagesource.cc
+index 9b7810c..43d9764 100644
+--- a/rtengine/rawimagesource.cc
++++ b/rtengine/rawimagesource.cc
+@@ -909,16 +909,16 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
+ 
+     const bool planar = ri->getSensorType() == ST_BAYER || ri->getSensorType() == ST_FUJI_XTRANS || ri->get_colors() == 1 || ri->get_colors() == 3;
+     const size_t pixels = size_t(imwidth) * imheight;
+-    // At most 48 MiB per worker. Full-size RGB planes already contain the single-pixel samples.
++    // The drag grid (at most 3 MiB) must not evict the display grid (at most 48 MiB).
++    // Single-pixel samples at original size are already in the demosaiced RGB planes.
+     const bool cache = cacheWbSums && planar && skip > 1 && !doClip && !iscolor && pixels <= 4 * 1024 * 1024;
+     const std::array<int, 5> grid{{sx1, sy1, imwidth, imheight, skip}};
+-    const bool reuseSums = cache && wbPreviewSums && wbPreviewGrid == grid;
+-    if (!reuseSums) {
+-        wbPreviewSums.reset();
+-        if (cache) {
+-            wbPreviewSums.reset(new (std::nothrow) std::array<float, 3>[pixels]);
+-            wbPreviewGrid = grid;
+-        }
++    if (!cacheWbSums) wbSamples = {};
++    auto& samples = wbSamples[pixels > 256 * 1024];
++    const bool reuseSums = cache && samples.sums && samples.grid == grid;
++    if (cache && !reuseSums) {
++        samples.sums.reset(new (std::nothrow) std::array<float, 3>[pixels]);
++        samples.grid = grid;
+     }
+ 
+ #ifdef _OPENMP
+@@ -938,7 +938,7 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
+             int i = sy1 + skip * ix;
+             i = std::min(i, maxy - skip); // avoid trouble
+ 
+-            auto* sums = wbPreviewSums ? wbPreviewSums.get() + size_t(ix) * imwidth : nullptr;
++            auto* sums = cache && samples.sums ? samples.sums.get() + size_t(ix) * imwidth : nullptr;
+             if (reuseSums) {
+                 for (int j = 0; j < imwidth; ++j) {
+                     line_red[j] = sums[j][0] * rm;
+@@ -1819,7 +1819,7 @@ void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lens
+ 
+ void RawImageSource::demosaic(const RAWParams &raw, bool autoContrast, double &contrastThreshold, bool cache)
+ {
+-    wbPreviewSums.reset();
++    wbSamples = {};
+     assert(checkRawDataDimensions(rawData, *ri, W, H));
+ 
+     MyTime t1, t2;
+@@ -2612,7 +2612,7 @@ void RawImageSource::retinex(const ColorManagementParams& cmp, const RetinexPara
+ 
+ void RawImageSource::flush()
+ {
+-    wbPreviewSums.reset();
++    wbSamples = {};
+     for (auto &buffer : rawDataBuffer) {
+         buffer.reset();
+     }
+diff --git a/rtengine/rawimagesource.h b/rtengine/rawimagesource.h
+index 931a89f..ab67d25 100644
+--- a/rtengine/rawimagesource.h
++++ b/rtengine/rawimagesource.h
+@@ -52,8 +52,11 @@ private:
+ 
+ protected:
+     MyMutex getImageMutex;  // locks getImage
+-    std::unique_ptr<std::array<float, 3>[]> wbPreviewSums;
+-    std::array<int, 5> wbPreviewGrid{};
++    struct WbSamples {
++        std::unique_ptr<std::array<float, 3>[]> sums;
++        std::array<int, 5> grid{};
++    };
++    std::array<WbSamples, 2> wbSamples;
+ 
+     int W, H;
+     ColorTemp camera_wb;
+@@ -152,6 +155,7 @@ public:
+     void        getWBMults  (const ColorTemp &ctemp, const procparams::RAWParams &raw, std::array<float, 4>& scale_mul, float &autoGainComp, float &rm, float &gm, float &bm) const override;
+     void        getImage    (const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const procparams::ToneCurveParams &hrp, const procparams::RAWParams &raw, bool cacheWbSums = false) override;
+     eSensorType getSensorType () const override;
++    bool supportsPreviewRegion() const { return !fuji && !d1x; }
+     bool        isMono () const override;
+     ColorTemp   getWB () const override
+     {

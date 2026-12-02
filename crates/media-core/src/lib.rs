@@ -81,6 +81,24 @@ pub fn write_preview(destination: &Path, pixels: &image::RgbaImage) -> Result<()
     Ok(())
 }
 
+/// Large editor previews are read immediately by the webview. Store opaque pixels in
+/// lossless RGB so the transient working cache needs neither deflate nor an alpha plane.
+pub fn write_display_preview(destination: &Path, pixels: &image::RgbaImage) -> Result<()> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use std::io::Write;
+    let file = std::fs::File::create_new(destination)?;
+    let mut output = std::io::BufWriter::with_capacity(256 * 1024, file);
+    let encoder = PngEncoder::new_with_quality(&mut output, CompressionType::Uncompressed, FilterType::NoFilter);
+    if pixels.as_raw().chunks_exact(4).all(|p| p[3] == 255) {
+        let rgb: Vec<u8> = pixels.as_raw().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        encoder.write_image(&rgb, pixels.width(), pixels.height(), image::ExtendedColorType::Rgb8)?;
+    } else {
+        encoder.write_image(pixels, pixels.width(), pixels.height(), image::ExtendedColorType::Rgba8)?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
 /// The interactive preview uses the same lossless encoding without writing a cache file.
 pub fn encode_preview(output: impl std::io::Write, pixels: &image::RgbaImage) -> Result<()> {
     encode_png(output, pixels, pixels.width(), pixels.height(), image::ExtendedColorType::Rgba8)

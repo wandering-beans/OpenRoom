@@ -109,6 +109,7 @@ fn frontend_benchmark_server() {
                 struct Input {
                     settings: Settings,
                     bound: u32,
+                    region: Option<[u32; 4]>,
                     #[serde(default)]
                     binary: bool,
                 }
@@ -118,7 +119,7 @@ fn frontend_benchmark_server() {
                     &develop,
                     id,
                     input.settings,
-                    PreviewTarget::Display(input.bound),
+                    PreviewTarget::display(input.bound, input.region),
                     input.binary,
                 ));
                 match result {

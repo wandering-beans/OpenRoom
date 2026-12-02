@@ -172,6 +172,8 @@ async function run() {
                 const metaLength = binary && new DataView(result).getUint32(result.byteLength - 4, true);
                 const frame = binary ? JSON.parse(new TextDecoder().decode(new Uint8Array(result, result.byteLength - 4 - metaLength, metaLength))) : result;
                 call.render_ms = frame.info.elapsed_ms;
+                call.width = frame.info.width;
+                call.height = frame.info.height;
                 window.realRenderedExposure = args.settings.exposure;
                 return result;
               } finally { window.realPreviewPending--; }

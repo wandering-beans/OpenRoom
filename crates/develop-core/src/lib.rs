@@ -393,15 +393,7 @@ fn geometry_mapping(
     width: f32,
     height: f32,
 ) -> Option<impl Fn(f32, f32) -> (f32, f32) + '_> {
-    let transformed = settings.angle != 0.
-        || settings.perspective_h != 0.
-        || settings.perspective_v != 0.
-        || settings.scale != 100.
-        || settings.distortion != 0.
-        || settings.aspect != 0.
-        || settings.offset_x != 0.
-        || settings.offset_y != 0.;
-    if !transformed {
+    if !settings.has_geometry_transform() {
         return None;
     }
     let (sine, cosine) = (-settings.angle.to_radians()).sin_cos();
@@ -933,7 +925,7 @@ fn finish_preview(
     info: &BaseInfo,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(RgbaImage, [Vec<u32>; 3])> {
-    #[cfg(all(target_os = "windows", feature = "direct3d"))]
+    #[cfg(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal")))]
     if settings.film_look.is_none() && !settings.constrain_crop && let Some(frame) = transform.gpu_preview(&pixels, settings) {
         ensure!(!cancelled(), "現像対象が変更されました。");
         return Ok(frame);

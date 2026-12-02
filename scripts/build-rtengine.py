@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def run(*args, **kwargs):
@@ -113,6 +114,25 @@ def apply_patch(source, patch):
         subprocess.run([*git, "-"], input=change, check=True)
 
 
+def apply_engine_patches(source, patches):
+    # The viewport patch extends the existing floating-point and lens patches. Compare the
+    # working tree with their combined result without touching the pinned checkout's index.
+    git = ["git", "-C", str(source)]
+    with tempfile.TemporaryDirectory() as directory:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
+        subprocess.run([*git, "read-tree", "HEAD"], env=env, check=True)
+        for patch in patches:
+            subprocess.run([*git, "apply", "--cached", "-"], env=env, check=True,
+                           input=patch.read_bytes().replace(b'\r\n', b'\n'))
+        def matches():
+            return subprocess.run([*git, "diff", "--quiet", "--"], env=env).returncode == 0
+        if not matches():
+            for patch in patches:
+                apply_patch(source, patch)
+            if not matches():
+                raise RuntimeError("rtengine source has changes outside the recorded patches")
+
+
 def build_engine(root, bridge, pin, cache, source, build):
     if not source.exists():
         local = os.environ.get("OPENROOM_RTENGINE_SOURCE")
@@ -125,15 +145,8 @@ def build_engine(root, bridge, pin, cache, source, build):
     actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     if actual != pin["commit"]:
         raise RuntimeError("rtengine source does not match native/rtengine/source.json")
-    patches = [bridge / "float-preview.patch", bridge / "metadata-time.patch", bridge / "lens-candidates.patch"]
-    for patch in patches:
-        apply_patch(source, patch)
-    actual_patch = subprocess.check_output([
-        "git", "-C", str(source), "diff", "--abbrev=7", "--no-ext-diff", "--no-color", "--binary", "HEAD", "--"])
-    expected = b"".join(patch.read_bytes().replace(b"\r\n", b"\n") for patch in patches)
-    # The patches touch disjoint files; Git sorts the combined diff by filename.
-    if sorted(actual_patch.split(b"diff --git ")) != sorted(expected.split(b"diff --git ")):
-        raise RuntimeError("rtengine source has changes outside the recorded patches")
+    apply_engine_patches(source, [bridge / name for name in
+                         ("float-preview.patch", "metadata-time.patch", "lens-candidates.patch", "preview-region.patch")])
     common = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DOPENROOM_ENGINE_ONLY=ON", f"-DOPENROOM_BRIDGE_DIR={bridge.as_posix()}",
         "-DWITH_SYSTEM_FMT=ON", "-DWITH_SYSTEM_LIBRAW=ON", "-DWITH_JXL=OFF",

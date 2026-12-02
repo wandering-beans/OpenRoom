@@ -5,6 +5,7 @@ async function measure(page) {
   await page.click('#module-develop');
   const idle = () => page.waitForFunction(() => realPreviewPending === 0 && /^(?:data:image\/png|blob:)/.test(document.querySelector('#full-image').src) && document.querySelector('#full-image').complete, null, {timeout:120000});
   await idle();
+  if (process.argv.includes('--viewport-race')) return checkViewportRace(page);
   await page.waitForTimeout(2500);
   const results = [];
   for (const field of ['exposure','exposure','raw_temperature','raw_tint','contrast']) {
@@ -55,3 +56,38 @@ async function measure(page) {
   await writeFile(process.env.AE_LATENCY_REPORT,JSON.stringify({surface:`${process.env.AE_WEBKIT?'WebKit':'Chromium'} native pointer events + real RAW worker; image load timestamps`,idle_after_initial_preview_ms:2500,results},null,2));
 }
 module.exports={measure};
+
+// Requires the real RAW benchmark server. Hold a decoded viewport response across a change of zoom.
+async function checkViewportRace(page) {
+  await page.click('#navigator-100');
+  await page.waitForFunction(() => {
+    const full = calls.filter(c => c.command === 'develop_preview' && c.args.bound === 0).at(-1);
+    return full?.end && document.getElementById('full-image').naturalWidth === full.width;
+  });
+  await page.evaluate(() => {
+    const native = window.__TAURI__.core.invoke;
+    window.visibleTiles = 0;
+    const tile = document.getElementById('develop-region');
+    tile.addEventListener('load', () => { if (!tile.hidden) ++window.visibleTiles; });
+    window.__TAURI__.core.invoke = async (name, args) => {
+      const result = await native(name, args);
+      if (name === 'develop_preview' && args.region && !window.releaseViewport)
+        await new Promise(resolve => { window.releaseViewport = resolve; });
+      return result;
+    };
+  });
+  const slider = page.locator('#develop-exposure');
+  await slider.scrollIntoViewIfNeeded();
+  const box = await slider.boundingBox();
+  await page.mouse.click(box.x + box.width * .72, box.y + box.height / 2);
+  await page.waitForFunction(() => typeof window.releaseViewport === 'function');
+  const start = await page.evaluate(() => calls.length);
+  await page.locator('#navigator-fit').evaluate(button => button.click());
+  await page.evaluate(() => window.releaseViewport());
+  await page.waitForFunction(start => {
+    const fit = calls.slice(start).filter(c => c.command === 'develop_preview' && c.args.bound >= 1600).at(-1);
+    return fit?.end && document.getElementById('full-image').naturalWidth === fit.width;
+  }, start);
+  assert.equal(await page.evaluate(() => window.visibleTiles), 0);
+  assert.ok(await page.locator('#develop-region').isHidden());
+}

@@ -12,6 +12,7 @@ struct CachedSession {
     key: (PathBuf, u64, std::time::SystemTime, u32, usize),
     session: Session,
     source_edge: u32,
+    high_quality: bool,
 }
 static SESSION: Mutex<Option<CachedSession>> = Mutex::new(None);
 static INITIALIZED: OnceLock<Result<(), String>> = OnceLock::new();
@@ -62,6 +63,13 @@ fn native(
     bound: u32,
     adjustments: &Adjustments,
 ) -> Result<Rendered> {
+    native_view(source, pixels, bound, adjustments, None, false)
+}
+
+fn native_view(
+    source: &Path, pixels: Option<&image::Rgba32FImage>, bound: u32, adjustments: &Adjustments,
+    region: Option<[u32; 4]>, shared_draft: bool,
+) -> Result<Rendered> {
     let mut cached = SESSION
         .lock()
         .map_err(|_| anyhow::anyhow!("rtengine session failed"))?;
@@ -86,32 +94,29 @@ fn native(
     {
         key.3 = 0;
     }
-    if cached.as_ref().is_none_or(|hit| hit.key != key) {
+    let high_quality = bound != 384 || shared_draft;
+    let same_sensor = |hit: &CachedSession| pixels.is_none() && hit.key.4 == 0 && can_reuse_raw(source)
+        && hit.key.0 == key.0 && hit.key.1 == key.1 && hit.key.2 == key.2;
+    let reuse_projection = cached.as_ref().is_some_and(|hit| same_sensor(hit) && hit.high_quality && high_quality);
+    if !reuse_projection && cached.as_ref().is_none_or(|hit| hit.key != key || hit.high_quality != high_quality) {
         let previous = cached.take();
         let _load = crate::timing::start("native-open");
-        let session = if let Some(mut previous) = previous.filter(|old| {
-            pixels.is_none()
-                && can_reuse_raw(source)
-                && matches!((old.key.3, bound),
-                    (384, 1600) | (1600, 384) | (0 | 1600 | 4096, 0 | 1600 | 4096))
-                && old.key.4 == 0
-                && old.key.0 == key.0
-                && old.key.1 == key.1
-                && old.key.2 == key.2
-        }) {
-            previous.session.at_preview_size(bound)?
+        let open_bound = if shared_draft { 1600 } else { bound };
+        let session = if let Some(mut previous) = previous.filter(same_sensor) {
+            previous.session.at_preview_size(open_bound)?
         } else {
-            Session::open(source, pixels, bound)?
+            Session::open(source, pixels, open_bound)?
         };
         *cached = Some(CachedSession {
             key,
             session,
             source_edge: u32::MAX,
+            high_quality,
         });
     }
     let cached = cached.as_mut().unwrap();
     let _render = crate::timing::start("native-render");
-    let rendered = cached.session.render(adjustments)?;
+    let rendered = cached.session.render_view(adjustments, bound, region)?;
     cached.source_edge = rendered.source_width.max(rendered.source_height);
     if cached.key.3 >= cached.source_edge {
         cached.key.3 = 0;
@@ -144,26 +149,38 @@ pub struct RawPreviewStage {
     adjustments: Adjustments,
     base: WorkingImage,
     info: BaseInfo,
+    region: Option<[u32; 4]>,
+    shared_draft: bool,
 }
 
 impl RawPreviewStage {
     pub fn render(
         cached: &mut Option<Self>, source: &Path, bound: u32, settings: &Settings, gain: Option<f32>,
     ) -> Result<(crate::RenderedImage, BaseInfo)> {
+        Self::render_view(cached, source, bound, settings, gain, None, false)
+    }
+
+    pub fn render_view(
+        cached: &mut Option<Self>, source: &Path, bound: u32, settings: &Settings, gain: Option<f32>,
+        region: Option<[u32; 4]>, shared_draft: bool,
+    ) -> Result<(crate::RenderedImage, BaseInfo)> {
         let start = std::time::Instant::now();
         ensure!(matches!(bound, 0 | 384 | 1600 | 4096), "Invalid RAW preview size");
         settings.validate()?;
+        ensure!(!shared_draft || bound == 384, "Invalid interactive RAW preview size");
+        ensure!(region.is_none() || (bound == 0 && settings.can_render_region()), "Invalid RAW preview region");
         let metadata = source.metadata()?;
         let key = (source.to_owned(), metadata.len(), metadata.modified()?, bound);
         // Native RAW detail scale is calculated from sensor dimensions inside the engine.
         let adjustments = adjustments(settings, true, 1.);
         if cached.as_ref().is_none_or(|stage| stage.key != key || stage.adjustments != adjustments
+            || stage.region != region || stage.shared_draft != shared_draft
             || gain.is_some_and(|g| stage.info.camera_saturation != Some(g))) {
             *cached = None;
-            let (mut base, matched) = prepare_raw_adjusted(source, bound, &adjustments, gain)?;
+            let (mut base, matched) = prepare_raw_view(source, bound, &adjustments, gain, region, shared_draft)?;
             let info = base.info.clone();
             finish_raw_stage(&mut base, matched);
-            *cached = Some(Self { key, adjustments, base, info });
+            *cached = Some(Self { key, adjustments, base, info, region, shared_draft });
         }
         let stage = cached.as_ref().unwrap();
         let mut frame = crate::render(&stage.base, &remaining(settings, true), &|| false)?;
@@ -206,16 +223,21 @@ fn prepare_raw_adjusted(
     adjustments: &Adjustments,
     gain: Option<f32>,
 ) -> Result<(WorkingImage, bool)> {
+    prepare_raw_view(source, bound, adjustments, gain, None, false)
+}
+
+fn prepare_raw_view(source: &Path, bound: u32, adjustments: &Adjustments, gain: Option<f32>,
+    region: Option<[u32; 4]>, shared_draft: bool) -> Result<(WorkingImage, bool)> {
     let source = source.canonicalize()?;
     let (camera_saturation, reference) = match gain.filter(|v| (0.75..=1.8).contains(v)) {
         Some(gain) => (Some(gain), None),
         None => camera_saturation(&source)?,
     };
     let rendered = match reference.filter(|_| {
-        bound == 384 && *adjustments == Adjustments::default() && can_reuse_raw(&source)
+        bound == 384 && !shared_draft && *adjustments == Adjustments::default() && can_reuse_raw(&source)
     }) {
         Some(frame) => frame,
-        None => native(&source, None, bound, adjustments)?,
+        None => native_view(&source, None, bound, adjustments, region, shared_draft)?,
     };
     let mut pixels = rendered.pixels;
     if bound > 0 {
@@ -395,6 +417,28 @@ pub fn remaining(settings: &Settings, is_raw: bool) -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires AE_PREVIEW_PHOTO pointing to a supported RAW"]
+    fn viewport_matches_full_pixels_after_switching_preview_scales() {
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
+        let mut stage = None;
+        let neutral = Settings::default();
+        let (_, base) = RawPreviewStage::render(&mut stage, &source, 1600, &neutral, None).unwrap();
+        let edited = Settings { exposure: 0.65, raw_temperature: Some(5000.), ..neutral.clone() };
+        let (_, _) = RawPreviewStage::render_view(&mut None, &source, 384, &edited, base.camera_saturation, None, true).unwrap();
+        let w = (base.source_width / 3).max(1);
+        let h = (base.source_height / 3).max(1);
+        for (x, y, lens_profile) in [(0, 0, false), (base.source_width - w, base.source_height - h, true)] {
+            let settings = Settings { lens_profile, raw_temperature: Some(5500. + x as f32 / 10.), ..edited.clone() };
+            let (tile, _) = RawPreviewStage::render_view(&mut stage, &source, 0, &settings, base.camera_saturation, Some([x,y,w,h]), false).unwrap();
+            let (full, _) = RawPreviewStage::render(&mut stage, &source, 0, &settings, base.camera_saturation).unwrap();
+            assert!(tile.image == image::imageops::crop_imm(&full.image, x, y, w, h).to_image());
+            assert_eq!(full.info.histogram, crate::histogram(&full.image));
+        }
+        assert!(!Settings { clarity: 20., ..neutral.clone() }.can_render_region());
+        assert!(!Settings { flip_h: true, ..neutral }.can_render_region());
+    }
 
     #[test]
     #[ignore = "requires AE_PREVIEW_PHOTO pointing to a supported RAW"]

@@ -3,16 +3,23 @@ const assert = require('node:assert/strict');
 const {writeFile} = require('node:fs/promises');
 const adaptive = process.env.AE_ADAPTIVE_PREVIEW !== '0';
 
+async function showOriginal(page) {
+  await page.click('#high-quality');
+  await page.waitForFunction(() => {
+    const last = calls.filter(c => c.command === 'develop_preview').at(-1);
+    const image = document.getElementById('full-image');
+    return last?.args.bound === 0 && !last.args.region && last.end && !realPreviewPending
+      && image.complete && image.naturalWidth === last.width && image.naturalHeight === last.height;
+  }, null, {timeout:120000});
+}
+
 async function measure(page) {
   await page.click('#module-develop');
   await page.waitForFunction(() => /^(?:data:image\/png|blob:)/.test(document.querySelector('#full-image').src) && document.querySelector('#full-image').naturalWidth > 0, null, {timeout:120000});
   if (process.env.AE_CONTINUOUS) return measureContinuous(page);
   const results = [];
   for (const bound of [1600, 0]) {
-    if (bound === 0) {
-      await page.click('#high-quality');
-      await page.waitForFunction(() => calls.filter(c => c.command === 'develop_preview').at(-1)?.args.bound === 0 && window.realPreviewPending === 0, null, {timeout:120000});
-    }
+    if (bound === 0) await showOriginal(page);
     for (const [name, detail, field] of [['tone',false,'exposure'], ['detail',true,'exposure'], ['detail',true,'contrast'], ['detail',true,'sharpen']]) {
       const values = {exposure:0,contrast:12,highlights:-25,shadows:20,vibrance:15,sharpen:detail ? 40 : 0,
         texture:detail ? 15 : 0,clarity:detail ? 10 : 0,noise_luma:detail ? 15 : 0};
@@ -77,7 +84,7 @@ module.exports={measure};
 async function measureContinuous(page) {
   const results = [];
   for (const bound of [1600, 0]) {
-    if (bound === 0) await page.click('#high-quality');
+    if (bound === 0) await showOriginal(page);
     for (const detail of [false, true]) for (const field of ['exposure', 'contrast']) {
       await page.evaluate(detail => {
         for (const [field,value] of Object.entries({exposure:0,contrast:0,sharpen:detail?40:0,noise_luma:detail?15:0,texture:detail?15:0,clarity:detail?10:0})) {

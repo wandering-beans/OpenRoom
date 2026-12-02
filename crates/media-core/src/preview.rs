@@ -133,6 +133,20 @@ mod tests {
     }
 
     #[test]
+    fn display_png_preserves_opaque_and_transparent_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        for alpha in [255, 37] {
+            let path = dir.path().join(format!("{alpha}.png"));
+            let pixels = image::RgbaImage::from_fn(7, 5, |x, y| image::Rgba([
+                (x * 29) as u8, (y * 41) as u8, 83, if x == y { alpha } else { 255 },
+            ]));
+            crate::write_display_preview(&path, &pixels).unwrap();
+            assert_eq!(image::open(&path).unwrap().into_rgba8(), pixels);
+            assert!(crate::write_display_preview(&path, &pixels).is_err());
+        }
+    }
+
+    #[test]
     fn unprofiled_sixteen_bit_conversion_matches_float_path() {
         let dir = tempfile::tempdir().unwrap();
         let pixels = image::ImageBuffer::from_fn(256, 256, |x, y| {

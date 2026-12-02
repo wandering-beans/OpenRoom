@@ -144,6 +144,22 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub(crate) fn has_geometry_transform(&self) -> bool {
+        self.angle != 0. || self.perspective_h != 0. || self.perspective_v != 0.
+            || self.scale != 100. || self.distortion != 0. || self.aspect != 0.
+            || self.offset_x != 0. || self.offset_y != 0.
+    }
+
+    /// A tile can be processed independently only when output coordinates and neighborhoods
+    /// have no effect on the remaining color pipeline. Native lens and detail filters handle
+    /// their own full-frame dependencies before delivering a tile.
+    pub fn can_render_region(&self) -> bool {
+        self.crop == [0., 0., 1., 1.] && self.quarter_turns == 0 && !self.flip_h && !self.flip_v
+            && !self.has_geometry_transform() && !self.constrain_crop
+            && self.texture == 0. && self.clarity == 0. && self.vignette == 0. && self.grain == 0.
+            && self.film_look.is_none() && self.masks.iter().all(|mask| !mask.enabled)
+    }
+
     /// Version 1 defaults are part of the on-disk format; changing them requires a new version.
     pub fn catalog_recipe(&self) -> Result<String> {
         self.validate()?;

@@ -134,8 +134,9 @@ input[type="range"]:disabled { cursor: default; opacity: .5; }
 .tile-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10px; margin-top: 8px; color: #333; }
 .tile-rating { display: block; text-align: left; color: #f2f2f2; font-size: 11px; letter-spacing: 1px; min-height: 15px; }
 #viewer { position: absolute; inset: 0; clip-path: inset(0); }
-#image-area { height: 100%; padding: 17px 24px; overflow: auto; display: flex; align-items: safe center; justify-content: safe center; background: #949494; -webkit-user-select: none; user-select: none; }
+#image-area { position: relative; height: 100%; padding: 17px 24px; overflow: auto; display: flex; align-items: safe center; justify-content: safe center; background: #949494; -webkit-user-select: none; user-select: none; }
 #image-area img { -webkit-user-drag: none; }
+#develop-region { position: absolute; pointer-events: none; }
 #full-image { object-fit: contain; max-width: 100%; max-height: 100%; flex: none; }
 #view-message { position: absolute; left: 50%; bottom: 15px; transform: translateX(-50%); margin: 0; padding: 7px 12px; max-width: 90%; font-size: 11px; text-align: center; background: #333d; color: #ddd; }
 #empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #3d3d3d; padding: 20px; text-align: center; }

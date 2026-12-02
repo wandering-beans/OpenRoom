@@ -29,6 +29,10 @@ struct Request {
     camera_saturation: Option<f32>,
     #[serde(default)]
     prepare: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    region: Option<[u32; 4]>,
+    #[serde(default)]
+    shared_draft: bool,
     source: PathBuf,
     bound: u32,
     settings: Settings,
@@ -311,6 +315,8 @@ pub fn render(
         &mut Request {
             library: Some(false),
             camera_saturation: working.info.camera_saturation,
+            region: None,
+            shared_draft: false,
             prepare: false,
             source,
             bound,
@@ -340,6 +346,8 @@ pub fn prepare(
         &mut Request {
             library: Some(false),
             camera_saturation,
+            region: None,
+            shared_draft: false,
             prepare: true,
             source: source.clone(),
             bound,
@@ -371,18 +379,23 @@ fn request(
     } else {
         &FULL
     };
-    let mut worker = loop {
+    let mut worker = lock_workers(slot, cancelled)?;
+    worker.select(&request.source, request.bound);
+    exchange(&mut worker.current, false, request, working, cancelled)
+}
+
+fn lock_workers<'a>(slot: &'a Mutex<Workers>, cancelled: &(dyn Fn() -> bool + Sync))
+    -> Result<std::sync::MutexGuard<'a, Workers>> {
+    loop {
         ensure!(!cancelled(), "現像対象が変更されました。");
         match slot.try_lock() {
-            Ok(worker) => break worker,
+            Ok(worker) => return Ok(worker),
             Err(std::sync::TryLockError::WouldBlock) => {
                 std::thread::sleep(Duration::from_millis(5))
             }
             Err(error) => anyhow::bail!("rtengine worker lock failed: {error}"),
         }
-    };
-    worker.select(&request.source, request.bound);
-    exchange(&mut worker.current, false, request, working, cancelled)
+    }
 }
 
 fn exchange(
@@ -429,6 +442,11 @@ pub(super) fn warm_interactive(
     if cancelled() || (cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none()) {
         return Ok(());
     }
+    if working.is_none() {
+        let source = source.canonicalize()?;
+        // The selected RAW already has an active or ready display decoder.
+        if FULL.try_lock().map_or(true, |slot| full_source_ready(&slot, &source)) { return Ok(()); }
+    }
     let Ok(mut worker) = INTERACTIVE.try_lock() else {
         return Ok(());
     };
@@ -450,6 +468,8 @@ pub(super) fn warm_interactive(
 fn raw_request(source: PathBuf, bound: u32, camera_saturation: Option<f32>, settings: &Settings) -> Request {
     Request {
         library: Some(false),
+        region: None,
+        shared_draft: false,
         camera_saturation,
         prepare: false,
         source,
@@ -463,13 +483,28 @@ fn raw_request(source: PathBuf, bound: u32, camera_saturation: Option<f32>, sett
 // Cold display requests publish a disk cache entry. Later adjustments can return inline.
 pub(super) fn display_loaded(source: &Path) -> bool {
     let Ok(source) = source.canonicalize() else { return false };
+    FULL.try_lock().ok().is_some_and(|slot| full_source_ready(&slot, &source))
+}
+
+// A released slider can catch its last draft holding this worker. Wait for that response
+// before deciding whether the settled 1600px edit needs a disk-cache render.
+pub(super) fn display_ready(source: &Path, cancelled: &(dyn Fn() -> bool + Sync)) -> Result<bool> {
+    let source = source.canonicalize()?;
+    let workers = lock_workers(&FULL, cancelled)?;
+    Ok(full_source_ready(&workers, &source))
+}
+
+fn full_source_ready(slot: &Workers, source: &Path) -> bool {
     let Ok(metadata) = source.metadata() else { return false };
     let Ok(modified) = metadata.modified() else { return false };
-    FULL.try_lock().ok().is_some_and(|slot| {
-        slot.current.as_ref().and_then(|w| w.loaded.as_ref()) == Some(&(source, 1600, metadata.len(), modified))
+    slot.current.as_ref().is_some_and(|worker| {
+        worker.loaded.as_ref().is_some_and(|(path, _, len, time)|
+            path == source && *len == metadata.len() && *time == modified)
+            && worker.source_id == crate::library_previews::file_id(source)
     })
 }
 
+#[cfg(test)]
 pub(super) fn raw_preview(
     source: &Path,
     bound: u32,
@@ -477,7 +512,23 @@ pub(super) fn raw_preview(
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(RenderedImage, BaseInfo)> {
+    raw_view(source, bound, camera_saturation, settings, None, false, cancelled)
+}
+
+pub(super) fn raw_view(source: &Path, bound: u32, camera_saturation: Option<f32>, settings: &Settings,
+    region: Option<[u32; 4]>, interactive: bool, cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(RenderedImage, BaseInfo)> {
     let mut input = raw_request(source.canonicalize()?, bound, camera_saturation, settings);
+    input.region = region;
+    if interactive && bound == 384 && let Ok(mut workers) = FULL.try_lock()
+        && full_source_ready(&workers, &input.source) {
+        input.shared_draft = true;
+        ensure!(!cancelled(), "現像対象が変更されました。");
+        // Drain this small response even when a newer gesture arrives, keeping the decoded sensor.
+        let frame = exchange(&mut workers.current, false, &mut input, None, &|| false)?;
+        ensure!(!cancelled(), "現像対象が変更されました。");
+        return raw_result(frame, &input.source);
+    }
     raw_result(request(&mut input, None, cancelled)?, &input.source)
 }
 
@@ -532,6 +583,8 @@ pub fn library(
         let reply = exchange(slot, true,
             &mut Request {
                 library: Some(true),
+                region: None,
+                shared_draft: false,
                 camera_saturation: gain,
                 source: source.to_owned(),
                 bound: 1600,
@@ -602,6 +655,7 @@ pub fn run(import: bool) -> Result<()> {
     let mut output = std::io::BufWriter::new(std::io::stdout());
     let mut resident = None;
     let mut raw_stage = None;
+    let mut draft_stage = None;
     let mut last_source = None;
     loop {
         let mut line = String::new();
@@ -638,6 +692,7 @@ pub fn run(import: bool) -> Result<()> {
                 // Raster inputs and pre-calibrated RAWs can leave different native caches active.
                 resident = None;
                 raw_stage = None;
+                draft_stage = None;
                 engine::release_raw_source()?;
                 last_source = Some(request.source.clone());
             }
@@ -647,8 +702,9 @@ pub fn run(import: bool) -> Result<()> {
             if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 0 | 384 | 1600 | 4096)
                 && engine::is_native_raw(&request.source) {
                 resident = None;
-                return engine::RawPreviewStage::render(&mut raw_stage, &request.source, request.bound,
-                    &request.settings, request.camera_saturation).map(Some);
+                let stage = if request.shared_draft { &mut draft_stage } else { &mut raw_stage };
+                return engine::RawPreviewStage::render_view(stage, &request.source, request.bound,
+                    &request.settings, request.camera_saturation, request.region, request.shared_draft).map(Some);
             }
             raw_stage = None;
             let metadata = std::fs::metadata(&request.source)?;

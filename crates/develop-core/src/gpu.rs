@@ -14,7 +14,7 @@ struct MaskParameters {
 
 enum Frame<'a> {
     InPlace(&'a mut Rgba32FImage),
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     Preview(&'a Rgba32FImage, &'a mut image::RgbaImage, &'a mut [[u32; 256]; 3]),
 }
 
@@ -50,9 +50,9 @@ unsafe extern "C" {
         transfer_bytes: usize,
         source: *const u8,
         source_bytes: usize,
-        #[cfg(target_os = "windows")] preview_input: *const f32,
-        #[cfg(target_os = "windows")] rgba: *mut u8,
-        #[cfg(target_os = "windows")] histogram: *mut u32,
+        #[cfg(any(target_os = "macos", target_os = "windows"))] preview_input: *const f32,
+        #[cfg(any(target_os = "macos", target_os = "windows"))] rgba: *mut u8,
+        #[cfg(any(target_os = "macos", target_os = "windows"))] histogram: *mut u32,
         #[cfg(target_os = "linux")] allow_test_cpu_device: bool,
     ) -> bool;
 }
@@ -66,7 +66,7 @@ impl ColorTransform {
         self.apply_gpu_color(Frame::InPlace(pixels), settings, 0, MaskParameters::default())
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn gpu_preview(&self, pixels: &Rgba32FImage, settings: &Settings)
         -> Option<(image::RgbaImage, [Vec<u32>; 3])> {
         let (width, height) = pixels.dimensions();
@@ -127,7 +127,7 @@ impl ColorTransform {
     ) -> bool {
         let pixels = match &frame {
             Frame::InPlace(image) => &**image,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Frame::Preview(image, ..) => *image,
         };
         if !self.gpu_supported(pixels) {
@@ -236,7 +236,7 @@ impl ColorTransform {
         let allow_test_cpu_device =
             cfg!(test) && std::env::var("OPENROOM_TEST_VULKAN_CPU").as_deref() == Ok("1");
         let pixel_bytes = pixels.len() * 4;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let (in_place, preview_input, rgba, histogram) = match frame {
             Frame::InPlace(image) => (image.as_mut_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()),
             Frame::Preview(input, output, bins) => {
@@ -244,9 +244,9 @@ impl ColorTransform {
                 (std::ptr::null_mut(), input.as_ptr(), output.as_mut_ptr(), bins.as_mut_ptr().cast::<u32>())
             }
         };
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
         let Frame::InPlace(in_place) = frame;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
         let in_place = in_place.as_mut_ptr();
         // SAFETY: the bridge is synchronous. Packed output has independent storage, and only
         // the in-place path receives a writable float buffer.
@@ -264,11 +264,11 @@ impl ColorTransform {
                 transfer.len() * 4,
                 shader.as_ptr(),
                 shader.len(),
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 preview_input,
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 rgba,
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 histogram,
                 #[cfg(target_os = "linux")]
                 allow_test_cpu_device,
@@ -287,9 +287,9 @@ impl ColorTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
-    #[ignore = "requires a Direct3D device"]
+    #[ignore = "requires a Metal or Direct3D device"]
     fn packed_preview_matches_float_readback_and_cpu_histogram() {
         use image::{Rgba, Rgba32FImage};
         let input = Rgba32FImage::from_fn(1021, 683, |x,y| Rgba([

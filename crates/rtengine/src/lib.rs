@@ -87,10 +87,9 @@ unsafe extern "C" {
         bound: u32,
     ) -> *mut c_void;
     fn openroom_rt_reopen(session: *mut c_void, bound: u32) -> *mut c_void;
-    fn openroom_rt_render(
-        session: *mut c_void,
-        adjustments: *const Adjustments,
-        frame: *mut Frame,
+    fn openroom_rt_render_view(
+        session: *mut c_void, adjustments: *const Adjustments, bound: u32,
+        region: *const u32, frame: *mut Frame,
     ) -> i32;
     fn openroom_rt_copy(session: *mut c_void, pixels: *mut f32, count: usize) -> i32;
     fn openroom_rt_close(session: *mut c_void);
@@ -170,6 +169,7 @@ fn initialize() -> Result<()> {
 
 pub struct Session {
     handle: NonNull<c_void>,
+    bound: u32,
 }
 // Native sessions have no thread affinity. The caller serializes all engine calls,
 // including destruction, and the bridge waits for its asynchronous update to finish.
@@ -214,7 +214,7 @@ impl Session {
             openroom_rt_open(source.as_ptr(), pointer, width, height, bound)
         })
         .ok_or_else(error)?;
-        Ok(Self { handle })
+        Ok(Self { handle, bound })
     }
     /// Start an independent preview processor over this session's decoded RAW (0 is full size).
     pub fn at_preview_size(&mut self, bound: u32) -> Result<Self> {
@@ -224,10 +224,16 @@ impl Session {
             .map_err(|_| anyhow::anyhow!("rtengine session failed"))?;
         let handle = NonNull::new(unsafe { openroom_rt_reopen(self.handle.as_ptr(), bound) })
             .ok_or_else(error)?;
-        Ok(Self { handle })
+        Ok(Self { handle, bound })
     }
 
     pub fn render(&mut self, adjustments: &Adjustments) -> Result<Rendered> {
+        self.render_view(adjustments, self.bound, None)
+    }
+
+    /// Reproject the current demosaic. Regions are in full-size, oriented sensor coordinates.
+    pub fn render_view(&mut self, adjustments: &Adjustments, bound: u32, region: Option<[u32; 4]>) -> Result<Rendered> {
+        ensure!(bound <= 4096 && (region.is_none() || bound == 0), "Invalid RAW preview view");
         let _guard = ENGINE
             .lock()
             .map_err(|_| anyhow::anyhow!("rtengine session failed"))?;
@@ -266,11 +272,11 @@ impl Session {
             "Invalid native lens corrections"
         );
         // Frame data remain bridge-owned until the next render or session destruction.
-        ensure!(
-            unsafe { openroom_rt_render(self.handle.as_ptr(), adjustments, &mut frame) } == 0,
-            "{}",
-            error()
-        );
+        let status = unsafe {
+            openroom_rt_render_view(self.handle.as_ptr(), adjustments, bound,
+                region.as_ref().map_or(std::ptr::null(), |rect| rect.as_ptr()), &mut frame)
+        };
+        ensure!(status == 0, "{}", error());
         ensure!(
             frame.width > 0
                 && frame.height > 0

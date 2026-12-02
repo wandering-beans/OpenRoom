@@ -6,7 +6,7 @@ import { ColorGrading } from './components/ColorGrading';
 import type { ReactNode } from 'react';
 import type { Invoke } from './backend';
 import { filmLooks } from './models';
-import type { Recipe, Settings, SettingsPatch, SettingKey, NumericSetting, Photo, PhotoMetadata, DevelopedPreview, RawInfo, HistoryRow, ErrorHandler } from './models';
+import type { Recipe, Settings, SettingsPatch, SettingKey, NumericSetting, Photo, PhotoMetadata, DevelopedPreview, PreviewRegion, RawInfo, HistoryRow, ErrorHandler } from './models';
 type SliderPath = [NumericSetting] | ['local', string] | ['curves' | 'mixer' | 'grading', number, number] | ['crop', number];
 import { element as $ } from './dom';
 import { t, language, metadataValue } from './i18n';
@@ -50,10 +50,13 @@ const fields: Record<string, [NumericSetting, string, number, number, number?][]
   ],
 };
 export function createDevelop({
-  invoke, show, placeholder, showStored, selectedKey, compare, saved, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
+  invoke, show, viewport, showRegion, clearRegion, placeholder, showStored, selectedKey, compare, saved, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
 }: {
   invoke: Invoke;
   show(result: DevelopedPreview, interactive: boolean, current: () => boolean): Promise<boolean>;
+  viewport(): PreviewRegion | undefined;
+  showRegion(result: DevelopedPreview, current: () => boolean): Promise<void>;
+  clearRegion(): void;
   placeholder(item: Photo | null): void;
   showStored(item: Photo, revision: number, current: () => boolean): Promise<void>;
   selectedKey(): string | null;
@@ -69,7 +72,7 @@ export function createDevelop({
   let conflict: Recipe | null = null;
   let loading = false, saving = false, exporting = false, before = false;
   let bound: 0 | 1600 | 'fit' = 1600;
-  let epoch = 0, renderToken = 0, running: false | { bound: number } = false, pending = false, timer: ReturnType<typeof setTimeout> | undefined;
+  let epoch = 0, renderToken = 0, running: false | { bound: number; viewport: boolean } = false, pending = false, timer: ReturnType<typeof setTimeout> | undefined;
   let gestureTimer: ReturnType<typeof setTimeout> | undefined, saveTimer: ReturnType<typeof setTimeout> | undefined, saveTask: Promise<boolean> | null = null, saveFailed = false, syncFailed = false, leaving = false;
   let undo: Settings[] = [], redo: Settings[] = [], clipboard: SettingsPatch | null = null, gesture: Settings | null = null, gestureOwner: HTMLElement | null = null;
   let interacting = false;
@@ -112,6 +115,7 @@ export function createDevelop({
     prepareGesture(owner);
     if (interacting) return;
     interacting = true;
+    clearRegion();
     ++renderToken;
     clearTimeout(saveTimer);
     if (running && running.bound !== 384) {
@@ -457,7 +461,7 @@ export function createDevelop({
   }
   function schedule(continuous = false) {
     pending = true;
-    if (!continuous) ++renderToken;
+    if (!continuous) { ++renderToken; clearRegion(); }
     if (!timer && !running) timer = setTimeout(() => {timer=undefined;render();}, 0);
   }
   let comparisonFrame: {settings: Settings; requested: number; size: number; result: DevelopedPreview} | null = null;
@@ -465,7 +469,7 @@ export function createDevelop({
     if (!active || !item || !settings || running || !pending) return;
     const finalBound = bound === 'fit' ? fitPreviewBound() : bound;
     const previewBound = interacting ? 384 : finalBound, gestureRender = interacting;
-    const flight = {bound: previewBound};
+    const flight = {bound: previewBound, viewport: false};
     running = flight; pending = false;
     const token = renderToken, selection = epoch, key = selectedKey(), id = item.id;
     const current = () => running === flight && active && selection === epoch && token === renderToken && key === selectedKey();
@@ -484,7 +488,17 @@ export function createDevelop({
     }
     async function preview(recipe: Settings, size: number, main = false) {
       const args = {id, settings: recipe, bound: size};
-      let result = await invoke('develop_preview', args);
+      const region = main && size === 0 && rawInfo && !before && !tools.comparison() ? viewport() : undefined;
+      let result: DevelopedPreview;
+      if (region) {
+        flight.viewport = true;
+        const first = await invoke('develop_preview', {...args, region}).catch(() => null);
+        if (!current()) throw new Error('Preview cancelled');
+        if (first && !first.region) return {result: first, size};
+        if (first) await showRegion(first, current).catch(() => {});
+        if (!current()) throw new Error('Preview cancelled');
+      }
+      result = await invoke('develop_preview', args);
       while (current()) {
         const next = nextSize(result, size);
         if (next === size) break;
@@ -536,6 +550,7 @@ export function createDevelop({
     }
   }
   async function select(next: Photo | null | undefined) {
+    clearRegion();
     clearTimeout(gestureTimer);
     clearTimeout(saveTimer);
     const selection = ++epoch;
@@ -837,6 +852,14 @@ export function createDevelop({
       finally { leaving = false; buttons(); }
     },
     highQuality() { if (active && settings) { bound = 0; schedule(); } },
-    fitToView() { if (bound === 0) bound = 'fit'; },
+    fitToView() {
+      if (bound !== 0) return;
+      bound = 'fit';
+      if (running && running.viewport && fitPreviewBound() !== 0) {
+        running = false;
+        invoke('cancel_develop_preview').catch(error);
+        schedule();
+      }
+    },
   };
 }

@@ -87,13 +87,10 @@ float grain_noise(float x, float y) {
     float bottom = hash_noise(ix, iy+1) * (1.f-fx) + hash_noise(ix+1, iy+1) * fx;
     return top * (1.f-fy) + bottom * fy;
 }
-kernel void correct_color(device float4* pixels [[buffer(0)]],
-    constant Parameters& p [[buffer(1)]], device const float* tone [[buffer(2)]],
-    device const float* curves [[buffer(3)]], device const float* transfer [[buffer(4)]],
-    uint index [[thread_position_in_grid]]) {
+float4 corrected(float4 pixel, uint index, constant Parameters& p, device const float* tone,
+                 device const float* curves, device const float* transfer) {
     uint width = p.dimensions_flags.x, height = p.dimensions_flags.y, flags = p.dimensions_flags.z;
-    if (index >= width * height) return;
-    float3 rgb = pixels[index].rgb;
+    float3 rgb = pixel.rgb;
     uint mask_kind = (flags >> 12) & 7u;
     float weight = 1.f;
     if (mask_kind != 0u) {
@@ -103,7 +100,7 @@ kernel void correct_color(device float4* pixels [[buffer(0)]],
         float3 encoded = mask_kind >= 3u ? srgb3(rgb, transfer) : float3(0.f, 0.f, 0.f);
         weight = local_mask_weight(mask_kind, xy, encoded, p.mask_ends, p.mask_controls,
                                    p.mask_target, (flags & 32768u) != 0u);
-        if (weight == 0.f) return;
+        if (weight == 0.f) return pixel;
     }
     if (flags & 2u) rgb = multiply(p.white_balance, rgb);
     if (flags & 1024u) {
@@ -200,8 +197,43 @@ kernel void correct_color(device float4* pixels [[buffer(0)]],
         rgb += noise*strength;
     }
     if (mask_kind != 0u) {
-        float3 original = pixels[index].rgb;
+        float3 original = pixel.rgb;
         rgb = original + (linear3(rgb, transfer) - original) * weight;
     }
-    pixels[index] = float4(rgb,pixels[index].a);
+    return float4(rgb, pixel.a);
+}
+
+kernel void correct_color(device float4* pixels [[buffer(0)]],
+    constant Parameters& p [[buffer(1)]], device const float* tone [[buffer(2)]],
+    device const float* curves [[buffer(3)]], device const float* transfer [[buffer(4)]],
+    uint index [[thread_position_in_grid]]) {
+    if (index < p.dimensions_flags.x * p.dimensions_flags.y)
+        pixels[index] = corrected(pixels[index], index, p, tone, curves, transfer);
+}
+
+kernel void pack_preview(device const float4* pixels [[buffer(0)]],
+    constant Parameters& p [[buffer(1)]], device const float* tone [[buffer(2)]],
+    device const float* curves [[buffer(3)]], device const float* transfer [[buffer(4)]],
+    device uchar4* output [[buffer(5)]], device atomic_uint* histogram [[buffer(6)]],
+    uint index [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
+    uint group [[threads_per_threadgroup]]) {
+    threadgroup atomic_uint bins[768];
+    for (uint i = lane; i < 768; i += group) atomic_store_explicit(&bins[i], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (index < p.dimensions_flags.x * p.dimensions_flags.y) {
+        float4 v = corrected(pixels[index], index, p, tone, curves, transfer);
+        float4 scaled = select(float4(1.f), max(v, 0.f), v < 1.f) * 255.f;
+        uint4 q = uint4(scaled) + select(uint4(0u), uint4(1u), scaled - floor(scaled) >= 0.5f);
+        output[index] = uchar4(q);
+        if (q.a) {
+            atomic_fetch_add_explicit(&bins[q.r], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&bins[256 + q.g], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&bins[512 + q.b], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < 768; i += group) {
+        uint count = atomic_load_explicit(&bins[i], memory_order_relaxed);
+        if (count) atomic_fetch_add_explicit(&histogram[i], count, memory_order_relaxed);
+    }
 }

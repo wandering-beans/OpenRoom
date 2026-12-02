@@ -1,4 +1,4 @@
-import type { Root, Folder, Query, Page, Cursor, Detail, Preview, PhotoMetadata, Settings, SettingsPatch, Recipe, DevelopedPreview, HistoryRow, ScanProgress, PreviewProgress, IndexProgress, Facet, WorkflowRequest, WorkflowResult, SavedRecipe, McpRequest, McpResult } from './models';
+import type { Root, Folder, Query, Page, Cursor, Detail, Preview, PhotoMetadata, Settings, SettingsPatch, Recipe, DevelopedPreview, PreviewRegion, HistoryRow, ScanProgress, PreviewProgress, IndexProgress, Facet, WorkflowRequest, WorkflowResult, SavedRecipe, McpRequest, McpResult } from './models';
 export type Language = 'ja' | 'en';
 export interface TrashPlan { ids: number[]; generation: number }
 export interface AvailableUpdate { version: string; notes: string }
@@ -87,7 +87,7 @@ export interface Commands {
   save_develop: { args: { id: number; settings: Settings; expectedRevision: number; steps: { settings: Settings; label: string }[]; undo?: Settings[] }; result: number };
   develop_history: { args: { id: number; before: number | null }; result: HistoryRow[] };
   history_settings: { args: { id: number; historyId: number }; result: Settings };
-  develop_preview: { args: { id: number; settings: Settings; bound: number }; result: DevelopedPreview };
+  develop_preview: { args: { id: number; settings: Settings; bound: number; region?: PreviewRegion }; result: DevelopedPreview };
   recipe_thumbnail: { args: { id: number; settings: Settings }; result: DevelopedPreview };
   warm_develop_preview: { args: { id: number; settings: Settings }; result: void };
   stored_develop_preview: { args: { id: number; revision: number }; result: Preview | null };

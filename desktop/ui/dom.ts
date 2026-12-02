@@ -52,6 +52,7 @@ interface Controls {
   'curve-output': HTMLInputElement;
   'curve-reset': HTMLButtonElement;
   'descending': HTMLButtonElement;
+  'develop-region': HTMLImageElement;
   'develop-before': HTMLButtonElement;
   'develop-controls': HTMLFieldSetElement;
   'develop-copy': HTMLButtonElement;
