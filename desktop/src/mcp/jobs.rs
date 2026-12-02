@@ -21,10 +21,15 @@ pub struct Job {
     #[serde(skip)]
     pub cancel: Arc<AtomicBool>,
 }
-#[derive(Default)]
 pub struct Jobs {
     entries: Mutex<BTreeMap<String, Job>>,
     next: AtomicU64,
+    session: u64,
+}
+impl Default for Jobs {
+    fn default() -> Self {
+        Self { entries: Mutex::default(), next: AtomicU64::new(0), session: rand::random() }
+    }
 }
 impl Jobs {
     pub fn list(&self) -> Vec<Job> {
@@ -88,7 +93,8 @@ impl Jobs {
                 bail!("Too many active jobs");
             }
         }
-        let id = format!("job-{:016}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
+        // A CLI started after an app restart must not wait for or cancel an unrelated job.
+        let id = format!("job-{:016x}-{:016}", self.session, self.next.fetch_add(1, Ordering::SeqCst) + 1);
         let job = Job {
             id: id.clone(),
             kind: kind.into(),

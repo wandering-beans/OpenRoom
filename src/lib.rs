@@ -21,6 +21,17 @@ use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 pub use workflow::SavedRecipe;
 
+#[derive(Debug)]
+pub struct DevelopRevisionConflict;
+
+impl std::fmt::Display for DevelopRevisionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("現像設定が別のウィンドウで更新されました。再読み込みしてください。")
+    }
+}
+
+impl std::error::Error for DevelopRevisionConflict {}
+
 pub fn normalize(s: &str) -> String {
     s.nfkc().flat_map(char::to_lowercase).collect()
 }
@@ -465,11 +476,11 @@ PRAGMA user_version=9; COMMIT;")?;
                     "INSERT OR IGNORE INTO develop_edits VALUES(?,?,1,?)",
                     params![id, recipe, now()]
                 )? == 1,
-                "現像設定が別のウィンドウで更新されました。再読み込みしてください。"
+                DevelopRevisionConflict
             );
         } else {
             ensure!(transaction.execute("UPDATE develop_edits SET recipe=?,revision=revision+1,updated=? WHERE item_id=? AND revision=?", params![recipe, now(), id, expected_revision])? == 1,
-                "現像設定が別のウィンドウで更新されました。再読み込みしてください。");
+                DevelopRevisionConflict);
         }
         // Read history after the revision write has acquired the writer lock.
         let existing = if replace {

@@ -41,8 +41,10 @@ cp native/rawler/LICENSE "$notices/Rawler-LGPL-2.1.txt"
 for pkg in react react-dom scheduler; do
   cp "desktop/node_modules/$pkg/LICENSE" "$notices/$pkg-LICENSE.txt"
 done
-(cd desktop && npm run tauri -- build --bundles appimage -- --locked)
 target=$(cargo metadata --manifest-path desktop/Cargo.toml --no-deps --format-version 1 | jq -r .target_directory)
+python3 scripts/cargo-release.py build --manifest-path desktop/cli/Cargo.toml --release --locked
+cp "$target/release/openroomctl" dist/ubuntu/openroomctl
+(cd desktop && npm run tauri -- build --bundles appimage -- --locked)
 version=$(node -p "require('./desktop/tauri.conf.json').version")
 cp "$target/release/bundle/appimage/OpenRoom_${version}_amd64.AppImage" "dist/ubuntu/OpenRoom-$version-linux-x86_64.AppImage"
-(cd dist/ubuntu && sha256sum "OpenRoom-$version-linux-x86_64.AppImage" > SHA256SUMS.txt)
+(cd dist/ubuntu && sha256sum "OpenRoom-$version-linux-x86_64.AppImage" openroomctl > SHA256SUMS.txt)

@@ -25,8 +25,9 @@ struct Pending {
     deadline: Instant,
     claimed: bool,
     executing: bool,
+    operation_error: Option<anyhow::Error>,
     stop: CancellationToken,
-    reply: oneshot::Sender<Result<Value, String>>,
+    reply: oneshot::Sender<Result<Value>>,
 }
 #[derive(Default)]
 pub struct Bridge {
@@ -58,6 +59,7 @@ impl Bridge {
                 deadline: Instant::now() + Duration::from_secs(30),
                 claimed: false,
                 executing: false,
+                operation_error: None,
                 stop,
                 reply,
             },
@@ -85,9 +87,7 @@ impl Bridge {
             }
         };
         self.pending.lock().unwrap().remove(&id);
-        result
-            .context("UI disconnected; check current state before retrying")?
-            .map_err(anyhow::Error::msg)
+        result.context("UI disconnected; check current state before retrying")?
     }
     pub fn claim(&self, id: &str) -> Result<UiRequest> {
         let mut pending = self.pending.lock().unwrap();
@@ -116,6 +116,14 @@ impl Bridge {
         request.executing = true;
         Ok(request.request.clone())
     }
+    /// Keep the typed backend failure while the UI acknowledges and releases its editing lock.
+    pub fn operation_failed(&self, id: &str, error: anyhow::Error) -> String {
+        let message = format!("{error:#}");
+        if let Some(pending) = self.pending.lock().unwrap().get_mut(id) {
+            pending.operation_error = Some(error);
+        }
+        message
+    }
     pub fn complete(&self, id: &str, value: Value, error: Option<String>) -> Result<()> {
         let pending = self
             .pending
@@ -123,6 +131,7 @@ impl Bridge {
             .unwrap()
             .remove(id)
             .ok_or_else(|| anyhow::anyhow!("UI request expired"))?;
+        let error = pending.operation_error.or_else(|| error.map(anyhow::Error::msg));
         let _ = pending.reply.send(match error {
             Some(error) => Err(error),
             None => Ok(value),
@@ -149,7 +158,7 @@ impl Bridge {
             .collect();
         for id in queued {
             if let Some(request) = requests.remove(&id) {
-                let _ = request.reply.send(Err("MCP server stopped".into()));
+                let _ = request.reply.send(Err(anyhow::anyhow!("MCP server stopped")));
             }
         }
     }
@@ -185,6 +194,7 @@ mod tests {
                 deadline: Instant::now(),
                 claimed: false,
                 executing: false,
+                operation_error: None,
                 stop: CancellationToken::new(),
                 reply,
             },

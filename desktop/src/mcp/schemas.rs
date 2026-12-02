@@ -1,10 +1,15 @@
 use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
-pub fn tools() -> Vec<Tool> {
+pub fn tools() -> &'static [Tool] {
+    static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(build_tools);
+    &TOOLS
+}
+fn build_tools() -> Vec<Tool> {
     let id = json!({"type":"integer","minimum":1});
     let ids = json!({"type":"array","items":id,"minItems":1,"maxItems":10000,"uniqueItems":true});
     let revision = json!({"type":"integer","minimum":0});
@@ -14,6 +19,7 @@ pub fn tools() -> Vec<Tool> {
             "ids":ids,"text":text,"extensions":{"type":"array","items":text},
             "rating":{"type":"integer","minimum":0,"maximum":5},"rating_mode":{"enum":["gte","eq","lte"]},
             "flags":{"type":"array","items":{"enum":[-1,0,1]}},"labels":{"type":"array","items":{"enum":["","red","yellow","green","blue","purple"]}},
+            "photo_color":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":255},"description":"Filter by indexed photo color as [red, green, blue]"},
             "metadata":{"type":"object","additionalProperties":{"type":"array","items":text}},
             "root_id":id,"folder":text,"tags":{"type":"array","items":text},
             "added_from":{"type":"integer","description":"Unix milliseconds"},"added_to":{"type":"integer","description":"Unix milliseconds"},
@@ -35,14 +41,23 @@ pub fn tools() -> Vec<Tool> {
                 Value::String(_) => "string",
                 _ => "object",
             };
-            (
-                name.clone(),
-                if value.is_null() {
-                    json!({"type":["number","null"],"default":value})
-                } else {
-                    json!({"type":kind,"default":value})
-                },
-            )
+            use advanced_explorer_develop::film::FilmLook::*;
+            let mut field = match name.as_str() {
+                "film_look" => json!({"type":["string","null"],"enum":[Portra, Pro400H, TriX, Velvia, Provia, Ultramax, null]}),
+                "lens_model" => json!({"type":["string","null"],"minLength":1}),
+                "raw_temperature" | "raster_temperature" | "raster_reference_temperature" =>
+                    json!({"type":["number","null"],"minimum":2000,"maximum":60000,"description":"Color temperature in kelvin. Use raw_temperature for RAW and raster_temperature for rendered images."}),
+                "exposure" => json!({"type":"number","minimum":-5,"maximum":5,"description":"Exposure compensation in EV"}),
+                "grading" => json!({"type":"array","minItems":4,"maxItems":4,
+                    "description":"Shadows, midtones, highlights, global. Each is [hue in degrees, saturation, luminance]. Preserve untouched zones from get_develop_settings.",
+                    "items":{"type":"array","minItems":3,"maxItems":3,"prefixItems":[
+                        {"type":"number","minimum":0,"maximum":360},{"type":"number","minimum":0,"maximum":100},{"type":"number","minimum":-100,"maximum":100}
+                    ]}}),
+                "quarter_turns" => json!({"type":"integer","minimum":0,"maximum":3}),
+                _ => json!({"type":kind}),
+            };
+            field["default"] = value.clone();
+            (name.clone(), field)
         })
         .collect::<serde_json::Map<_, _>>();
     let mut patch = object(Value::Object(properties), &[]);
@@ -58,7 +73,8 @@ pub fn tools() -> Vec<Tool> {
         &["color", "aspect_ratio"],
     );
     let options = object(
-        json!({"quality":{"type":"integer","minimum":1,"maximum":100,"default":92},"long_edge":{"type":"integer","minimum":0,"maximum":65535,"default":0},"border":{"anyOf":[{"type":"null"},border]}}),
+        json!({"quality":{"type":"integer","minimum":1,"maximum":100,"default":92},"long_edge":{"type":"integer","minimum":0,"maximum":65535,"default":0},
+            "max_bytes":{"type":"integer","minimum":0,"default":0,"description":"Maximum output file size in bytes; 0 disables the limit"},"border":{"anyOf":[{"type":"null"},border]}}),
         &[],
     );
     let definitions = vec![
@@ -221,7 +237,8 @@ pub fn tools() -> Vec<Tool> {
     ];
     definitions
         .into_iter()
-        .map(|(name, description, properties, required)| {
+        .map(|(name, description, mut properties, required)| {
+            properties["expected_catalog"] = json!({"type":"string","description":"Only run in this catalog. Pass the exact catalog path returned by get_app_state, get_develop_settings or preview_photo."});
             let schema = object(properties, &required).as_object().unwrap().clone();
             let mut tool = Tool::new(name, description, schema);
             let read_only = !super::operations::is_mutation(name)

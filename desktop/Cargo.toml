@@ -5,6 +5,10 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 build = "build.rs"
 
+[workspace]
+members = ["cli"]
+resolver = "3"
+
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 

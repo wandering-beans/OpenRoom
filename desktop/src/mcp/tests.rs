@@ -304,6 +304,10 @@ async fn cancellation_and_duplicate_jobs_are_reported() {
         })
         .unwrap();
     assert!(jobs.start("test", None, |_, _| Ok(Value::Null)).is_err());
+    let restarted = Arc::new(Jobs::default());
+    let next = restarted.start("test", None, |_, _| Ok(Value::Null)).unwrap();
+    assert_ne!(next.id, first.id);
+    assert!(restarted.cancel(&first.id).is_err());
     jobs.cancel(&first.id).unwrap();
     let done = finished(&jobs, &first.id).await;
     assert_eq!(done.status, "cancelled");
@@ -371,9 +375,10 @@ async fn http_roundtrip_lists_tools_searches_previews_edits_and_exports() {
                 let result = ui_operations.execute(request.name, request.arguments).await;
                 match result {
                     Ok(value) => ui_bridge.complete(&request.id, value, None).unwrap(),
-                    Err(error) => ui_bridge
-                        .complete(&request.id, Value::Null, Some(error.to_string()))
-                        .unwrap(),
+                    Err(error) => {
+                        let message = ui_bridge.operation_failed(&request.id, error);
+                        ui_bridge.complete(&request.id, Value::Null, Some(message)).unwrap();
+                    }
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -428,6 +433,18 @@ async fn http_roundtrip_lists_tools_searches_previews_edits_and_exports() {
         edited["result"]["structuredContent"]["revision"], 1,
         "{edited}"
     );
+    for (catalog, expected_revision, code) in [
+        (directory.path().join("other.db"), 1, "catalog_changed"),
+        (operations.state.db.clone(), 0, "revision_conflict"),
+    ] {
+        let rejected: Value = rpc("tools/call", json!({"name":"update_develop_settings",
+            "arguments":{"expected_catalog":catalog, "id":ids[0], "expected_revision":expected_revision,"patch":{"exposure":2.0}}}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(rejected["result"]["isError"], true);
+        assert_eq!(rejected["result"]["structuredContent"]["code"], code);
+    }
+    let (saved, revision) = operations::settings(&Catalog::open(&operations.state.db).unwrap(), ids[0]).unwrap();
+    assert_eq!((saved.exposure, revision), (0.5, 1));
     let exported:Value=rpc("tools/call",json!({"name":"start_export","arguments":{"ids":[ids[0]],"destination":directory.path(),"format":"png"}})).send().await.unwrap().json().await.unwrap();
     let job_id = exported["result"]["structuredContent"]["id"]
         .as_str()
@@ -435,6 +452,48 @@ async fn http_roundtrip_lists_tools_searches_previews_edits_and_exports() {
     let job = finished(&operations.jobs, job_id).await;
     assert_eq!(job.status, "completed");
     assert_eq!(job.result.unwrap()["files"].as_array().unwrap().len(), 1);
+    if let Some(cli) = std::env::var_os("OPENROOM_TEST_CLI") {
+        let db = operations.state.db.clone();
+        let image = directory.path().join("cli.jpg");
+        let first = ids[0];
+        tokio::task::spawn_blocking(move || {
+            let run = |args: &[&str], expected| -> Value {
+                let output = std::process::Command::new(&cli)
+                    .args(["--port", &port.to_string()])
+                    .args(args)
+                    .env("OPENROOM_MCP_TOKEN", authentication)
+                    .output()
+                    .unwrap();
+                assert_eq!(output.status.code(), Some(expected), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+                let body = if output.stdout.is_empty() { output.stderr } else { output.stdout };
+                serde_json::from_slice(&body).unwrap()
+            };
+            let listed = run(&["tools"], 0);
+            for (item, tool) in listed.as_array().unwrap().iter().zip(schemas::tools()) {
+                assert_eq!(item["name"], tool.name.as_ref());
+                let description = run(&["describe", &tool.name], 0);
+                assert_eq!(description["inputSchema"], json!(tool.input_schema));
+            }
+            assert_eq!(listed.as_array().unwrap().len(), schemas::tools().len());
+            let preview = |arguments: Value, path: &Path| {
+                let args = arguments.to_string();
+                let result = run(&["preview_photo", "--json", &args, "--out", path.to_str().unwrap()], 0);
+                assert_eq!(result["revision"], 1);
+                assert!(std::fs::read(path).unwrap().starts_with(&[0xff, 0xd8]));
+                image::open(path).unwrap().to_rgb8().get_pixel(8, 8).0
+            };
+            let base = preview(json!({"id":first,"bound":384}), &image.with_file_name("base.jpg"));
+            let grading = [[0.0_f32; 3], [210.0, 65.0, 0.0], [0.0; 3], [0.0; 3]];
+            let graded = preview(json!({"id":first,"bound":384,"patch":{"grading":grading}}), &image);
+            assert_ne!(base, graded, "changing only midtone grading should change the rendered pixels");
+            let edit = json!({"id":first,"expected_revision":1,"patch":{"grading":grading}}).to_string();
+            let save = ["call", "update_develop_settings", "--json", &edit, "--if-catalog", db.to_str().unwrap()];
+            let saved = run(&save, 0);
+            assert_eq!(saved["revision"], 2);
+            assert_eq!(saved["settings"]["grading"], json!(grading));
+            assert_eq!(run(&save, 5)["code"], "revision_conflict");
+        }).await.unwrap();
+    }
     operations.stop.cancel();
     assert_eq!(
         rpc("tools/list", json!({})).send().await.unwrap().status(),

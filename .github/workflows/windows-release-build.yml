@@ -85,6 +85,8 @@ jobs:
           if ($setup.ExitCode -ne 0) { throw "NSIS exited with $($setup.ExitCode)" }
           $exe = Join-Path $dir 'advanced-explorer-desktop.exe'
           if (-not (Test-Path (Join-Path $dir 'openroom-install-target'))) { throw 'Missing installer marker' }
+          & (Join-Path $dir 'openroomctl.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged CLI failed to start' }
           $env:AE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'openroom-smoke-catalog'
           $app = Start-Process $exe -PassThru
           try {

@@ -65,7 +65,7 @@ jobs:
           python3 scripts/test-rtengine-contract.py .tools/rtengine/build-linux/libopenroom_rtengine.so
           python3 scripts/test-highlight-recovery.py target/release/advanced-explorer-desktop
           cargo test --locked --manifest-path crates/develop-core/Cargo.toml
-          xvfb-run -a cargo test --locked --manifest-path desktop/Cargo.toml
+          OPENROOM_TEST_CLI="$PWD/dist/ubuntu/openroomctl" xvfb-run -a cargo test --workspace --locked --manifest-path desktop/Cargo.toml
           AE_TEST_EXECUTABLE="$PWD/target/release/advanced-explorer-desktop" cargo test --locked --manifest-path desktop/Cargo.toml resident_worker_recovers_after_exit_and_cancellation -- --ignored
           cargo test --locked --manifest-path desktop/Cargo.toml --no-run --message-format=json |
             jq -rs '[.[] | select(.profile.test and .target.name == "advanced-explorer-desktop") | .executable] | unique | select(length == 1) | first' |
@@ -105,6 +105,7 @@ jobs:
           test -s squashfs-root/usr/share/openroom/rtengine/camconst.json
           test -s squashfs-root/usr/share/doc/openroom/LICENSE
           test -s squashfs-root/usr/lib/libopenroom_rtengine.so
+          squashfs-root/usr/bin/openroomctl --version
           export APPIMAGE_EXTRACT_AND_RUN=1
           mkdir -p /tmp/写真
           curl -fLsS --retry 3 "$NEF_URL" -o /tmp/写真/nikon.nef

@@ -76,6 +76,8 @@ jobs:
           python3 scripts/privacy-check.py dist/OpenRoom.app
           codesign --verify --deep --strict dist/OpenRoom.app
           test "$(lipo -archs dist/OpenRoom.app/Contents/MacOS/OpenRoom)" = arm64
+          dist/OpenRoom.app/Contents/MacOS/openroomctl --version
+          OPENROOM_TEST_CLI="$PWD/dist/OpenRoom.app/Contents/MacOS/openroomctl" cargo test --locked --manifest-path desktop/Cargo.toml http_roundtrip_lists_tools_searches_previews_edits_and_exports
           AE_DATA_DIR="$RUNNER_TEMP/openroom-smoke" dist/OpenRoom.app/Contents/MacOS/OpenRoom &
           app_pid=$!
           sleep 10

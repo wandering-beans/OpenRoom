@@ -281,7 +281,7 @@ impl Operations {
                 let input: Photo = serde_json::from_value(args)?;
                 let (settings, revision) = settings(&catalog, input.id)?;
                 Ok(
-                    json!({"id":input.id,"settings":settings,"revision":revision,"defaults":Settings::default()}),
+                    json!({"catalog":self.state.db,"id":input.id,"settings":settings,"revision":revision,"defaults":Settings::default()}),
                 )
             }
             "update_develop_settings" => {
@@ -340,11 +340,10 @@ impl Operations {
                     .iter()
                     .map(|target| -> Result<_> {
                         let (current, revision) = settings(&catalog, target.id)?;
-                        ensure!(
-                            revision == target.expected_revision,
-                            "Revision conflict for photo {}",
-                            target.id
-                        );
+                        if revision != target.expected_revision {
+                            return Err(anyhow::Error::new(advanced_explorer::DevelopRevisionConflict)
+                                .context(format!("Revision conflict for photo {}", target.id)));
+                        }
                         let updated = patched(&current, &patch)?;
                         Ok((
                             target.id,
@@ -380,7 +379,7 @@ impl Operations {
                     })?;
                 let bytes = std::fs::read(image)?;
                 Ok(
-                    json!({"id":input.id,"revision":revision,"info":info,"image_base64":base64::engine::general_purpose::STANDARD.encode(bytes)}),
+                    json!({"catalog":self.state.db,"id":input.id,"revision":revision,"info":info,"image_base64":base64::engine::general_purpose::STANDARD.encode(bytes)}),
                 )
             }
             "get_job" => {

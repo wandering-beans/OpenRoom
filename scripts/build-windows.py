@@ -19,9 +19,15 @@ def main():
     native = json.loads(result)
     target = root / '.tools/windows-bundle'
     target.parent.mkdir(exist_ok=True)
+    cli_manifest = str(root / 'desktop/cli/Cargo.toml')
+    subprocess.run([sys.executable, str(root / 'scripts/cargo-release.py'), 'build',
+                    '--manifest-path', cli_manifest, '--release', '--locked'], cwd=root, check=True)
+    metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--manifest-path', cli_manifest,
+                                                   '--no-deps', '--format-version', '1'], cwd=root))
     with tempfile.TemporaryDirectory(prefix='windows-bundle-', dir=target.parent) as temporary:
         staging = Path(temporary) / 'resources'
         staging.mkdir()
+        shutil.copy2(Path(metadata['target_directory']) / 'release/openroomctl.exe', staging)
         for dll in [native['library'], *native['runtime']]:
             shutil.copy2(dll, staging / Path(dll).name)
         shutil.copytree(native['data'], staging / 'rtengine')

@@ -41,4 +41,4 @@ RAW、JPEG、HEIF、PNG、TIFF、AVIF、PSD、PSBを読み込めます。入力�
 
 左の「カタログを管理」→「コピーを保存」で、評価や現像設定を含むカタログとプレビューをバックアップできます。写真原本は別途バックアップしてください。
 
-[AI連携の設定](MCP.md) · [ライセンス（GPL-3.0-or-later）](LICENSE) · [第三者のライセンス](THIRD_PARTY.md)
+[AI連携とコマンド操作](MCP.md) · [ライセンス（GPL-3.0-or-later）](LICENSE) · [第三者のライセンス](THIRD_PARTY.md)
