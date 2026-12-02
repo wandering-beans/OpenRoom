@@ -43,7 +43,14 @@ fn build_tools() -> Vec<Tool> {
             };
             use advanced_explorer_develop::film::FilmLook::*;
             let mut field = match name.as_str() {
-                "film_look" => json!({"type":["string","null"],"enum":[Portra, Pro400H, TriX, Velvia, Provia, Ultramax, null]}),
+                "film_look" => json!({
+                    "type": ["string", "null"],
+                    "enum": [
+                        Portra, Pro400H, TriX, Velvia, Provia, Ultramax, Gold200,
+                        PortraV1, Pro400HV1, TriXV1, TriXV2, VelviaV1, ProviaV1, UltramaxV1, Gold200V1,
+                        null
+                    ]
+                }),
                 "lens_model" => json!({"type":["string","null"],"minLength":1}),
                 "raw_temperature" | "raster_temperature" | "raster_reference_temperature" =>
                     json!({"type":["number","null"],"minimum":2000,"maximum":60000,"description":"Color temperature in kelvin. Use raw_temperature for RAW and raster_temperature for rendered images."}),

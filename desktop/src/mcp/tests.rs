@@ -47,6 +47,23 @@ fn fixture() -> (tempfile::TempDir, Operations, Vec<i64>) {
     (directory, operations, ids)
 }
 #[test]
+fn develop_patch_advertises_current_and_legacy_film_looks() {
+    let tool = schemas::tools().iter().find(|tool| tool.name == "update_develop_settings").unwrap();
+    let choices = tool.input_schema["properties"]["patch"]["properties"]["film_look"]["enum"]
+        .as_array().unwrap();
+    for (family, current) in [
+        ("portra-400", 2), ("pro-400h", 2), ("tri-x-400", 3), ("velvia-50", 2),
+        ("provia-100f", 2), ("ultramax-400", 2), ("gold-200", 2),
+    ] {
+        for version in 1..=current {
+            let id = format!("{family}-v{version}");
+            assert!(choices.contains(&json!(id)), "missing film look {id}");
+        }
+    }
+    assert!(choices.contains(&Value::Null));
+}
+
+#[test]
 fn authentication_rejects_foreign_origins_hosts_and_old_tokens() {
     let auth = Authentication {
         token: Arc::new("test-secret-abcdefghijklmnopqrstuvwxyz".into()),

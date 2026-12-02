@@ -34,13 +34,14 @@ npm --prefix desktop run tauri -- dev
 | 画面とバックエンド呼び出しの窓口 | [desktop/ui/](../desktop/ui/)、[desktop/ui/backend.ts](../desktop/ui/backend.ts) |
 | ライブラリ・カタログ管理（デスクトップ側） | [desktop/src/library.rs](../desktop/src/library.rs)、[desktop/src/catalogs.rs](../desktop/src/catalogs.rs) |
 | 登録・検索・再接続などの共通処理 | [src/](../src/) |
+| 起動中のアプリを操作するCLIとMCPサーバー | [desktop/cli/](../desktop/cli/)、[desktop/src/mcp/](../desktop/src/mcp/) |
 | 現像の表示と保存 | [desktop/ui/develop.tsx](../desktop/ui/develop.tsx)、[desktop/src/develop.rs](../desktop/src/develop.rs) |
 | 画像の読み込み | [crates/media-core/](../crates/media-core/) |
 | 現像処理 | [crates/develop-core/](../crates/develop-core/) |
 | RAWエンジン境界（macOS・Windows x64） | [crates/rtengine/](../crates/rtengine/)、[native/rtengine/](../native/rtengine/) |
 | 書き出し処理 | [desktop/src/batch_export.rs](../desktop/src/batch_export.rs) |
 
-写真原本と、カタログに保存する情報やカタログに隣接するプレビューの保存先は分けて扱います。MCPクライアントの実装については[開発ガイド](../DEVELOPMENT.md)を参照してください。
+写真原本と、カタログに保存する情報やカタログに隣接するプレビューの保存先は分けて扱います。MCPの接続設定と `openroomctl` の使い方は[AI連携の設定](../MCP.md)を参照してください。
 
 ## 変更した場所に合わせて確かめる
 
@@ -49,10 +50,11 @@ npm --prefix desktop run tauri -- dev
 | 変更した場所 | 実行コマンド | 前提と実行場所 |
 | --- | --- | --- |
 | カタログ・CLI（[src/](../src/)） | `cargo test --locked` | リポジトリ直下（Rust stable） |
+| `openroomctl`（[desktop/cli/](../desktop/cli/)） | `cargo test --manifest-path desktop/Cargo.toml -p openroomctl --locked` | リポジトリ直下（Rust stable） |
 | UIの型・単体テスト（[desktop/ui/](../desktop/ui/)） | `npm --prefix desktop run build` と `npm --prefix desktop run test:unit` | リポジトリ直下（Node依存のみ） |
 | 画面操作テスト | `npm --prefix desktop run test:ui` | 先に `desktop/` でChromiumを導入し、リポジトリ直下で実行 |
 | 現像処理（[crates/develop-core/](../crates/develop-core/)） | `cargo test --manifest-path crates/develop-core/Cargo.toml --locked` | リポジトリ直下（OSネイティブ依存が必要） |
-| デスクトップとの受け渡し（[desktop/src/](../desktop/src/)） | `cargo test --manifest-path desktop/Cargo.toml --locked` | リポジトリ直下（先にフロントをビルドし、OSネイティブ依存を用意） |
+| デスクトップとCLI（[desktop/src/](../desktop/src/)） | `cargo test --manifest-path desktop/Cargo.toml --workspace --locked` | リポジトリ直下（先にフロントをビルドし、OSネイティブ依存を用意） |
 
 画面操作テストを初めて実行する場合は、先に `desktop/` ディレクトリでChromiumを導入してから、リポジトリ直下でテストを実行します。
 
