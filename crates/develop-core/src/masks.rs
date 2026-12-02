@@ -21,6 +21,13 @@ pub struct Shape {
     pub operation: String,
     pub start: [f32; 2],
     pub end: [f32; 2],
+    /// Clockwise radians in image pixel space.
+    #[serde(default, skip_serializing_if = "zero_angle")]
+    pub rotation: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_inverted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Box<Mask>>,
     pub radius: f32,
     pub feather: f32,
     pub opacity: f32,
@@ -28,6 +35,10 @@ pub struct Shape {
     pub color: [f32; 3],
     pub range: [f32; 2],
 }
+fn zero_angle(value: &f32) -> bool {
+    *value == 0.
+}
+
 pub const LOCAL_KEYS: &[&str] = &[
     "exposure",
     "temperature",
@@ -70,6 +81,16 @@ impl Mask {
         Ok(settings)
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_tree(0, &mut 0, &mut 0)
+    }
+    pub(crate) fn validate_tree(
+        &self,
+        depth: usize,
+        shapes: &mut usize,
+        points: &mut usize,
+    ) -> Result<()> {
+        *shapes += self.shapes.len();
+        ensure!(depth <= 8 && *shapes <= 256, "Mask combination too large");
         ensure!(
             self.name.len() <= 256 && unit(self.amount),
             "Invalid mask name or amount"
@@ -81,7 +102,8 @@ impl Mask {
         self.settings()?;
         for shape in &self.shapes {
             ensure!(
-                ["brush", "linear", "radial", "color", "luminance"].contains(&shape.kind.as_str()),
+                ["brush", "linear", "radial", "color", "luminance", "group"]
+                    .contains(&shape.kind.as_str()),
                 "Invalid mask kind"
             );
             ensure!(
@@ -92,7 +114,6 @@ impl Mask {
                 shape
                     .start
                     .iter()
-                    .chain(&shape.end)
                     .chain(&shape.color)
                     .chain(&shape.range)
                     .all(|v| unit(*v)),
@@ -105,6 +126,33 @@ impl Mask {
                     && (0.001..=1.).contains(&shape.radius),
                 "Invalid brush"
             );
+            let valid_end = if shape.kind == "radial" {
+                shape
+                    .end
+                    .iter()
+                    .zip(shape.start)
+                    .all(|(end, start)| (end - start).abs() <= 1.00001)
+            } else {
+                shape.end.iter().all(|v| unit(*v))
+            };
+            ensure!(valid_end, "Invalid mask endpoint");
+            ensure!(
+                shape.rotation.is_finite() && shape.rotation.abs() <= std::f32::consts::TAU,
+                "Invalid mask rotation"
+            );
+            ensure!(
+                (shape.kind == "group") == shape.group.is_some(),
+                "Invalid mask combination"
+            );
+            if let Some(group) = &shape.group {
+                ensure!(
+                    group.adjustments.is_empty() && group.amount == 1.,
+                    "Expected selection geometry"
+                );
+                group.validate_tree(depth + 1, shapes, points)?;
+            }
+            *points += shape.points.len();
+            ensure!(*points <= 32768, "Too many brush points");
             ensure!(shape.range[0] <= shape.range[1], "Invalid range");
             ensure!(
                 shape.points.len() <= 4096 && shape.points.iter().flatten().all(|v| unit(*v)),
@@ -122,14 +170,15 @@ impl Mask {
         }
         for (index, shape) in self.shapes.iter().enumerate() {
             let combine = |total: &mut f32, weight: f32| {
-                let selection = weight * shape.opacity;
-                *total = match shape.operation.as_str() {
-                    "subtract" => *total * (1. - selection),
-                    "intersect" if index > 0 => *total * selection,
-                    _ => total.max(selection),
-                };
+                *total = shape.combine(*total, weight, index);
             };
-            if shape.kind == "brush" {
+            if let Some(group) = &shape.group {
+                let selection = group.weights(pixels, crop, aspect);
+                combined
+                    .par_iter_mut()
+                    .zip(selection)
+                    .for_each(|(total, weight)| combine(total, weight));
+            } else if shape.kind == "brush" {
                 let mut weights = vec![0f32; combined.len()];
                 // Rasterize each segment only inside its brush footprint, rather than
                 // searching every stroke for every output pixel (O(pixels*points)).
@@ -207,12 +256,7 @@ impl Mask {
     pub fn weight(&self, x: f32, y: f32, rgb: [f32; 3], aspect: f32) -> f32 {
         let mut weight: f32 = 0.;
         for (index, shape) in self.shapes.iter().enumerate() {
-            let selection = shape.weight(x, y, rgb, aspect) * shape.opacity;
-            weight = match shape.operation.as_str() {
-                "subtract" => weight * (1. - selection),
-                "intersect" if index > 0 => weight * selection,
-                _ => weight.max(selection),
-            };
+            weight = shape.combine(weight, shape.weight(x, y, rgb, aspect), index);
         }
         if self.invert {
             weight = 1. - weight;
@@ -227,6 +271,24 @@ fn fade(distance: f32, feather: f32) -> f32 {
     ((1. - distance) / feather.max(0.001)).clamp(0., 1.)
 }
 impl Shape {
+    fn combine(&self, accumulated: f32, weight: f32, index: usize) -> f32 {
+        let base = if self.on_inverted {
+            1. - accumulated
+        } else {
+            accumulated
+        };
+        let selection = weight * self.opacity;
+        let combined = match self.operation.as_str() {
+            "subtract" => base * (1. - selection),
+            "intersect" if index > 0 => base * selection,
+            _ => base.max(selection),
+        };
+        if self.on_inverted {
+            1. - combined
+        } else {
+            combined
+        }
+    }
     fn weight(&self, x: f32, y: f32, rgb: [f32; 3], aspect: f32) -> f32 {
         let [sx, sy] = self.start;
         let [ex, ey] = self.end;
@@ -240,12 +302,18 @@ impl Shape {
                 }
                 (1. - (((x - sx) * aspect * dx + (y - sy) * dy) / length)).clamp(0., 1.)
             }
-            "radial" => fade(
-                (((x - sx) / (ex - sx).abs().max(0.001)).powi(2)
-                    + ((y - sy) / (ey - sy).abs().max(0.001)).powi(2))
-                .sqrt(),
-                self.feather,
-            ),
+            "group" => self
+                .group
+                .as_ref()
+                .map_or(0., |group| group.weight(x, y, rgb, aspect)),
+            "radial" => {
+                let (sin, cos) = self.rotation.sin_cos();
+                let dx = x - sx;
+                let dy = y - sy;
+                let u = (dx * cos + dy * sin / aspect) / (ex - sx).abs().max(0.001);
+                let v = (dy * cos - dx * sin * aspect) / (ey - sy).abs().max(0.001);
+                fade((u * u + v * v).sqrt(), self.feather)
+            }
             "color" => {
                 let distance = rgb
                     .iter()
@@ -302,6 +370,9 @@ mod tests {
         });
         let crop = [0.1, 0.2, 0.7, 0.6];
         let shape = Shape {
+            rotation: 0.,
+            on_inverted: false,
+            group: None,
             kind: "linear".into(),
             operation: "add".into(),
             start: [0.2, 0.3],
@@ -313,12 +384,24 @@ mod tests {
             color: [0.3, 0.6, 0.2],
             range: [0.3, 0.7],
         };
-        for kind in ["linear", "radial", "brush", "color", "luminance"] {
+        for kind in ["linear", "radial", "brush", "color", "luminance", "group"] {
             for operation in ["add", "subtract", "intersect"] {
                 for invert in [false, true] {
                     let mut second = shape.clone();
                     second.kind = kind.into();
                     second.operation = operation.into();
+                    second.rotation = 0.61;
+                    second.on_inverted = invert;
+                    if kind == "group" {
+                        second.group = Some(Box::new(Mask {
+                            name: "source".into(),
+                            enabled: true,
+                            invert: true,
+                            amount: 1.,
+                            shapes: vec![shape.clone()],
+                            adjustments: Default::default(),
+                        }));
+                    }
                     let mask = Mask {
                         name: "test".into(),
                         enabled: true,

@@ -1,5 +1,5 @@
 //! Catalog-only removal and explicitly confirmed recycling of originals.
-use crate::Catalog;
+use crate::{Catalog, Root};
 use anyhow::{Result, ensure};
 use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -37,19 +37,20 @@ pub(super) fn remove_root(tx: &Transaction<'_>, id: i64) -> Result<usize> {
 
 impl Catalog {
     // Only act on the registered children shown when the menu opened.
-    fn check_parent(&self, path: &str, ids: &[i64]) -> Result<()> {
-        let parent = Path::new(path);
-        let children: std::collections::HashSet<_> = self
+    pub(crate) fn parent_roots(&self, parent: &Path, ids: &[i64]) -> Result<Vec<Root>> {
+        let selected: std::collections::HashSet<_> = ids.iter().copied().collect();
+        let children: Vec<_> = self
             .roots()?
             .into_iter()
-            .filter(|root| Path::new(&root.path).parent() == Some(parent))
-            .map(|root| root.id)
+            .filter(|root| {
+                selected.contains(&root.id) && Path::new(&root.path).parent() == Some(parent)
+            })
             .collect();
         ensure!(
-            !ids.is_empty() && ids.iter().all(|id| children.contains(id)),
+            !selected.is_empty() && children.len() == selected.len(),
             "Folder group changed"
         );
-        Ok(())
+        Ok(children)
     }
 
     pub fn plan_trash(&self, selection: &Removal) -> Result<TrashPlan> {
@@ -58,7 +59,7 @@ impl Catalog {
         let mut ids = match selection {
             Removal::Photos { ids } => ids.clone(),
             Removal::Parent { path, root_ids } => {
-                self.check_parent(path, root_ids)?;
+                self.parent_roots(Path::new(path), root_ids)?;
                 let mut query = tx.prepare("SELECT id FROM items WHERE root_id=?")?;
                 let mut ids = Vec::new();
                 for root_id in root_ids {
@@ -225,7 +226,7 @@ impl Catalog {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let count = match selection {
             Removal::Parent { path, root_ids } => {
-                self.check_parent(path, root_ids)?;
+                self.parent_roots(Path::new(path), root_ids)?;
                 let mut count = 0;
                 for &id in root_ids {
                     count += remove_root(&tx, id)?;

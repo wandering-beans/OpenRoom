@@ -1,3 +1,4 @@
+import { maskTools, MaskToolIcon } from './MaskLayerActions';
 import { createPortal } from 'react-dom';
 import { t } from '../i18n';
 import { element as $ } from '../dom';
@@ -54,9 +55,8 @@ export function DevelopToolsLayout() {
       <select id="snapshot-list" aria-label={t("スナップショット")} /><div className="develop-actions"><button id="snapshot-save">{t("保存")}</button><button id="snapshot-restore">{t("復元")}</button><button id="snapshot-compare">{t("比較")}</button><button id="snapshot-rename">{t("名前変更")}</button><button id="snapshot-delete">{t("削除")}</button></div>
     </div></details></>, $('develop-left-panels'))}
 {createPortal(<details className="panel" open><summary>{t('マスク')}</summary><div className="tool-options"><button id="mask-new" aria-expanded="false">{t("新しいマスクを作成")}</button><div id="mask-types" className="mask-types" hidden>
-        <button data-mask-type="brush">{t("ブラシ")}</button>
-        <button data-mask-type="linear">{t("線形グラデーション")}</button>
-        <button data-mask-type="radial">{t("円形グラデーション")}</button>
-      </div><div id="mask-layers" role="group" aria-label={t("マスクレイヤー")} /><div id="mask-layer-actions" className="develop-actions"><button id="mask-up" title={t("上のレイヤーへ")}>↑</button><button id="mask-down" title={t("下のレイヤーへ")}>↓</button><button id="mask-copy">{t("複製")}</button><button id="mask-delete">{t("削除")}</button></div><label id="mask-overlay-row"><input id="mask-overlay" type="checkbox" defaultChecked />{t("オーバーレイを表示")}</label></div></details>, $('mask-palette'))}
+        {Object.entries(maskTools).map(([kind,label]) => <button key={kind} data-mask-type={kind}><MaskToolIcon kind={kind}/>{t(label)}</button>)}
+      </div><div id="mask-layers" role="group" aria-label={t("マスクレイヤー")} />
+      <label id="mask-overlay-row"><input id="mask-overlay" type="checkbox" defaultChecked />{t("オーバーレイを表示")}</label></div></details>, $('mask-palette'))}
 </>;
 }

@@ -59,6 +59,9 @@ fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 let shape = Shape {
+                    rotation: 0.,
+                    on_inverted: false,
+                    group: None,
                     kind: kind.into(),
                     operation: "add".into(),
                     start: [0.3, 0.3],

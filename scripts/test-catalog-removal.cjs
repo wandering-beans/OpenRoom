@@ -44,6 +44,8 @@ module.exports = async function testCatalogRemoval(page) {
   const parent = page.locator('.folder-parent[title="/albums"]');
   await parent.waitFor();
   await page.waitForFunction(() => !document.querySelector('#add-small').disabled);
+  await page.locator('.folder-row[data-root="2"][data-folder=""] .folder-label').click();
+  await page.waitForFunction(() => document.querySelector('#result-count').textContent === '42枚の写真');
   await parent.click();
   for (const key of ['Shift+F10','ContextMenu']) {
     await parent.press(key);
@@ -52,8 +54,14 @@ module.exports = async function testCatalogRemoval(page) {
     assert(await parent.evaluate(el => el === document.activeElement));
     assert.equal(await parent.getAttribute('aria-expanded'), 'false');
   }
+  await page.evaluate(() => { window.relinkReport = {linked:2, not_found:1, conflicts:0, unreadable:0, first_id:6000}; });
   await parent.click({button:'right'});
-  assert.equal(await page.locator('#catalog-relink').isVisible(), false);
+  await page.getByRole('menuitem', {name:'見つからない原本を検索…'}).click();
+  await page.waitForFunction(() => document.querySelector('#status').textContent === '再接続 2枚・見つからない原本 1枚・候補の競合 0枚');
+  assert.equal(await page.locator('#title').textContent(), 'すべての写真');
+  assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'relink_folder').map(c => c.args.selection)),
+    [{kind:'parent', path:'/albums', root_ids:[2,3]}]);
+  await parent.click({button:'right'});
   await page.click('#disk-remove');
   await page.locator('#discard-dialog[open]').waitFor();
   assert.match(await page.locator('#discard-message').textContent(), /albums.*登録写真84枚/);
@@ -91,6 +99,7 @@ module.exports = async function testCatalogRemoval(page) {
   await first.focus();
   await page.keyboard.press('ContextMenu');
   await page.locator('#photo-menu').waitFor();
+  assert.equal(await page.locator('#catalog-relink').isVisible(), false);
   await page.keyboard.press('Escape');
   await first.click({button:'right'});
   await page.click('#disk-remove');
@@ -120,6 +129,10 @@ module.exports = async function testCatalogRemoval(page) {
     await page.locator('#photo-menu').waitFor();
     await page.keyboard.press('Escape');
   }
+  await rootLabel.click({button:'right'});
+  await page.click('#catalog-relink');
+  assert.deepEqual(await page.evaluate(() => calls.find(c => c.command === 'relink_folder').args.selection),
+    {kind:'folder', root_id:1, path:''});
   await rootLabel.click({button:'right'}); await page.click('#disk-remove');
   await page.locator('#discard-dialog[open]').waitFor();
   assert.match(await page.locator('#discard-message').textContent(), /登録写真1999枚/);
@@ -174,7 +187,7 @@ module.exports = async function testCatalogRemoval(page) {
   await nested.click({button:'right'});
   await page.locator('#catalog-relink').click();
   await page.waitForFunction(() => document.querySelector('#status').textContent === '再接続 1枚・見つからない原本 2枚・候補の競合 1枚');
-  assert.deepEqual(await page.evaluate(() => window.relinkTarget), {rootId:1, folder:'20261019撮影/選定'});
+  assert.deepEqual(await page.evaluate(() => window.relinkTarget.selection), {kind:'folder', root_id:1, path:'20261019撮影/選定'});
   await nested.click({button:'right'});
   await page.locator('#catalog-remove').focus();
   await page.keyboard.press('Enter');

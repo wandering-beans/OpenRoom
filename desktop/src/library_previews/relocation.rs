@@ -1,5 +1,9 @@
 use super::{Images, Store, VERSION};
-use advanced_explorer::{Catalog, previews::PreviewRecord, relink::RelinkReport};
+use advanced_explorer::{
+    Catalog,
+    previews::PreviewRecord,
+    relink::{FolderSelection, RelinkReport},
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Read, path::Path};
@@ -77,19 +81,14 @@ impl Store {
     pub(crate) fn relink_folder(
         &self,
         catalog: &mut Catalog,
-        root_id: i64,
-        folder: &Path,
+        selection: &FolderSelection,
         directory: &Path,
         cancelled: impl Fn() -> bool,
     ) -> Result<RelinkReport> {
         let _workspace = self.workspace.write().unwrap();
-        catalog.relink_folder_with_previews(
-            root_id,
-            folder,
-            directory,
-            cancelled,
-            |record, path| self.reusable_images(record, path),
-        )
+        catalog.relink_selection_with_previews(selection, directory, cancelled, |record, path| {
+            self.reusable_images(record, path)
+        })
     }
 
     pub(super) fn reusable_images(&self, record: &PreviewRecord, path: &Path) -> Option<String> {

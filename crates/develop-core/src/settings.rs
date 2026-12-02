@@ -294,15 +294,9 @@ impl Settings {
             );
         }
         ensure!(self.masks.len() <= 32, "Too many masks (maximum 32)");
-        let point_count: usize = self
-            .masks
-            .iter()
-            .flat_map(|m| &m.shapes)
-            .map(|s| s.points.len())
-            .sum();
-        ensure!(point_count <= 32768, "Too many brush points");
+        let mut points = 0;
         for mask in &self.masks {
-            mask.validate()?;
+            mask.validate_tree(0, &mut 0, &mut points)?;
         }
         Ok(())
     }

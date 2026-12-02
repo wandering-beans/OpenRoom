@@ -1,7 +1,7 @@
 //! Sequential isolated workers bound peak memory; completed outputs survive cancellation.
 use crate::{AppState, Catalog, Reply, work};
 use advanced_explorer_develop::{ExportOptions, Settings};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -138,6 +138,7 @@ pub fn publish(temporary: &Path, destination: &Path) -> Result<()> {
                 output.sync_all()?;
                 Ok(())
             })();
+            drop(output);
             if result.is_err() {
                 let _ = std::fs::remove_file(destination);
             }
@@ -145,6 +146,37 @@ pub fn publish(temporary: &Path, destination: &Path) -> Result<()> {
         }
     }
 }
+/// Copy original bytes to a separate file, including on volumes without hard links.
+fn copy_raw(source: &Path, folder: &Path, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    use std::io::{Read, Write};
+    ensure!(advanced_explorer_media::is_raw(source), "RAWファイルではありません");
+    let stem = source.file_stem().and_then(|s| s.to_str()).context("Invalid RAW filename")?;
+    let ext = source.extension().and_then(|s| s.to_str()).context("Invalid RAW extension")?;
+    let mut input = std::fs::File::open(source)?;
+    let before = input.metadata()?;
+    ensure!(before.is_file(), "原本を読み込めません");
+    let mut staged = tempfile::NamedTempFile::new_in(folder)?;
+    let mut buffer = vec![0; 256 * 1024];
+    let mut copied = 0;
+    loop {
+        ensure!(!cancelled(), "書き出しを中止しました");
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        staged.write_all(&buffer[..n])?;
+        copied += n as u64;
+    }
+    ensure!(
+        copied == before.len() && before.modified()? == input.metadata()?.modified()?,
+        "書き出し中に原本が変更されました。"
+    );
+    staged.as_file().sync_all()?;
+    ensure!(!cancelled(), "書き出しを中止しました");
+    let destination = available_destination(folder, stem, ext);
+    publish(staged.path(), &destination)
+}
+
 /// Render into the destination directory and publish without replacing existing files.
 pub fn export_to(
     catalog_photo: (&Path, i64),
@@ -233,13 +265,17 @@ pub async fn export_develop_batch(
             folder,
             naming,
         } = request;
-        options.validate()?;
-        let extension = extension(&format)?;
+        let rendered_extension = if format == "raw" {
+            None
+        } else {
+            options.validate()?;
+            output_stem(&naming, Path::new("photo.jpg"), 1, 1)?;
+            Some(extension(&format)?)
+        };
         ensure!(
             !ids.is_empty() && ids.len() <= 10000,
             "Select 1–10000 photos"
         );
-        output_stem(&naming, Path::new("photo.jpg"), 1, 1)?;
         ensure!(
             folder.is_absolute() && folder.is_dir(),
             "書き出し先のフォルダを選択してください"
@@ -250,10 +286,15 @@ pub async fn export_develop_batch(
             .into_iter()
             .map(|id| -> Result<_> {
                 let source = catalog.source_path(id)?;
-                let (recipe, _) = catalog.develop_recipe(id)?;
-                let settings: Settings = serde_json::from_str(recipe.as_deref().unwrap_or("{}"))?;
-                settings.validate()?;
-                Ok((id, source, settings))
+                let render = if let Some(ext) = rendered_extension {
+                    let (recipe, _) = catalog.develop_recipe(id)?;
+                    let settings: Settings = serde_json::from_str(recipe.as_deref().unwrap_or("{}"))?;
+                    settings.validate()?;
+                    Some((ext, settings))
+                } else {
+                    None
+                };
+                Ok((id, source, render))
             })
             .collect::<Vec<_>>();
         let mut report = ExportReport {
@@ -267,13 +308,16 @@ pub async fn export_develop_batch(
                 break;
             }
             let result = (|| -> Result<()> {
-                let (id, source, settings) = job?;
-                let stem = output_stem(&naming, &source, id, index + 1)?;
-                let destination = available_destination(&folder, &stem, extension);
-                export_to((&db, id), &source, &settings, &format, &options, &destination, &|| {
-                    cancel.load(Ordering::SeqCst)
-                })
-                .map_err(|error| anyhow::anyhow!("{}: {error:#}", source.display()))
+                let (id, source, render) = job?;
+                let cancelled = || cancel.load(Ordering::SeqCst);
+                if let Some((extension, settings)) = render {
+                    let stem = output_stem(&naming, &source, id, index + 1)?;
+                    let destination = available_destination(&folder, &stem, extension);
+                    export_to((&db, id), &source, &settings, &format, &options, &destination, &cancelled)
+                } else {
+                    copy_raw(&source, &folder, &cancelled)
+                }
+                .with_context(|| source.display().to_string())
             })();
             report.record(result, cancel.load(Ordering::SeqCst));
             if report.cancelled {
@@ -322,6 +366,29 @@ mod tests {
         ] {
             assert!(output_stem(rule, source, 42, 3).is_err(), "{rule:?}");
         }
+    }
+
+    #[test]
+    fn raw_copy_preserves_original_and_never_overwrites() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let raw = source_dir.path().join("photo.NEF");
+        let data = match std::env::var_os("AE_TEST_EXPORT_RAW") {
+            Some(fixture) => std::fs::read(fixture).unwrap(),
+            None => (0..=255).cycle().take(600_000).collect::<Vec<u8>>(),
+        };
+        std::fs::write(&raw, &data).unwrap();
+        std::fs::write(dest.path().join("photo.NEF"), b"existing").unwrap();
+        copy_raw(&raw, dest.path(), &|| false).unwrap();
+        assert_eq!(std::fs::read(dest.path().join("photo-1.NEF")).unwrap(), data);
+        assert_eq!(std::fs::read(dest.path().join("photo.NEF")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&raw).unwrap(), data);
+        let started = std::cell::Cell::new(false);
+        assert!(copy_raw(&raw, dest.path(), &|| started.replace(true)).is_err());
+        let jpeg = source_dir.path().join("photo.jpg");
+        std::fs::write(&jpeg, &data).unwrap();
+        assert!(copy_raw(&jpeg, dest.path(), &|| false).is_err());
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 2);
     }
 
     #[test]

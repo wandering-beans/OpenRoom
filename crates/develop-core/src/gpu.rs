@@ -90,7 +90,7 @@ impl ColorTransform {
         let [shape] = mask.shapes.as_slice() else {
             return false;
         };
-        if shape.operation == "subtract" {
+        if shape.operation == "subtract" || shape.on_inverted {
             return false;
         }
         let kind = match shape.kind.as_str() {
@@ -101,7 +101,10 @@ impl ColorTransform {
             _ => return false,
         };
         let flags = (kind << 12) | (u32::from(mask.invert) << 15);
-        let target = if kind == 3 {
+        let target = if kind == 2 {
+            let (sin, cos) = shape.rotation.sin_cos();
+            [sin, cos, 0., 0.]
+        } else if kind == 3 {
             [shape.range[0], shape.range[1], 0., 0.]
         } else {
             [shape.color[0], shape.color[1], shape.color[2], shape.radius]
@@ -457,6 +460,7 @@ mod tests {
         let transform = crate::masks::transform(&local);
         for kind in ["linear", "radial", "luminance", "color"] {
             mask.shapes[0].kind = kind.into();
+            mask.shapes[0].rotation = 0.61;
             for invert in [false, true] {
                 mask.invert = invert;
                 let weights = mask.weights(&input, crop, aspect);
