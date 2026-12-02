@@ -16,17 +16,41 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilmLook {
     #[serde(rename = "portra-400-v1")]
+    PortraV1,
+    #[serde(rename = "portra-400-v2")]
+    PortraV2,
+    #[serde(rename = "portra-400-v3")]
     Portra,
     #[serde(rename = "pro-400h-v1")]
+    Pro400HV1,
+    #[serde(rename = "pro-400h-v2")]
     Pro400H,
     #[serde(rename = "tri-x-400-v1")]
+    TriXV1,
+    #[serde(rename = "tri-x-400-v2")]
+    TriXV2,
+    #[serde(rename = "tri-x-400-v3")]
     TriX,
     #[serde(rename = "velvia-50-v1")]
+    VelviaV1,
+    #[serde(rename = "velvia-50-v2")]
+    VelviaV2,
+    #[serde(rename = "velvia-50-v3")]
     Velvia,
     #[serde(rename = "provia-100f-v1")]
+    ProviaV1,
+    #[serde(rename = "provia-100f-v2")]
     Provia,
     #[serde(rename = "ultramax-400-v1")]
+    UltramaxV1,
+    #[serde(rename = "ultramax-400-v2")]
+    UltramaxV2,
+    #[serde(rename = "ultramax-400-v3")]
     Ultramax,
+    #[serde(rename = "gold-200-v1")]
+    Gold200V1,
+    #[serde(rename = "gold-200-v2")]
+    Gold200,
 }
 
 pub(crate) fn source_seed(source: &Path) -> Result<u32> {
