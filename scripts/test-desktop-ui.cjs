@@ -504,6 +504,34 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('.film-tile.active-photo img')?.src.includes('preview-1-384'));
     assert.ok(await selectedThumb.isVisible(), 'the final library thumbnail replaces the temporary camera frame');
     // Hold startup generation and then the first import batch while registering two folders.
+    await page.click('#grid-view');
+    const firstGridPageReady = () => {
+      const tiles = [...document.querySelectorAll('.tile')];
+      return tiles[0]?.textContent.includes('0000') && tiles.every(tile => tile.querySelector('img'));
+    };
+    await page.waitForFunction(firstGridPageReady);
+    const firstColdCall = await page.evaluate(() => {
+      window.thumbnailGate = new Promise(resolve => { window.releaseThumbnails = resolve; });
+      const first = window.calls.length;
+      document.querySelector('#viewport').scrollTop = 5000;
+      return first;
+    });
+    await page.waitForFunction(first => window.calls.slice(first).filter(call =>
+      call.command === 'preview' && !call.args.large).length >= 8, firstColdCall);
+    const cacheStart = await page.evaluate(() => {
+      const start = performance.now();
+      document.querySelector('#viewport').scrollTop = 0;
+      return start;
+    });
+    // Cached tiles must appear while uncached thumbnail requests are still blocked.
+    await page.waitForFunction(firstGridPageReady);
+    const cacheMilliseconds = await page.evaluate(start => {
+      const elapsed = performance.now() - start;
+      window.thumbnailGate = null;
+      window.releaseThumbnails();
+      return elapsed;
+    }, cacheStart);
+    await page.click('#loupe-view');
     await page.goto(`http://127.0.0.1:${server.address().port}?holdPreviews`);
     await page.waitForFunction(() => window.releasePreviewBatch);
     assert.equal(await page.locator('#progress').isVisible(), false, 'checking a saved catalog must not show preview preparation');
@@ -1226,22 +1254,6 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('.tile.selected')?.textContent.includes('0200'));
     await page.click('#all');
     await page.waitForFunction(() => document.querySelectorAll('.tile .thumb img').length === document.querySelectorAll('.tile').length);
-    const cacheMilliseconds = await page.evaluate(async () => {
-      const viewport = document.querySelector('#viewport');
-      window.slow = true;
-      viewport.scrollTop = 5000;
-      await new Promise(resolve => setTimeout(resolve, 40));
-      const start = performance.now();
-      viewport.scrollTop = 0;
-      while (performance.now() - start < 500) {
-        await new Promise(resolve => requestAnimationFrame(resolve));
-        const tiles = [...document.querySelectorAll('.tile')];
-        if (tiles.length && tiles.every(tile => tile.querySelector('img')) && tiles[0].textContent.includes('0000')) return performance.now() - start;
-      }
-      return 500;
-    });
-    assert.ok(cacheMilliseconds < 150, `cached tiles blocked by cold jobs: ${cacheMilliseconds}ms`);
-    await page.evaluate(() => { window.slow = false; });
     await page.click('#loupe-view');
     await page.click('#toggle-inspector');
     await page.click('#toggle-sidebar');
