@@ -220,7 +220,7 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
               {raw && <p className="panel-note">{t('元のRAWファイルをそのままコピーします。元の場所にも残ります。')}
                 {photos.length !== targets.length && ' ' + t('RAW以外の{0}枚は対象外です。', photos.length - targets.length)}</p>}
               <div hidden={raw}><div className="export-quality-row"><label htmlFor="export-quality">{t('JPEG画質')}</label><span className="export-quality-controls">
-                <input type="range" style={{'--range-track': `linear-gradient(to right, #abc9e6 ${quality}%, #515a62 ${quality}%)`} as CSSProperties} aria-label={t('JPEG画質')} min="1" max="100" value={quality || 1} disabled={format !== 'jpeg'} onChange={e => setQuality(e.target.value)} />
+                <input id="export-quality-slider" type="range" style={{'--range-track': `linear-gradient(to right, #abc9e6 ${quality}%, #515a62 ${quality}%)`} as CSSProperties} aria-label={t('JPEG画質')} min="1" max="100" value={quality || 1} disabled={format !== 'jpeg'} onChange={e => setQuality(e.target.value)} />
                 <input id="export-quality" name="quality" type="number" min="1" max="100" value={quality} onChange={e => setQuality(e.target.value)} required disabled={format !== 'jpeg'} />
               </span></div>
               <div className="export-setting-row">

@@ -123,6 +123,14 @@ module.exports = async function testAllSliders(page) {
   await page.keyboard.press('End');
   await page.waitForFunction(width => document.querySelector('.tile').getBoundingClientRect().width > width, small.width);
   results.push({id:'tile-size',passed:true});
+  await page.locator('.tile.selected').first().click({button:'right'});
+  await page.click('#photo-export');
+  await page.locator('#export-quality-slider').press('Home');
+  assert.equal(await page.inputValue('#export-quality'), '1');
+  await page.locator('#export-quality-slider').press('End');
+  assert.equal(await page.inputValue('#export-quality'), '100');
+  await page.click('#export-close');
+  results.push({id:'export-quality-slider',passed:true});
   assert.equal(results.length, inventory.filter(c=>!c.legacy).length + 2, 'Every accessible slider plus JPEG WB must be covered');
   const report = {browser:process.env.AE_WEBKIT ? 'WebKit' : 'Chromium', controls:inventory.length, legacyHidden:inventory.filter(c=>c.legacy).length, results};
   if (process.env.AE_SLIDER_REPORT) await writeFile(process.env.AE_SLIDER_REPORT, JSON.stringify(report,null,2));

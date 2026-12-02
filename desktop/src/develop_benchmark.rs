@@ -118,7 +118,7 @@ fn frontend_benchmark_server() {
                     &develop,
                     id,
                     input.settings,
-                    input.bound,
+                    PreviewTarget::Display(input.bound),
                     input.binary,
                 ));
                 match result {
