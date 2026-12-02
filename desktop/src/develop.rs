@@ -2129,26 +2129,11 @@ mod tests {
     #[test]
     fn foreground_preview_does_not_wait_for_thumbnail_slot() {
         let (_directory, state, id) = fixture();
-        let develop = Arc::new(DevelopState::new().unwrap());
-        let permit = tauri::async_runtime::block_on(state.thumbs.clone().acquire_owned()).unwrap();
-        let (send, receive) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let _ = send.send(tauri::async_runtime::block_on(preview_inner(
-                &state,
-                &develop,
-                id,
-                Settings::default(),
-                1600,
-            )));
-        });
-        let result = receive.recv_timeout(std::time::Duration::from_secs(2));
-        drop(permit);
-        worker.join().unwrap();
-        assert!(
-            result
-                .expect("foreground preview waited for a thumbnail")
-                .is_ok()
-        );
+        let develop = DevelopState::new().unwrap();
+        // A closed thumbnail queue makes any dependency on its permit fail immediately.
+        state.thumbs.close();
+        tauri::async_runtime::block_on(preview_inner(&state, &develop, id, Settings::default(), 1600))
+            .expect("foreground preview must render independently of thumbnail permits");
     }
 
     #[test]
