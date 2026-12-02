@@ -1,10 +1,6 @@
 //! RawNIND UtNet2's fixed Bayer input and unbalanced, camera-linear RGB output.
 use anyhow::{Context, Result, bail, ensure};
 use ort::{
-    ep::{
-        CoreML,
-        coreml::{ComputeUnits, ModelFormat},
-    },
     session::{Session, builder::GraphOptimizationLevel},
     value::TensorRef,
 };
@@ -35,69 +31,134 @@ const RGB_TILE: usize = 2 * TILE;
 const BORDER: usize = 2 * 64;
 const STEP: usize = RGB_TILE - 2 * BORDER;
 
+#[cfg(target_os = "macos")]
+pub const GPU_PROVIDER: &str = "coreml";
+#[cfg(target_os = "windows")]
+pub const GPU_PROVIDER: &str = "directml";
+#[cfg(target_os = "linux")]
+pub const GPU_PROVIDER: &str = "webgpu";
+
 fn load_runtime() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
-    let contents = exe
-        .parent()
-        .and_then(Path::parent)
-        .context("Invalid app bundle")?;
-    let (model, library) = if exe
-        .parent()
-        .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
-    {
-        (
-            contents.join("Resources/ai-denoise/model_bayer.onnx"),
-            contents.join("Frameworks/libonnxruntime.dylib"),
-        )
+    let bin = exe.parent().context("Invalid executable path")?;
+    #[cfg(target_os = "macos")]
+    let (bundled, library_name) = (bin.join("../Resources/ai-denoise"), "libonnxruntime.dylib");
+    #[cfg(target_os = "windows")]
+    let (bundled, library_name) = (bin.join("ai-denoise"), "onnxruntime.dll");
+    #[cfg(target_os = "linux")]
+    let (bundled, library_name) = (
+        bin.join("../share/openroom/ai-denoise"),
+        "libonnxruntime.so.1",
+    );
+
+    let (model, library) = if bundled.is_dir() {
+        #[cfg(target_os = "macos")]
+        let library = bin.join("../Frameworks").join(library_name);
+        #[cfg(not(target_os = "macos"))]
+        let library = bundled.join(library_name);
+        (bundled.join("model_bayer.onnx"), library)
     } else {
         let dir = exe
             .ancestors()
             .find(|dir| dir.join("desktop/Cargo.toml").is_file())
             .context("Cannot locate OpenRoom development assets")?
             .join(".tools/ai-denoise");
-        (
-            dir.join("model_bayer.onnx"),
-            dir.join("libonnxruntime.dylib"),
-        )
+        (dir.join("model_bayer.onnx"), dir.join(library_name))
     };
     ensure!(
         model.is_file() && library.is_file(),
         "AIノイズ除去のモデルまたは推論ライブラリが見つかりません。開発環境では scripts/prepare-ai-denoise.py を実行してください。"
     );
-    ort::init_from(library)?.commit();
+    #[cfg(target_os = "windows")]
+    {
+        use windows::{Win32::System::LibraryLoader::SetDllDirectoryW, core::HSTRING};
+        // Only this worker needs the app-local VC runtime and delay-loaded DirectML.
+        let directory = library.parent().context("Missing runtime directory")?;
+        unsafe { SetDllDirectoryW(&HSTRING::from(directory.as_os_str())) }?;
+    }
+    ort::init_from(library)?.with_telemetry(false).commit();
     Ok(model)
 }
 
 fn session(provider: &str, model: &Path) -> Result<Session> {
-    let mut options = Session::builder()?
+    let options = Session::builder()?
         .with_intra_threads(4)?
         .with_optimization_level(GraphOptimizationLevel::Level1)?;
-    match provider {
-        "cpu" => {}
-        "coreml" => {
+    let options = match provider {
+        "cpu" => options,
+        #[cfg(target_os = "macos")]
+        GPU_PROVIDER => {
+            use ort::ep::{
+                CoreML,
+                coreml::{ComputeUnits, ModelFormat},
+            };
             // The Bayer model's intermediate values can exceed the FP16 range.
             let ep = CoreML::default()
                 .with_model_format(ModelFormat::MLProgram)
                 .with_compute_units(ComputeUnits::CPUAndGPU)
                 .with_low_precision_accumulation_on_gpu(false)
                 .with_static_input_shapes(true);
-            options = options
+            options
                 .with_config_entry("session.disable_cpu_ep_fallback", "1")?
-                .with_execution_providers([ep.build().error_on_failure()])?;
+                .with_execution_providers([ep.build().error_on_failure()])?
         }
+        #[cfg(target_os = "windows")]
+        GPU_PROVIDER => return directml_session(options, model),
+        #[cfg(target_os = "linux")]
+        GPU_PROVIDER => options
+            .with_execution_providers([ort::ep::WebGPU::default().build().error_on_failure()])?,
         _ => bail!("Unknown inference provider"),
-    }
+    };
     Ok(options.commit_from_file(model)?)
+}
+
+#[cfg(target_os = "windows")]
+fn directml_session(
+    options: ort::session::builder::SessionBuilder,
+    model: &Path,
+) -> Result<Session> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+    let mut adapters = Vec::new();
+    for index in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        if let Ok(desc) = unsafe { adapter.GetDesc1() }
+            && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+        {
+            adapters.push((std::cmp::Reverse(desc.DedicatedVideoMemory), index));
+        }
+    }
+    adapters.sort_unstable();
+    let options = options
+        .with_memory_pattern(false)?
+        .with_parallel_execution(false)?;
+    let mut last_error = anyhow::anyhow!("No DirectML hardware adapter");
+    for (_, index) in adapters {
+        let ep = ort::ep::DirectML::default().with_device_id(index as i32);
+        match options
+            .clone()
+            .with_execution_providers([ep.build().error_on_failure()])
+            .and_then(|session| session.commit_from_file(model))
+        {
+            Ok(session) => return Ok(session),
+            Err(error) => last_error = error.into(),
+        }
+    }
+    Err(last_error)
 }
 
 fn infer_with_provider<T>(provider: &str, mut infer: impl FnMut(&str) -> Result<T>) -> Result<T> {
     if provider != "auto" {
         return infer(provider);
     }
-    infer("coreml").or_else(|coreml_error| {
+    infer(GPU_PROVIDER).or_else(|gpu_error| {
         // Start the image over on CPU so tiles from a failed run cannot be retained.
         infer("cpu").with_context(|| {
-            format!("Core ML inference failed ({coreml_error:#}); CPU retry failed")
+            format!("{GPU_PROVIDER} inference failed ({gpu_error:#}); CPU retry failed")
         })
     })
 }
@@ -282,7 +343,7 @@ pub(super) fn denoise(
     provider: &str,
     crop: bool,
     strength: u8,
-) -> Result<usize> {
+) -> Result<(usize, String)> {
     ensure!(strength <= 100, "Invalid denoise strength");
     ensure!(
         source.metadata()?.len() <= 1024 * 1024 * 1024,
@@ -336,11 +397,24 @@ pub(super) fn denoise(
         area.d = Dim2::new(side, side);
     }
     let mosaic = Mosaic::from_raw(&raw, area)?;
-    let (mut pixels, tiles) = if strength == 0 {
-        (vec![0; area.width() * area.height() * 3], 0)
+    let (mut pixels, tiles, provider) = if strength == 0 {
+        (
+            vec![0; area.width() * area.height() * 3],
+            0,
+            "none".to_owned(),
+        )
     } else {
         let model = load_runtime()?;
-        infer_with_provider(provider, |ep| mosaic.infer(&mut session(ep, &model)?))?
+        #[cfg(target_os = "linux")]
+        let provider = if provider == "auto" && !advanced_explorer_develop::has_vulkan_gpu() {
+            "cpu"
+        } else {
+            provider
+        };
+        infer_with_provider(provider, |ep| {
+            let (pixels, tiles) = mosaic.infer(&mut session(ep, &model)?)?;
+            Ok((pixels, tiles, ep.to_owned()))
+        })?
     };
     if strength < 100 {
         // Mix in camera-linear space before white balance, tone curves and display conversion.
@@ -413,28 +487,28 @@ pub(super) fn denoise(
     }
     dng.close()?;
     writer.flush()?;
-    Ok(tiles)
+    Ok((tiles, provider))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn auto_prefers_coreml_and_retries_only_failed_inference() {
+    fn auto_prefers_gpu_and_retries_only_failed_inference() {
         for (mode, failure, expected) in [
-            ("auto", false, vec!["coreml"]),
-            ("auto", true, vec!["coreml", "cpu"]),
-            ("coreml", true, vec!["coreml"]),
+            ("auto", false, vec![GPU_PROVIDER]),
+            ("auto", true, vec![GPU_PROVIDER, "cpu"]),
+            (GPU_PROVIDER, true, vec![GPU_PROVIDER]),
             ("cpu", false, vec!["cpu"]),
         ] {
             let mut calls = Vec::new();
             let result = infer_with_provider(mode, |ep| {
                 calls.push(ep.to_owned());
-                ensure!(!(failure && ep == "coreml"), "inference failed");
+                ensure!(!(failure && ep == GPU_PROVIDER), "inference failed");
                 Ok(())
             });
             assert_eq!(calls, expected);
-            assert_eq!(result.is_ok(), !(mode == "coreml" && failure));
+            assert_eq!(result.is_ok(), !(mode == GPU_PROVIDER && failure));
         }
         assert!(infer_with_provider::<()>("auto", |_| bail!("unavailable")).is_err());
     }

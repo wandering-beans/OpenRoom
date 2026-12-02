@@ -22,6 +22,14 @@ use image::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 pub use settings::Settings;
+
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+pub fn has_vulkan_gpu() -> bool {
+    unsafe extern "C" {
+        fn openroom_has_vulkan_gpu() -> bool;
+    }
+    unsafe { openroom_has_vulkan_gpu() }
+}
 use std::{borrow::Cow, io::Write, path::Path, time::Instant};
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]

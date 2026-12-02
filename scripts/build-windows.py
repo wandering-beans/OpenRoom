@@ -10,11 +10,27 @@ import sys
 import tempfile
 
 
+def vc_runtime():
+    # ONNX Runtime imports the release MSVC CRT, including msvcp140_1.dll.
+    if os.environ.get('VCToolsRedistDir'):
+        root = Path(os.environ['VCToolsRedistDir'])
+    else:
+        vswhere = Path(os.environ['ProgramFiles(x86)']) / 'Microsoft Visual Studio/Installer/vswhere.exe'
+        installation = subprocess.check_output([str(vswhere), '-latest', '-products', '*', '-requires',
+                                                'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+                                                '-property', 'installationPath', '-utf8'], encoding='utf-8').strip()
+        root = Path(installation) / 'VC/Redist/MSVC'
+        versions = [p for p in root.iterdir() if all(part.isdigit() for part in p.name.split('.'))]
+        root = max(versions, key=lambda p: tuple(map(int, p.name.split('.'))))
+    return next(root.glob('x64/Microsoft.VC*.CRT'))
+
+
 def main():
     if os.name != 'nt':
         raise SystemExit('Build this installer on Windows with scripts/windows-dev.ps1 loaded.')
     root = Path(__file__).resolve().parents[1]
     subprocess.run([sys.executable, str(root / "scripts/check-lensfun-release.py")], check=True)
+    subprocess.run([sys.executable, str(root / 'scripts/prepare-ai-denoise.py')], check=True)
     result = subprocess.check_output([sys.executable, str(root / 'scripts/build-rtengine.py')], cwd=root)
     native = json.loads(result)
     target = root / '.tools/windows-bundle'
@@ -26,7 +42,13 @@ def main():
                                                    '--no-deps', '--format-version', '1'], cwd=root))
     with tempfile.TemporaryDirectory(prefix='windows-bundle-', dir=target.parent) as temporary:
         staging = Path(temporary) / 'resources'
-        staging.mkdir()
+        assets = staging / 'ai-denoise'
+        assets.mkdir(parents=True)
+        for name in ['model_bayer.onnx', 'onnxruntime.dll', 'DirectML.dll']:
+            shutil.copy2(root / '.tools/ai-denoise' / name, assets / name)
+        crt = vc_runtime()
+        for name in ['msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']:
+            shutil.copy2(crt / name, assets / name)
         shutil.copy2(Path(metadata['target_directory']) / 'release/openroomctl.exe', staging)
         for dll in [native['library'], *native['runtime']]:
             shutil.copy2(dll, staging / Path(dll).name)

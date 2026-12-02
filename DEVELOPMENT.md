@@ -124,21 +124,23 @@ node scripts/test-desktop-ui.cjs
 
 依存ライブラリの出典と配布時の注意は[THIRD_PARTY.md](THIRD_PARTY.md)を参照してください。
 
-## Apple SiliconでのAIノイズ除去
+## AIノイズ除去
 
 現像画面の「ディテール」から「AIノイズ除去」を開き、「ノイズ除去の強さ」を決めて「実行」を押します。0%ではデモザイクのみ、100%（初期値）では従来どおりのAI処理になります。中間の値では、デモザイクした原画像とAI処理後の画像を、現像前のリニアRGBで混ぜます。強さを変更したら再度「実行」を押すと、その結果を比較・保存できます。「処理前」には現在の現像設定が反映されます。比較画像の同じ位置を等倍で切り替えられます。「採用して保存」を押すと、元のRAWと同じフォルダーに16ビットのリニアDNGができます。元の写真と編集履歴は保持されます。新しい写真には現在の現像設定を引き継ぎ、輝度・カラーノイズ低減を0にします。
 
-開発ビルドでは最初に `python3 scripts/prepare-ai-denoise.py` を実行してください。macOSのパッケージ作成時にはこのスクリプトが自動で動きます。撮影データの読み込みから推論、プレビューの生成まで、すべてMac内で行います。
+開発ビルドでは最初に `python3 scripts/prepare-ai-denoise.py` を実行してください。パッケージ作成時にはこのスクリプトが自動で動きます。撮影データの読み込みから推論、プレビューの生成まで、すべて端末内で行います。
 
-RawNIND UtNet2のBayer版は、RGGB順にまとめた512×512画素の4チャンネル入力から、1024×1024画素のカメラRGBを生成します。各辺で128画素を重ね代として取り、中央の768×768画素を使います。外周はセンサーの配色を保つように折り返し、露出の倍率は画像全体で一度だけ求めます。対応する入力は6400万画素までの2×2 Bayer RAWです。Core MLではML ProgramにCPUとGPUの使用を許可し、GPUの低精度積算を無効にしています。アプリはCore MLを優先します。セッションの作成や推論に失敗した場合、または出力に無効な画素値が含まれる場合は、CPUで画像全体を自動的に再処理します。モデルの配布元も、低精度演算でのオーバーフローについて説明しています。[モデル仕様](https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind)
+RawNIND UtNet2のBayer版は、RGGB順にまとめた512×512画素の4チャンネル入力から、1024×1024画素のカメラRGBを生成します。各辺で128画素を重ね代として取り、中央の768×768画素を使います。外周はセンサーの配色を保つように折り返し、露出の倍率は画像全体で一度だけ求めます。対応する入力は6400万画素までの2×2 Bayer RAWです。Core MLではML ProgramにCPUとGPUの使用を許可し、GPUの低精度積算を無効にしています。Apple SiliconではCore ML、Windows x64ではDirectML（DirectX 12）、Ubuntu x86_64ではWebGPU（Vulkan）を優先します。対応するGPUがない場合はCPUを使います。セッションの作成や推論に失敗した場合、または出力に無効な画素値が含まれる場合は、CPUで画像全体を自動的に再処理します。モデルの配布元も、低精度演算でのオーバーフローについて説明しています。[モデル仕様](https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind)
 
 切り出しで動作を確かめるには、空の作業フォルダーを用意し、次のコマンドを実行します。`--crop` は中央の最大766×766画素を1タイルで処理します。原寸で実行するときは作業フォルダーに現像レシピ `settings.json`（例 `{"version":1,"noise_luma":25,"noise_color":25}`）を置き、`--crop` を外します。実行ごとに空の作業フォルダーを使ってください。
 
 ```sh
-mkdir trial-coreml trial-cpu
-target/release/advanced-explorer-desktop --ai-denoise sample.nef trial-coreml coreml --crop
+mkdir trial-auto trial-cpu
+target/release/advanced-explorer-desktop --ai-denoise sample.nef trial-auto auto --crop
 target/release/advanced-explorer-desktop --ai-denoise sample.nef trial-cpu cpu --crop
 ```
+
+ワーカーが返すJSONの `provider` で実際に使った処理系を確認できます。GPU搭載機では `python3 scripts/test-ai-denoise-worker.py <実行ファイル> --require-gpu` で、自動選択の結果とCPU出力との差を検証できます。
 
 ### M1 Mac miniでの試作結果
 
