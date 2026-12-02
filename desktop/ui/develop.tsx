@@ -1,9 +1,11 @@
+import { createAiDenoise } from "./components/AiDenoise";
 import { flushSync } from 'react-dom';
 import { createView } from './components/view';
 import { AdjustmentSlider, type SliderHandle } from './components/AdjustmentSlider';
 import { ColorGrading } from './components/ColorGrading';
 import type { ReactNode } from 'react';
 import type { Invoke } from './backend';
+import { filmLooks } from './models';
 import type { Recipe, Settings, SettingsPatch, SettingKey, NumericSetting, Photo, PhotoMetadata, DevelopedPreview, RawInfo, HistoryRow, ErrorHandler } from './models';
 type SliderPath = [NumericSetting] | ['local', string] | ['curves' | 'mixer' | 'grading', number, number] | ['crop', number];
 import { element as $ } from './dom';
@@ -18,6 +20,7 @@ const lensLabel = (name: string) => name.replace(/^(\S+) \1 /i, '$1 ');
 const clone = <T,>(value: T): T => structuredClone(value);
 const equal = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 const fields: Record<string, [NumericSetting, string, number, number, number?][]> = {
+  film: [['film_grain', t('粒状感（%）'), 0, 100]],
   basic: [
     ['raw_temperature', t("色温度（K）"), 2000, 60000], ['raw_tint', t("色かぶり補正"), -150, 150],
     ['exposure', t("露光量"), -5, 5, .05], ['contrast', t("コントラスト"), -100, 100],
@@ -47,7 +50,7 @@ const fields: Record<string, [NumericSetting, string, number, number, number?][]
   ],
 };
 export function createDevelop({
-  invoke, show, placeholder, showStored, selectedKey, compare, saved, error, selectedIds, photoInfo, fitPreviewBound,
+  invoke, show, placeholder, showStored, selectedKey, compare, saved, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
 }: {
   invoke: Invoke;
   show(result: DevelopedPreview, interactive: boolean, current: () => boolean): Promise<boolean>;
@@ -56,6 +59,7 @@ export function createDevelop({
   selectedKey(): string | null;
   compare(result: DevelopedPreview | null, mode?: string): void;
   saved(id: number, refreshPreview?: boolean): void;
+  addedPhoto(id: number): Promise<void>;
   error: ErrorHandler;
   selectedIds(): number[];
   photoInfo(item: Photo): Promise<PhotoMetadata>;
@@ -72,6 +76,7 @@ export function createDevelop({
   let warmupPending = false, interactivePrepared = false;
   let pendingStep: {label: string} | null = null, historyRows: HistoryRow[] = [], historyToken = 0;
   const chooseCopySettings = createCopySettings();
+  const chooseDenoise = createAiDenoise(invoke);
   const controls: SliderHandle[] = [];
   const historyView = createView($('develop-history-list'));
   let rawInfo: RawInfo | null = null, rasterTemperature: number | null = null, whiteBalanceReady = false;
@@ -204,6 +209,11 @@ export function createDevelop({
     if (!settings) { buttons(); return; }
     // MCP completion and native close guards must observe the committed controls.
     flushSync(() => { for (const control of controls) control.sync(); });
+    for (const button of $('film-looks').querySelectorAll<HTMLButtonElement>('button[data-film-look]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.filmLook === (settings.film_look ?? '')));
+    }
+    $('develop-film').hidden = !settings.film_look;
+    $('film-grain-override').hidden = !settings.film_look || settings.grain === 0;
     $('develop-mono').checked = settings.monochrome;
     const profile = settings.lens_model ? lensProfiles.find(([name]) => name === settings!.lens_model)
       : lensProfiles.length === 1 ? lensProfiles[0] : lensProfiles.find(([, flags]) => (flags & 8) !== 0);
@@ -282,7 +292,7 @@ export function createDevelop({
     }
     return <AdjustmentSlider key={key} ref={handle => { if (handle) controls.push(handle); }} id={local ? key : `develop-${key}`} label={label} title={title}
       min={min} max={max} step={step} kelvin={kelvin} local={local} angle={key === 'angle'}
-      state={() => ({ value: Number((get(path) * factor).toFixed(path[0].startsWith('raw_') ? 0 : 3)), disabled: (local && !tools.selectedMask()) || (path[0].startsWith('defringe_') && !settings?.defringe), hidden: path[0].startsWith('raw_') && !whiteBalanceReady, track: track() })}
+      state={() => ({ value: Number((get(path) * factor).toFixed(path[0].startsWith('raw_') ? 0 : 3)), disabled: (local && !tools.selectedMask()) || (key === 'film_grain' && !!settings?.grain) || (path[0].startsWith('defringe_') && !settings?.defringe), hidden: path[0].startsWith('raw_') && !whiteBalanceReady, track: track() })}
       prepare={prepareGesture} input={(value, input, numeric) => {
         if (!settings || leaving || exporting || (local && !tools.selectedMask())) return;
         beginGesture(input); put(path, value / factor);
@@ -304,10 +314,19 @@ export function createDevelop({
   }
   for (const [group, rows] of Object.entries(fields)) {
     const content: ReactNode[] = [];
-    const headings: Partial<Record<SettingKey, string>> = { raw_temperature: t('ホワイトバランス'), exposure: t('階調'), texture: t('外観') };
+    const headings: Partial<Record<SettingKey, string>> = { exposure: t('階調'), texture: t('外観') };
     for (const [key, label, min, max, step] of rows) {
       if (group === 'basic' && headings[key]) content.push(<h3 key={`heading-${key}`} className="adjustment-heading">{headings[key]}</h3>);
-      if (key === 'raw_temperature') content.push(<p key="profile" id="raw-profile" className="develop-profile" hidden />, <button key="reset" id="raw-reset" type="button" className="develop-wb-reset" hidden onClick={resetRawWb}>{t('撮影時')}</button>);
+      if (key === 'raw_temperature') content.push(
+        <div key="profile" id="raw-profile" className="develop-profile" hidden>
+          <span>{t('プロファイル')}</span><strong id="raw-profile-name"></strong>
+        </div>,
+        <div key="wb" className="basic-wb-heading"><h3>{t('ホワイトバランス')}</h3>
+          <button id="raw-reset" type="button" title={t('撮影時のホワイトバランス')} onClick={resetRawWb} hidden>
+            <span aria-hidden="true">↶</span>{t('撮影時に戻す')}
+          </button>
+        </div>
+      );
       const control = slider([key], label, min, max, step);
       if (key === 'angle') createView($('straighten-adjustments')).render(control);
       else content.push(control);
@@ -368,7 +387,7 @@ export function createDevelop({
     rasterTemperature = result.base.raster_wb_temperature ?? null;
     whiteBalanceReady = true;
     const colorNote = result.base.color_note.split(' / ').map(part => t(part)).join(' / ');
-    rawProfile.textContent = rawInfo ? t("プロファイル：{0}", colorNote.split(" / ").slice(1).join(" / ")) : "";
+    $('raw-profile-name').textContent = colorNote.split(" / ").slice(1).join(" / ");
     sync();
     const maximum = Math.max(1, ...result.info.histogram.flat().map(value => Math.sqrt(value)));
     for (let channel = 0; channel < 3; channel++) {
@@ -467,6 +486,7 @@ export function createDevelop({
     conflict = null; pendingStep = null; historyRows = []; ++historyToken;
     historyView.render(null); $('develop-history-more').hidden = true;
     $('develop-history-empty').hidden = false;
+    $('develop-ai-denoise').hidden = true;
     loading = Boolean(item); saveFailed = false; syncFailed = false; buttons();
     status(item ? t("現像設定を読み込み中…") : t("写真を選択してください"));
     for (const field of $('develop-photo-info').querySelectorAll<HTMLElement>(':scope > *')) { field.textContent = '—'; field.title = t("{0}：情報なし", t(field.dataset.photoField!)); }
@@ -482,6 +502,7 @@ export function createDevelop({
     try {
       const result = await invoke('get_develop', { id: item.id });
       if (selection !== epoch) return;
+      $('develop-ai-denoise').hidden = !result.ai_denoise || item.missing;
       settings = clone(result.settings); defaults = clone(result.defaults); baseline = clone(settings); revision = result.revision;
       undo = (result.undo || []).slice(-10).map(clone);
       loading = false; sync(); schedule(); refreshHistory();
@@ -668,6 +689,18 @@ export function createDevelop({
   window.addEventListener('blur', releaseSliderScroll);
   $('develop-copy').onclick = () => { if (item) void copySettings(item.id); };
   $('develop-paste').onclick = () => { if (item) void pasteSettings(item.id); };
+  $('develop-ai-denoise').onclick = async () => {
+    if (!item || !settings || loading || exporting || leaving) return;
+    exporting = true; buttons();
+    let copy: number | null = null;
+    try {
+      if (await save()) copy = await chooseDenoise(item, clone(settings));
+    } catch (failure) { error(failure); }
+    finally { exporting = false; buttons(); }
+    if (copy !== null) {
+      try { await addedPhoto(copy); } catch (failure) { error(failure); }
+    }
+  };
   $('develop-before').onclick = () => { if (!settings) return; before = !before; buttons(); schedule(); };
   $('develop-lens-profile').onchange = () => edit(s => { s.lens_profile = $('develop-lens-profile').checked; }, t('レンズプロファイル補正'));
   $('develop-lens-model').onchange = () => edit(s => { s.lens_model = $('develop-lens-model').value || null; }, t('レンズプロファイル補正'));
@@ -676,6 +709,16 @@ export function createDevelop({
   $('develop-mono').onchange = event => edit(value => { value.monochrome = (event.target as HTMLInputElement).checked; });
   for (const axis of ['h', 'v'] as const) $(`develop-flip-${axis}`).onchange = event => edit(value => { value[`flip_${axis}`] = (event.target as HTMLInputElement).checked; });
   $('develop-rotate').onclick = () => edit(value => { value.quarter_turns = (value.quarter_turns + 1) % 4; });
+  $('film-looks').onclick = event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-film-look]');
+    if (!button || !settings) return;
+    const id = (button.dataset.filmLook || null) as Settings['film_look'];
+    if ((settings.film_look ?? null) === id) return;
+    edit(s => {
+      s.film_look = id;
+      if (!id && defaults) s.film_grain = defaults.film_grain;
+    }, t('フィルムルック：{0}', id ? filmLooks[id] : t('なし')));
+  };
   $('develop-preset').onchange = event => {
     const preset = (event.target as HTMLSelectElement).value; if (!preset) return;
     edit(current => {

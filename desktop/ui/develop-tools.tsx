@@ -102,6 +102,8 @@ export function createDevelopTools({
       "monochrome",
     ],
     color: [
+      "film_look",
+      "film_grain",
       "curves",
       "point_curves",
       "mixer",

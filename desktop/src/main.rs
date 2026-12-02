@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod ai_denoise;
 mod batch_export;
 mod catalogs;
 mod deferred_previews;
@@ -591,6 +592,7 @@ fn initialize_workspace(app: &tauri::AppHandle, data: PathBuf) -> anyhow::Result
     app.manage(mcp::McpState::new(data.clone()));
     app.manage(catalogs::CatalogSelection { data, temporary });
     app.manage(develop);
+    app.manage(ai_denoise::DenoiseState::default());
     app.manage(batch_export::ExportState::default());
     app.manage(AppState {
         db,
@@ -745,6 +747,9 @@ fn main() {
             workflow::develop_workflow,
             workflow::preset_file,
             deferred_previews::set_preview_photo,
+            ai_denoise::preview_ai_denoise,
+            ai_denoise::accept_ai_denoise,
+            ai_denoise::discard_ai_denoise,
             develop::get_develop,
             develop::save_develop,
             refresh_library_preview,
@@ -784,6 +789,7 @@ fn main() {
             if matches!(event, tauri::RunEvent::Exit) {
                 if let Some(state) = app.try_state::<mcp::McpState>() { state.shutdown(); }
                 if let Some(state) = app.try_state::<develop::DevelopState>() { state.shutdown(); }
+                if let Some(state) = app.try_state::<ai_denoise::DenoiseState>() { state.shutdown(); }
             }
             if let tauri::RunEvent::ExitRequested { api, .. } = event
                 && app.state::<CloseGuard>().0.load(Ordering::SeqCst)

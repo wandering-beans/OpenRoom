@@ -63,6 +63,7 @@ async function run() {
       let nextHistoryId = 1;
       const savedRecipes=[];
       const defaults = {
+        film_look:null,film_grain:35,
         version: 1, masks:[], aspect:0, offset_x:0, offset_y:0, constrain_crop:false, exposure: 0, temperature: 0, tint: 0, raw_temperature: null, raw_tint: 0, raster_temperature: null, raster_reference_temperature: null, raster_tint: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
         texture: 0, clarity: 0, dehaze: 0, vibrance: 0, saturation: 0, monochrome: false,
         point_curves:[[],[],[],[]], curves: Array.from({length:4}, () => [0,.25,.5,.75,1]), mixer: Array.from({length:8}, () => [0,0,0]),
@@ -431,6 +432,10 @@ async function run() {
         event: { listen: async (name, callback) => { window.listeners[name] = callback; return () => {}; } },
       };
     }, {usePhoto:photoSize, developEndpoint:process.env.AE_DEVELOP_ENDPOINT, saveBenchmark: Boolean(process.env.AE_SAVE_BENCH)});
+    if (process.argv.includes('--ai-denoise')) {
+      await require('./test-ai-denoise.cjs')(page, `http://127.0.0.1:${server.address().port}`);
+      assert.deepEqual(failures, []); return;
+    }
     if (process.argv.includes('--terms')) {
       await page.goto(`http://127.0.0.1:${server.address().port}?terms=first&startup=new`);
       await page.locator('#terms-screen').waitFor();
@@ -582,6 +587,50 @@ async function run() {
     if (process.env.AE_UI_SCREENSHOT) await page.screenshot({ path: process.env.AE_UI_SCREENSHOT });
     assert.equal(await page.locator('#progress').isVisible(), false, 'completed preview work hides the progress banner');
     if (process.argv.includes('--startup-previews')) { assert.deepEqual(failures, []); return; }
+    if (process.argv.includes('--film-looks')) {
+      await page.click('#module-develop');
+      await page.fill('#develop-exposure-value', '0.75');
+      await page.locator('#develop-exposure-value').blur();
+      if (!await page.locator('#sidebar').isVisible()) await page.click('#toggle-sidebar');
+      const buttons = page.locator('#film-looks button');
+      assert.equal(await buttons.count(), 7);
+      const grain = page.locator('#develop-film_grain-value');
+      assert.equal(await grain.isVisible(), false);
+      for (const button of (await buttons.all()).slice(1)) {
+        const id = await button.getAttribute('data-film-look');
+        await button.click();
+        await page.waitForFunction(id => calls.some(call => call.command === 'save_develop'
+          && call.args.settings.film_look === id && call.args.settings.exposure === 0.75), id);
+        assert.equal(await button.getAttribute('aria-pressed'), 'true');
+      }
+      assert.equal(await grain.inputValue(), '35');
+      const heading = page.locator('#film-looks > summary');
+      await heading.focus();
+      await page.keyboard.press('Enter');
+      assert.equal(await buttons.last().isVisible(), false);
+      assert.equal(await grain.isVisible(), false);
+      await page.keyboard.press('Enter');
+      assert.equal(await buttons.last().getAttribute('aria-pressed'), 'true');
+      assert.equal(await grain.isVisible(), true);
+      await grain.fill('0');
+      await grain.blur();
+      await page.waitForFunction(() => calls.filter(c => c.command === 'save_develop').at(-1)?.args.settings.film_grain === 0);
+      await buttons.nth(1).click();
+      assert.equal(await grain.inputValue(), '0');
+      await buttons.last().click();
+      await buttons.first().click();
+      assert.equal(await grain.isVisible(), false);
+      await page.waitForFunction(() => calls.filter(call => call.command === 'save_develop').at(-1)?.args.settings.film_look === null);
+      assert.equal(await page.inputValue('#develop-exposure-value'), '0.75');
+      await page.click('#develop-undo');
+      assert.equal(await buttons.last().getAttribute('aria-pressed'), 'true');
+      assert.equal(await grain.inputValue(), '0');
+      await page.click('#module-library');
+      await page.click('#module-develop');
+      await page.waitForFunction(() => document.querySelector('[data-film-look="ultramax-400-v1"]').getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(failures, []);
+      return;
+    }
     if (process.argv.includes('--export-defaults')) { await require('./test-export-defaults.cjs')(page, `http://127.0.0.1:${server.address().port}`); assert.deepEqual(failures, []); return; }
     if (process.argv.includes('--crop-pan')) { await require('./test-crop-pan.cjs')(page, `http://127.0.0.1:${server.address().port}`); assert.deepEqual(failures, []); return; }
     if (process.argv.includes('--crop-panel')) { await require('./test-crop-panel.cjs')(page, `http://127.0.0.1:${server.address().port}`); assert.deepEqual(failures, []); return; }

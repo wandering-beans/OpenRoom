@@ -117,14 +117,18 @@ fn render_portable(source: &Path, destination: &Path, bound: u32) -> anyhow::Res
 }
 
 pub(super) fn run_worker<T: serde::de::DeserializeOwned>(
-    mut command: std::process::Command,
+    command: std::process::Command,
     destination: Option<&Path>,
     cancelled: &dyn Fn() -> bool,
 ) -> anyhow::Result<T> {
-    use std::{
-        process::Stdio,
-        time::{Duration, Instant},
-    };
+    run_worker_with_timeout(command, destination, cancelled, std::time::Duration::from_secs(60))
+}
+
+pub(super) fn run_worker_with_timeout<T: serde::de::DeserializeOwned>(
+    mut command: std::process::Command, destination: Option<&Path>, cancelled: &dyn Fn() -> bool,
+    timeout: std::time::Duration,
+) -> anyhow::Result<T> {
+    use std::{process::Stdio, time::{Duration, Instant}};
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -149,7 +153,7 @@ pub(super) fn run_worker<T: serde::de::DeserializeOwned>(
                     return Ok(status);
                 }
                 anyhow::ensure!(
-                    !cancelled() && start.elapsed() <= Duration::from_secs(60),
+                    !cancelled() && start.elapsed() <= timeout,
                     "表示対象の変更またはタイムアウトにより処理を中止しました。"
                 );
                 std::thread::sleep(Duration::from_millis(5));

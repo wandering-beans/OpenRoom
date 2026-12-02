@@ -97,3 +97,7 @@ Before distributing the linked application, provide its complete corresponding s
 and the covered libraries' corresponding source, exact revisions, local modifications,
 build/install scripts, notices and applicable relinking materials. The bundled pin,
 patch and notice inventory alone are not complete corresponding source.
+
+## Apple Silicon AI denoise
+
+OpenRoom uses Benoit Brummer's RawNIND UtNet2 Bayer model under GPL-3.0. The model and Microsoft ONNX Runtime 1.23.2 are downloaded and verified during the macOS arm64 build. Inference runs locally. The installer pins both the archive and extracted file hashes. [RawNIND](https://github.com/trougnouf/rawnind_jddc) · [darktable ONNX export](https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind) · [ONNX Runtime notices](licenses/native/onnxruntime-1.23.2/ThirdPartyNotices.txt)

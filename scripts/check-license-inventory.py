@@ -62,6 +62,14 @@ def main():
                                       for name, data in database.items())
         check_engine_data(Path(sys.argv[1]) / 'Contents/Resources/rtengine', profiles)
         frameworks = Path(sys.argv[1]) / 'Contents/Frameworks'
+        import platform
+        if platform.machine() == 'arm64':
+            model = next(p for p in manifest['packages'] if p['ecosystem'] == 'model')
+            path = Path(sys.argv[1]) / 'Contents/Resources' / model['file']
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != model['sha256']:
+                raise ValueError('Missing or changed denoise model')
+        else:
+            libraries.pop('libonnxruntime.dylib', None)
         actual = {path.name: path for path in frameworks.glob('*.dylib')}
         if set(actual) != set(libraries):
             raise ValueError('Bundled libraries changed; update the license inventory')

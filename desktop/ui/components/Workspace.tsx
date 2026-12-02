@@ -1,3 +1,4 @@
+import { filmLooks } from '../models';
 import { WarningBanner } from './WarningBanner';
 import { PhotoRotationButtons } from './Library';
 
@@ -37,7 +38,14 @@ export function Workspace() {
               <p className="panel-note">カタログを切り替えると、編集を保存して再起動します。</p>
             </details>
           </details>
-          <fieldset id="develop-left-controls" className="develop-left"><label className="preset-picker">プリセット<select id="develop-preset"><option value="">選択…</option><option value="neutral">初期設定</option><option value="mono">モノクロ・コントラスト</option><option value="vivid">鮮やか</option></select></label><div id="develop-left-panels"></div></fieldset>
+          <fieldset id="develop-left-controls" className="develop-left"><label className="preset-picker">プリセット<select id="develop-preset"><option value="">選択…</option><option value="neutral">初期設定</option><option value="mono">モノクロ・コントラスト</option><option value="vivid">鮮やか</option></select></label>
+            <details id="film-looks" className="panel film-looks" open><summary>フィルムルック</summary>
+              <button type="button" data-film-look="" aria-pressed="true">なし</button>
+              {Object.entries(filmLooks).map(([id, name]) =>
+                <button key={id} type="button" data-film-look={id} aria-pressed="false">{name}</button>)}
+              <div id="develop-film" hidden></div>
+              <p id="film-grain-override" className="panel-note" hidden>「効果」の粒子の適用量を0にすると、フィルムの粒を調整できます。</p>
+            </details><div id="develop-left-panels"></div></fieldset>
           <details id="develop-history-panel" className="panel" open hidden><summary>ヒストリー</summary><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
           <details id="folder-panel" className="panel folder-panel" open>
             <summary className="panel-heading"><h2>フォルダー</h2><button id="add-small" className="small-icon" aria-label="フォルダを追加"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14" /></svg></button></summary>
@@ -107,7 +115,7 @@ export function Workspace() {
           </div><div id="develop-curves" className="develop-group" hidden></div></details>
           <details className="panel"><summary>カラーミキサー</summary><select id="develop-mixer-channel" aria-label="ミキサーの色"><option value="0">レッド</option><option value="1">オレンジ</option><option value="2">イエロー</option><option value="3">グリーン</option><option value="4">アクア</option><option value="5">ブルー</option><option value="6">パープル</option><option value="7">マゼンタ</option></select><div id="develop-mixer" className="develop-group"></div></details>
           <details id="color-grading-panel" className="panel"><summary>カラーグレーディング</summary><div id="develop-grading"></div></details>
-          <details className="panel"><summary>ディテール</summary><div id="develop-detail" className="develop-group"></div><p className="panel-note">通常のエッジ・ノイズ補正。AIノイズ除去は後続実装です。</p></details>
+          <details className="panel"><summary>ディテール</summary><div id="develop-detail" className="develop-group"></div><button type="button" id="develop-ai-denoise" hidden>AIノイズ除去</button></details>
           <details id="lens-correction-panel" className="panel"><summary>レンズ補正</summary>
             <label className="develop-check"><input id="develop-lens-profile" type="checkbox" />レンズプロファイル補正</label>
             <select id="develop-lens-model" aria-label="撮影レンズ" hidden></select>

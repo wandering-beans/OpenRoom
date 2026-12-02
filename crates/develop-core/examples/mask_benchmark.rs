@@ -39,6 +39,7 @@ fn main() -> anyhow::Result<()> {
                     ])
                 }),
                 info: BaseInfo {
+                    grain_seed: 0,
                     lens_profiles: Vec::new(),
                     auto_ca_supported: None,
                     camera_saturation: None,

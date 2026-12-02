@@ -70,6 +70,7 @@ fn cases() -> Vec<(String, Value, Value)> {
     for key in ["vignette_midpoint", "vignette_feather"] {
         scalar(key, 0., 100., json!({"vignette":-60}));
     }
+    scalar("film_grain", 0., 100., json!({"film_look":"tri-x-400-v1"}));
     scalar("grain", 0., 100., json!({"grain":40}));
     for key in ["grain_size", "grain_roughness"] {
         scalar(key, 0., 100., json!({"grain":50}));

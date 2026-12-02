@@ -34,7 +34,16 @@ export interface McpStatus {
   error: string | null;
 }
 
+export interface DenoisePreview {
+  before: string;
+  after: string;
+  metrics: { tiles: number; denoise_ms: number; peak_rss_bytes: number | null; swap_delta_bytes: number | null };
+}
+
 export interface Commands {
+  preview_ai_denoise: { args: { id: number; token: string; strength: number; settings: Settings }; result: DenoisePreview };
+  accept_ai_denoise: { args: { id: number; token: string }; result: number };
+  discard_ai_denoise: { args: { token: string }; result: void };
   start_workspace: { args: undefined; result: boolean };
   accept_terms: { args: undefined; result: void };
   get_auto_update: { args: undefined; result: boolean };

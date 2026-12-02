@@ -1,10 +1,10 @@
 {
-  "version": "0.7.24",
-  "notes": "RAW写真のサムネイルと現像プレビューの表示を早めました。同じ写真を再び現像するときや、等倍から全体表示に戻るときに、読み込み済みの画像を再利用します。\n\n画面下のフィルムストリップでは、マウスホイールで写真の一覧を横にスクロールできます。写真をクリックしてからホイールを回すと、表示中の写真を前後に切り替えられます。\n\n切り抜きの角度を調整するときは、枠の外側にも写真を暗く表示します。回転中も写真の端を見ながら構図を決められます。",
+  "version": "0.7.25",
+  "notes": "現像画面で6種類のフィルムルックを選べるようになりました。粒状感は写真ごとに調整でき、プレビューと書き出しの両方に反映されます。\n\nApple Silicon搭載Macでは、Bayer配列のRAWにAIノイズ除去を使えます。処理の強さを調整し、同じ位置で処理前後を等倍比較してから、16ビットのリニアDNGとして保存できます。元のRAWと編集履歴は保持されます。\n\nNikon 24–85mm VRで撮影したRAWをノイズ除去したときに、DNGのレンズ補正が外れて比較画像がずれる問題を修正しました。",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.24/OpenRoom-0.7.24-windows-x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbW9WK1dWRmFFT0lDbWtnTGNzZkRoWnhHMGpqTWEzSDg1ekNrN1VBd1dBeEtpTCtCRGJBb0IvR0F1QVdTU3lFei9SUmxHZDNOZG1IRjhSTnJrQkNBZkFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDg5NDg3CWZpbGU6T3BlblJvb20tMC43LjI0LXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4yNAprZUVzNHBLVWg0WVQ5bkxpV2MxSjNiL3I2UllrS0o0VHRBc0tsUWNaT2kwTDRESkhlWUFQOFhCM3RMa0RvNUNXRklLTnJadG5ZemVKOThkcUhqUHlCUT09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.25/OpenRoom-0.7.25-windows-x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbXZlWDZPSmhkU3FyakZ3TDlXMGxSTGlrbnhUOHVmaUQ4NE9ZMkwxWTdIeGJIbFAybnc4cVJCM1ZQQUtCOXYxaWJweTBNWU1GZk1uUld5dGFKcUc2QVFBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTI5ODkxCWZpbGU6T3BlblJvb20tMC43LjI1LXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4yNQpNYVdlYTlKRmU5a0pXSVFXV2hDekhsS2Z4S21vVlVqaGdOL084d0ttWHVYOGlIclllVklQbWVMMitLNWdmMUU3TVA5Ujc5U0FNakNrM2Q2WXByNVNEQT09Cg=="
     }
   }
 }

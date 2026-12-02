@@ -2,12 +2,12 @@
   "format": 1,
   "scope": "macOS arm64 desktop Cargo resolution, including build/dev dependencies; production npm packages; exact packaged native libraries. This is a notice inventory, not a complete corresponding-source archive or legal compatibility certification.",
   "inputs": {
-    "Cargo.lock": "9f9a120ff83833f1cd5604669f7e81a4ac001cc903ce336cbb3d6b8bd8d14deb",
-    "desktop/Cargo.lock": "183ba17d7ec871f218c8d5990e51d3407193cc8f3fe250ea92cc89636c0046d3",
+    "Cargo.lock": "af34c20da8707384853bebf8f151880fac87c53ee8ba74f7cdb198ef609322e1",
+    "desktop/Cargo.lock": "12b3ec4010b237712e392a3c8410c4ce8928e3c91862e6249ce07cac2250290a",
     "crates/develop-core/Cargo.lock": "b5e7193a525845466ac7dda114fb2c4a563939ad422eb41a5d28a48e43166747",
     "crates/media-core/Cargo.lock": "536ea4946bec1b50d1c18028ac52cd7fe077b82035bbef480e2f6c15fca33f96",
     "crates/rtengine/Cargo.lock": "12c10b2e60cb4987383831e8978d9849ed22ca6531e59a9f08eab7b3d79786d0",
-    "desktop/package-lock.json": "929646599950545699f2abae7b394b87e70a0e40b95ea29362d3a1f09c33bced",
+    "desktop/package-lock.json": "0c45bb212cb59acad770b0b9bdc81e04c45013c29664ab8a2971e84c4e7610d8",
     "native/rtengine/source.json": "8af41792cbf40a3099af47cfc625413dcac609320332b063f497ee350b1e0c07"
   },
   "packages": [
@@ -2590,6 +2590,17 @@
     },
     {
       "ecosystem": "cargo",
+      "name": "libloading",
+      "version": "0.9.1",
+      "license": "ISC",
+      "repository": "https://github.com/nagisa/rust_libloading/",
+      "notices": [
+        "rust/libloading-0.9.1/LICENSE"
+      ],
+      "revision": "617bf5f2f348be8f7df7ed6b5ab8ce2c6289ae82"
+    },
+    {
+      "ecosystem": "cargo",
       "name": "libm",
       "version": "0.2.16",
       "license": "MIT",
@@ -2874,6 +2885,18 @@
         "rust/native-tls-0.2.18/LICENSE-MIT"
       ],
       "revision": "3cf1877ee86814168255db6d73fbefc127211c1c"
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "ndarray",
+      "version": "0.17.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rust-ndarray/ndarray",
+      "notices": [
+        "rust/ndarray-0.17.2/LICENSE-APACHE",
+        "rust/ndarray-0.17.2/LICENSE-MIT"
+      ],
+      "revision": "2cf23d6abf5f7a8a5e638fa1c69779dc4d7219a0"
     },
     {
       "ecosystem": "cargo",
@@ -3300,6 +3323,30 @@
         "rust/option-ext-0.2.0/LICENSE.txt"
       ],
       "revision": "272f22fc9ea1ac6b08f01704af52c4ac338df4e2"
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "ort",
+      "version": "2.0.0-rc.11",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/pykeio/ort",
+      "notices": [
+        "rust/ort-2.0.0-rc.11/LICENSE-APACHE",
+        "rust/ort-2.0.0-rc.11/LICENSE-MIT"
+      ],
+      "revision": "2de34065983a5c034f5afcc072b23b99479f465b"
+    },
+    {
+      "ecosystem": "cargo",
+      "name": "ort-sys",
+      "version": "2.0.0-rc.11",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/pykeio/ort",
+      "notices": [
+        "rust/ort-sys-2.0.0-rc.11/LICENSE-APACHE",
+        "rust/ort-sys-2.0.0-rc.11/LICENSE-MIT"
+      ],
+      "revision": "2de34065983a5c034f5afcc072b23b99479f465b"
     },
     {
       "ecosystem": "cargo",
@@ -6572,6 +6619,38 @@
         "rust/zeroize_derive-1.5.0/LICENSE-MIT"
       ],
       "revision": "1ea42bb68f560a2909c856b20aa3c62901f6305c"
+    },
+    {
+      "ecosystem": "native",
+      "name": "ONNX Runtime",
+      "version": "1.23.2",
+      "license": "MIT",
+      "repository": "https://github.com/microsoft/onnxruntime",
+      "source_url": "https://github.com/microsoft/onnxruntime/archive/refs/tags/v1.23.2.tar.gz",
+      "notices": [
+        "native/onnxruntime-1.23.2/LICENSE",
+        "native/onnxruntime-1.23.2/ThirdPartyNotices.txt"
+      ],
+      "libraries": [
+        {
+          "name": "libonnxruntime.dylib",
+          "uuid": "9BE0BB8C-081B-3EB6-88B0-EBD9C972F724"
+        }
+      ]
+    },
+    {
+      "ecosystem": "model",
+      "name": "RawNIND UtNet2 Bayer",
+      "version": "darktable-ai release-5.6.0",
+      "license": "GPL-3.0",
+      "repository": "https://github.com/trougnouf/rawnind_jddc",
+      "source_url": "https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind",
+      "notices": [
+        "native/RawNIND-NOTICE.txt",
+        "native/RawTherapee-5.13/LICENSE"
+      ],
+      "file": "ai-denoise/model_bayer.onnx",
+      "sha256": "da27509dab6a2915da67e988acd86cf71f9d5bbc8d1aa0ed32933578a887b901"
     }
   ],
   "unresolved": [],

@@ -16,7 +16,17 @@ export interface Preview { path: string; width: number; height: number; render_w
 export interface PhotoMetadata { [key: string]: string }
 export interface Shape { kind: string; operation: string; start: Point; end: Point; radius: number; feather: number; opacity: number; points: Point[]; color: [number, number, number]; range: Point }
 export interface Mask { name: string; enabled: boolean; invert: boolean; amount: number; shapes: Shape[]; adjustments: Record<string, number> }
+export const filmLooks = {
+  'portra-400-v1': 'Kodak PORTRA 400',
+  'pro-400h-v1': 'FUJICOLOR PRO 400H',
+  'tri-x-400-v1': 'Kodak TRI-X 400',
+  'velvia-50-v1': 'FUJICHROME Velvia 50',
+  'provia-100f-v1': 'FUJICHROME PROVIA 100F',
+  'ultramax-400-v1': 'Kodak ULTRAMAX 400',
+} as const;
 export interface Settings {
+  film_look: keyof typeof filmLooks | null;
+  film_grain: number;
   version: number;
   masks: Mask[];
   aspect: number;
@@ -83,7 +93,7 @@ export type SettingKey = keyof Settings;
 export type NumericSetting = { [K in SettingKey]: Settings[K] extends number | null ? K : never }[SettingKey];
 export interface RawInfo { camera: string; neutral: [number, number, number]; xyz_to_camera: number[][]; baseline_exposure: number; calibration: number[][][]; calibration_signature: string; analog_balance: [number, number, number]; as_shot: Point; profile_signature: string }
 export interface DevelopedPreview { path: string; inline_image?: string; image_bytes?: number; info: { width: number; height: number; histogram: number[][]; clipped_shadows: number; clipped_highlights: number; elapsed_ms: number }; base: { lens_profiles?: [string, number][]; auto_ca_supported?: boolean; width: number; height: number; source_width: number; source_height: number; source_kind: string; color_note: string; raw?: RawInfo; raster_wb_temperature?: number } }
-export interface Recipe { settings: Settings; defaults: Settings; revision: number; undo: Settings[] }
+export interface Recipe { ai_denoise: boolean; settings: Settings; defaults: Settings; revision: number; undo: Settings[] }
 export interface HistoryRow { id: number; label: string; created: number }
 export interface SavedRecipe { id: number; name: string; recipe: string }
 export interface PreviewProgress { total: number; ready: number; generated: number; retained: number; failed: number; cancelled: boolean; paused: boolean; error: string | null; last_ready_id: number | null }

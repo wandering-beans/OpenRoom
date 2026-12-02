@@ -1,0 +1,493 @@
+//! RawNIND UtNet2's fixed Bayer input and unbalanced, camera-linear RGB output.
+use anyhow::{Context, Result, bail, ensure};
+use ort::{
+    ep::{
+        CoreML,
+        coreml::{ComputeUnits, ModelFormat},
+    },
+    session::{Session, builder::GraphOptimizationLevel},
+    value::TensorRef,
+};
+use rawler::{
+    RawImage, RawImageData,
+    cfa::{CFA, PlaneColor},
+    decoders::RawDecodeParams,
+    dng::{
+        CropMode, DNG_VERSION_V1_4, DngCompression, DngPhotometricConversion, writer::DngWriter,
+    },
+    imgop::{
+        Dim2, Point, Rect,
+        sensor::{Demosaic, bayer::ppg::PPGDemosaic},
+    },
+    pixarray::PixF32,
+    rawimage::{BlackLevel, RawPhotometricInterpretation, WhiteLevel},
+    rawsource::RawSource,
+    tags::ExifTag,
+};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+};
+
+const TILE: usize = 512; // packed pixels
+const RGB_TILE: usize = 2 * TILE;
+const BORDER: usize = 2 * 64;
+const STEP: usize = RGB_TILE - 2 * BORDER;
+
+fn load_runtime() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    let contents = exe
+        .parent()
+        .and_then(Path::parent)
+        .context("Invalid app bundle")?;
+    let (model, library) = if exe
+        .parent()
+        .is_some_and(|dir| dir.ends_with("Contents/MacOS"))
+    {
+        (
+            contents.join("Resources/ai-denoise/model_bayer.onnx"),
+            contents.join("Frameworks/libonnxruntime.dylib"),
+        )
+    } else {
+        let dir = exe
+            .ancestors()
+            .find(|dir| dir.join("desktop/Cargo.toml").is_file())
+            .context("Cannot locate OpenRoom development assets")?
+            .join(".tools/ai-denoise");
+        (
+            dir.join("model_bayer.onnx"),
+            dir.join("libonnxruntime.dylib"),
+        )
+    };
+    ensure!(
+        model.is_file() && library.is_file(),
+        "AIノイズ除去のモデルまたは推論ライブラリが見つかりません。開発環境では scripts/prepare-ai-denoise.py を実行してください。"
+    );
+    ort::init_from(library)?.commit();
+    Ok(model)
+}
+
+fn session(provider: &str, model: &Path) -> Result<Session> {
+    let mut options = Session::builder()?
+        .with_intra_threads(4)?
+        .with_optimization_level(GraphOptimizationLevel::Level1)?;
+    match provider {
+        "cpu" => {}
+        "coreml" => {
+            // The Bayer model's intermediate values can exceed the FP16 range.
+            let ep = CoreML::default()
+                .with_model_format(ModelFormat::MLProgram)
+                .with_compute_units(ComputeUnits::CPUAndGPU)
+                .with_low_precision_accumulation_on_gpu(false)
+                .with_static_input_shapes(true);
+            options = options
+                .with_config_entry("session.disable_cpu_ep_fallback", "1")?
+                .with_execution_providers([ep.build().error_on_failure()])?;
+        }
+        _ => bail!("Unknown inference provider"),
+    }
+    Ok(options.commit_from_file(model)?)
+}
+
+fn infer_with_provider<T>(provider: &str, mut infer: impl FnMut(&str) -> Result<T>) -> Result<T> {
+    if provider != "auto" {
+        return infer(provider);
+    }
+    infer("coreml").or_else(|coreml_error| {
+        // Start the image over on CPU so tiles from a failed run cannot be retained.
+        infer("cpu").with_context(|| {
+            format!("Core ML inference failed ({coreml_error:#}); CPU retry failed")
+        })
+    })
+}
+
+fn reflect(position: isize, length: usize) -> usize {
+    let last = length as isize - 1;
+    let offset = position.rem_euclid(last * 2);
+    offset.min(last * 2 - offset) as usize
+}
+
+struct Mosaic {
+    pixels: Vec<f32>,
+    width: usize,
+    height: usize,
+    red: [isize; 2],
+}
+
+impl Mosaic {
+    fn from_raw(raw: &RawImage, area: Rect) -> Result<Self> {
+        let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
+            bail!("AIノイズ除去にはBayer配列のRAWが必要です。");
+        };
+        let cfa = config.cfa.shift(area.x(), area.y());
+        let red = match cfa.name.as_str() {
+            "RGGB" => [0, 0],
+            "GRBG" => [1, 0],
+            "GBRG" => [0, 1],
+            "BGGR" => [1, 1],
+            _ => bail!("AIノイズ除去にはBayer配列のRAWが必要です。"),
+        };
+        let black = &raw.blacklevel;
+        let levels = black.as_vec();
+        ensure!(
+            matches!(raw.whitelevel.0.len(), 1 | 4),
+            "Unsupported RAW white levels"
+        );
+        let white = raw.whitelevel.as_bayer_array();
+        ensure!(
+            black.width > 0
+                && black.height > 0
+                && black.cpp == 1
+                && levels.len() == black.width * black.height
+                && levels
+                    .iter()
+                    .all(|b| b.is_finite() && white.iter().all(|w| w > b)),
+            "Invalid RAW black/white levels"
+        );
+        let mut pixels = Vec::with_capacity(area.width() * area.height());
+        for y in area.y()..area.y() + area.height() {
+            for x in area.x()..area.x() + area.width() {
+                let i = y * raw.width + x;
+                let sample = match &raw.data {
+                    RawImageData::Integer(data) => f32::from(data[i]),
+                    RawImageData::Float(data) => data[i],
+                };
+                ensure!(sample.is_finite(), "Invalid RAW sample");
+                let b = levels[(y % black.height) * black.width + x % black.width];
+                pixels.push(((sample - b) / (white[(y % 2) * 2 + x % 2] - b)).clamp(0., 1.));
+            }
+        }
+        Ok(Self {
+            pixels,
+            width: area.width(),
+            height: area.height(),
+            red,
+        })
+    }
+
+    fn pack(&self, left: isize, top: isize, tile: &mut [f32]) {
+        // Reflect in sensor coordinates so Bayer phase also holds at odd image edges.
+        let columns: [_; RGB_TILE] =
+            std::array::from_fn(|x| reflect(left + x as isize, self.width));
+        for (channel, plane) in tile.chunks_exact_mut(TILE * TILE).enumerate() {
+            for (y, row) in plane.chunks_exact_mut(TILE).enumerate() {
+                let sy = reflect(top + (2 * y + channel / 2) as isize, self.height);
+                for (x, value) in row.iter_mut().enumerate() {
+                    *value = self.pixels[sy * self.width + columns[2 * x + channel % 2]];
+                }
+            }
+        }
+    }
+
+    fn blend_with_original(self, cfa: &CFA, colors: &PlaneColor, pixels: &mut [u16], strength: u8) {
+        let width = self.width.max(7);
+        let height = self.height.max(7);
+        // PPG needs a three-pixel border, including for miniature crops.
+        let input = if width == self.width && height == self.height {
+            self.pixels
+        } else {
+            (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    self.pixels[reflect(y as isize, self.height) * self.width
+                        + reflect(x as isize, self.width)]
+                })
+                .collect()
+        };
+        let input = PixF32::new_with(input, width, height);
+        let baseline =
+            PPGDemosaic::new().demosaic(&input, cfa, colors, Rect::new(Point::zero(), input.dim()));
+        let amount = u32::from(strength);
+        for (row, originals) in pixels
+            .chunks_exact_mut(self.width * 3)
+            .zip(baseline.pixel_rows())
+        {
+            for (pixel, original) in row.chunks_exact_mut(3).zip(originals) {
+                for (channel, value) in pixel.iter_mut().zip(original) {
+                    let base = (value.clamp(0., 1.) * 65535.).round() as u32;
+                    *channel =
+                        ((base * (100 - amount) + u32::from(*channel) * amount + 50) / 100) as u16;
+                }
+            }
+        }
+    }
+
+    fn infer(&self, session: &mut Session) -> Result<(Vec<u16>, usize)> {
+        let mut rgb = vec![0f32; self.width * self.height * 3];
+        let mut tile = vec![0.; 4 * TILE * TILE];
+        let mut count = 0;
+        for y in (-self.red[1]..self.height as isize).step_by(STEP) {
+            for x in (-self.red[0]..self.width as isize).step_by(STEP) {
+                self.pack(x - BORDER as isize, y - BORDER as isize, &mut tile);
+                let input = TensorRef::from_array_view(([1, 4, TILE, TILE], tile.as_slice()))?;
+                let output = session.run(ort::inputs!["input" => input])?;
+                let (shape, samples) = output
+                    .get("output")
+                    .context("Missing Bayer output")?
+                    .try_extract_tensor::<f32>()?;
+                ensure!(
+                    **shape == [1, 3, RGB_TILE as i64, RGB_TILE as i64],
+                    "Unexpected Bayer output size"
+                );
+                ensure!(
+                    samples.iter().all(|v| v.is_finite()),
+                    "推論結果に無効な画素値があります。"
+                );
+                for row in y.max(0)..(y + STEP as isize).min(self.height as isize) {
+                    for col in x.max(0)..(x + STEP as isize).min(self.width as isize) {
+                        let src =
+                            ((row - y) as usize + BORDER) * RGB_TILE + (col - x) as usize + BORDER;
+                        let dst = (row as usize * self.width + col as usize) * 3;
+                        for c in 0..3 {
+                            rgb[dst + c] = samples[c * RGB_TILE * RGB_TILE + src];
+                        }
+                    }
+                }
+                count += 1;
+            }
+        }
+        // Match gain once over the whole image. Per-tile gains leave exposure steps at seams.
+        let input_sum: f64 = self.pixels.iter().map(|&v| f64::from(v)).sum();
+        // Compare each original sensor sample with the same output color at that site.
+        let mut output_sum = 0.;
+        for (y, row) in rgb.chunks_exact(self.width * 3).enumerate() {
+            for (x, pixel) in row.chunks_exact(3).enumerate() {
+                let channel = ((x + self.red[0] as usize) % 2) + ((y + self.red[1] as usize) % 2);
+                output_sum += f64::from(pixel[channel]);
+            }
+        }
+        ensure!(
+            input_sum == 0. || output_sum > 1e-12,
+            "Invalid Bayer output gain"
+        );
+        let scale = if input_sum == 0. {
+            0.
+        } else {
+            (input_sum / output_sum) as f32
+        };
+        ensure!(scale.is_finite(), "Invalid Bayer output gain");
+        Ok((
+            rgb.into_iter()
+                .map(|v| ((v * scale).clamp(0., 1.) * 65535.).round() as u16)
+                .collect(),
+            count,
+        ))
+    }
+}
+
+pub(super) fn denoise(
+    source: &Path,
+    destination: &Path,
+    provider: &str,
+    crop: bool,
+    strength: u8,
+) -> Result<usize> {
+    ensure!(strength <= 100, "Invalid denoise strength");
+    ensure!(
+        source.metadata()?.len() <= 1024 * 1024 * 1024,
+        "Photo exceeds 1 GiB"
+    );
+    let input = RawSource::new(source)?;
+    let decoder = rawler::get_decoder(&input)?;
+    let params = RawDecodeParams::default();
+    let header = decoder.raw_image(&input, &params, true)?;
+    ensure!(
+        header
+            .width
+            .checked_mul(header.height)
+            .is_some_and(|n| n > 0 && n <= 64_000_000),
+        "Development input exceeds 64 megapixels or is empty"
+    );
+    ensure!(
+        header.cpp == 1
+            && matches!(&header.photometric, RawPhotometricInterpretation::Cfa(c) if c.cfa.width == 2 && c.cfa.height == 2),
+        "AIノイズ除去にはBayer配列のRAWが必要です。"
+    );
+    let mut raw = decoder.raw_image(&input, &params, false)?;
+    ensure!(
+        raw.dim() == header.dim() && raw.cpp == 1,
+        "RAW dimensions changed"
+    );
+    ensure!(
+        raw.wb_coeffs[..3].iter().all(|v| v.is_finite() && *v > 0.)
+            && !raw.color_matrix.is_empty()
+            && raw
+                .color_matrix
+                .values()
+                .all(|m| m.len() == 9 && m.iter().all(|v| v.is_finite())),
+        "Missing three-channel camera color calibration"
+    );
+    let metadata = decoder.raw_metadata(&input, &params)?;
+    let mut area = raw
+        .active_area
+        .unwrap_or(Rect::new(Point::zero(), raw.dim()));
+    ensure!(
+        area.width() >= 2
+            && area.height() >= 2
+            && area.x() + area.width() <= raw.width
+            && area.y() + area.height() <= raw.height,
+        "Invalid active sensor area"
+    );
+    if crop {
+        let side = (STEP - 2).min(area.width()).min(area.height());
+        area.p.x += (area.width() - side) / 2;
+        area.p.y += (area.height() - side) / 2;
+        area.d = Dim2::new(side, side);
+    }
+    let mosaic = Mosaic::from_raw(&raw, area)?;
+    let (mut pixels, tiles) = if strength == 0 {
+        (vec![0; area.width() * area.height() * 3], 0)
+    } else {
+        let model = load_runtime()?;
+        infer_with_provider(provider, |ep| mosaic.infer(&mut session(ep, &model)?))?
+    };
+    if strength < 100 {
+        // Mix in camera-linear space before white balance, tone curves and display conversion.
+        let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
+            bail!("Expected a Bayer mosaic");
+        };
+        let cfa = config.cfa.shift(area.x(), area.y());
+        mosaic.blend_with_original(&cfa, &config.colors, &mut pixels, strength);
+    } else {
+        drop(mosaic);
+    }
+    raw.data = RawImageData::Integer(pixels);
+    raw.width = area.width();
+    raw.height = area.height();
+    raw.cpp = 3;
+    raw.bps = 16;
+    raw.blackareas.clear();
+    raw.active_area = None;
+    raw.crop_area = raw
+        .crop_area
+        .filter(|rect| {
+            !crop
+                && rect.x() >= area.x()
+                && rect.y() >= area.y()
+                && rect.x() + rect.width() <= area.x() + area.width()
+                && rect.y() + rect.height() <= area.y() + area.height()
+        })
+        .map(|rect| rect.adapt(&area));
+    raw.blacklevel = BlackLevel::zero(1, 1, 3);
+    raw.whitelevel = WhiteLevel::new(vec![65535; 3]);
+    raw.photometric = RawPhotometricInterpretation::LinearRaw;
+    let mut writer = BufWriter::new(File::create_new(destination)?);
+    let mut dng = DngWriter::new(&mut writer, DNG_VERSION_V1_4)?;
+    dng.load_base_tags(&raw)?;
+    dng.load_metadata(&metadata)?;
+    if !dng.root_ifd().contains(ExifTag::Orientation) {
+        dng.root_ifd_mut()
+            .add_tag(ExifTag::Orientation, raw.orientation.to_u16());
+    }
+    // The development engine fits its tone curve to the camera's embedded JPEG.
+    // Keep a small unrotated reference; the DNG orientation applies to every frame.
+    let reference = if crop {
+        None
+    } else {
+        decoder
+            .preview_image(&input, &params)
+            .ok()
+            .flatten()
+            .or_else(|| decoder.full_image(&input, &params).ok().flatten())
+            .map(|image| image.thumbnail(1024, 1024))
+    };
+    let mut frame = if let Some(reference) = &reference {
+        dng.thumbnail(reference)?;
+        dng.subframe(0)
+    } else {
+        dng.subframe_on_root(0)
+    };
+    frame.raw_image(
+        &raw,
+        CropMode::Best,
+        DngCompression::Lossless,
+        DngPhotometricConversion::Original,
+        1,
+    )?;
+    frame.finalize()?;
+    if let Some(reference) = reference {
+        let mut preview = dng.subframe(1);
+        preview.preview(&reference, 0.92)?;
+        preview.finalize()?;
+    }
+    dng.close()?;
+    writer.flush()?;
+    Ok(tiles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn auto_prefers_coreml_and_retries_only_failed_inference() {
+        for (mode, failure, expected) in [
+            ("auto", false, vec!["coreml"]),
+            ("auto", true, vec!["coreml", "cpu"]),
+            ("coreml", true, vec!["coreml"]),
+            ("cpu", false, vec!["cpu"]),
+        ] {
+            let mut calls = Vec::new();
+            let result = infer_with_provider(mode, |ep| {
+                calls.push(ep.to_owned());
+                ensure!(!(failure && ep == "coreml"), "inference failed");
+                Ok(())
+            });
+            assert_eq!(calls, expected);
+            assert_eq!(result.is_ok(), !(mode == "coreml" && failure));
+        }
+        assert!(infer_with_provider::<()>("auto", |_| bail!("unavailable")).is_err());
+    }
+
+    #[test]
+    fn strength_mixes_linear_channels_for_every_bayer_phase() {
+        for pattern in ["RGGB", "GRBG", "GBRG", "BGGR"] {
+            let cfa = CFA::new(pattern);
+            for (width, height) in [(3, 2), (15, 9)] {
+                let values = [0.2, 0.4, 0.6];
+                for amount in [0, 50] {
+                    let samples = (0..width * height)
+                        .map(|i| values[cfa.color_at(i / width, i % width)])
+                        .collect();
+                    let mosaic = Mosaic {
+                        pixels: samples,
+                        width,
+                        height,
+                        red: [0, 0],
+                    };
+                    let mut output = vec![65535; width * height * 3];
+                    mosaic.blend_with_original(&cfa, &PlaneColor::default(), &mut output, amount);
+                    for pixel in output.chunks_exact(3) {
+                        for (value, channel) in pixel.iter().zip(values) {
+                            let expected = channel + (1. - channel) * f32::from(amount) / 100.;
+                            assert!((f32::from(*value) - expected * 65535.).abs() <= 1.);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mirrored_tiles_preserve_all_four_phases_on_odd_edges() {
+        for red in [[0, 0], [1, 0], [0, 1], [1, 1]] {
+            let mosaic = Mosaic {
+                width: 7,
+                height: 5,
+                red,
+                pixels: (0..35)
+                    .map(|p| (((p / 7 + red[1]) % 2) * 2 + (p % 7 + red[0]) % 2) as f32)
+                    .collect(),
+            };
+            let mut tile = vec![0.; 4 * TILE * TILE];
+            mosaic.pack(
+                -red[0] - BORDER as isize,
+                -red[1] - BORDER as isize,
+                &mut tile,
+            );
+            for (plane, values) in tile.chunks_exact(TILE * TILE).enumerate() {
+                assert!(values.iter().all(|&v| v == plane as f32));
+            }
+        }
+    }
+}

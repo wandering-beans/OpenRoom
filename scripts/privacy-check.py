@@ -4,6 +4,7 @@ Default: source tree excluding build/local data. Pass files/directories for arti
 Only filenames, offsets and categories are reported; never matching values.
 """
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,9 @@ PATTERNS = {
     'access-token': rb'(?<![\w-])(?:AKIA[0-9A-Z]{16}|(?:ghp_|github_pat_|gho_|ghs_)[A-Za-z0-9_]{25,}|sk-(?:proj-)?[A-Za-z0-9_-]{24,}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{30,})(?![\w-])',
     'credential-url': rb'https?://[^\s/:<>"\x00]+:[^\s/@<>"\x00]+@',
 }
+
+# The pinned upstream macOS wheel contains its public CI runner's diagnostic source paths.
+ORT_ARM64_SHA256 = '92500010659b052368797e30c1841956b0efd699a8061ef8b3b25f27449c86e7'
 
 def source_files(root):
     for base, dirs, names in os.walk(root, followlinks=False):
@@ -59,6 +63,7 @@ def main():
             p for path in args.paths for p in (path.rglob('*') if path.is_dir() else [path])
             if p.is_file() and not p.is_symlink()]
     errors = 0
+    upstream_paths = 0
     for path in files:
         absolute = path.absolute()
         name_in_scan = absolute.relative_to(root) if absolute.is_relative_to(root) else absolute
@@ -72,8 +77,15 @@ def main():
             or path.suffix.lower() in {'.p12', '.pfx', '.pem', '.key'}
         ):
             print(f'{path.name}: sensitive-file-type'); errors += 1
-        for category, offset in findings(path.read_bytes()):
+        data = path.read_bytes()
+        original_ort = path.name == 'libonnxruntime.dylib' and hashlib.sha256(data).hexdigest() == ORT_ARM64_SHA256
+        for category, offset in findings(data):
+            if original_ort and category == 'local-account-path' and data.startswith(b'/' + b'Users/runner/', offset):
+                upstream_paths += 1
+                continue
             print(f'{path.name}: {category} offset={offset}'); errors += 1
+    if upstream_paths:
+        print(f'Verified {upstream_paths} upstream CI paths in the checksum-pinned ONNX Runtime wheel library')
     print(f'Privacy check: {len(files)} files, {errors} findings')
     return bool(errors)
 

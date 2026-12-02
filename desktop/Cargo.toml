@@ -1,6 +1,6 @@
 [package]
 name = "advanced-explorer-desktop"
-version = "0.7.24"
+version = "0.7.25"
 edition = "2024"
 license = "GPL-3.0-or-later"
 build = "build.rs"
@@ -43,6 +43,11 @@ keyring = { version = "3.6.3", features = ["windows-native"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 gio = "0.18"
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "coreml"] }
+rawler = { path = "../native/rawler" }
+libc = "0.2"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
