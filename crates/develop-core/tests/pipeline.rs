@@ -924,6 +924,23 @@ fn mask_order_and_monochrome_survive_storage_and_export() {
     let first = linear_mask();
     let mut second = first.clone();
     second.name = "二層目".into();
+    let mut region = first.clone();
+    region.adjustments.clear();
+    let ellipse = &mut region.shapes[0];
+    ellipse.kind = "radial".into();
+    ellipse.start = [0.45, 0.25];
+    ellipse.end = [0.7, 0.35];
+    ellipse.rotation = 0.55;
+    let mut erase = ellipse.clone();
+    erase.kind = "brush".into();
+    erase.operation = "subtract".into();
+    erase.points = vec![[0.4, 0.2], [0.5, 0.25]];
+    region.shapes.push(erase);
+    let mut common = first.shapes[0].clone();
+    common.kind = "group".into();
+    common.operation = "intersect".into();
+    common.group = Some(Box::new(region));
+    second.shapes.push(common);
     second.adjustments.clear();
     second.adjustments.insert("contrast".into(), 70.);
     let mut settings = Settings {

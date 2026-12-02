@@ -100,10 +100,7 @@ interface Controls {
   'local-monochrome': HTMLInputElement;
   'loupe-view': HTMLButtonElement;
   'mask-amount': HTMLInputElement;
-  'mask-copy': HTMLButtonElement;
-  'mask-delete': HTMLButtonElement;
   'mask-done': HTMLButtonElement;
-  'mask-down': HTMLButtonElement;
   'mask-enabled': HTMLInputElement;
   'mask-feather': HTMLInputElement;
   'mask-invert': HTMLInputElement;
@@ -112,7 +109,6 @@ interface Controls {
   'mask-overlay': HTMLInputElement;
   'mask-radius': HTMLInputElement;
   'mask-reset': HTMLButtonElement;
-  'mask-up': HTMLButtonElement;
   'mcp-apply': HTMLButtonElement;
   'mcp-close': HTMLButtonElement;
   'mcp-copy-token': HTMLButtonElement;

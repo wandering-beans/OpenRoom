@@ -207,6 +207,7 @@ async function run() {
             }
             if (command === 'mcp_complete') { mcpReplies.get(args.id)({value:args.value,error:args.error}); return; }
             if (command === 'roots') return [{ id: 1, path: '/photo-library' }, ...(window.addedRoots || [])].filter(root => !window.removedRootIds?.includes(root.id));
+            if (command === 'relink_folder') return window.relinkReport ?? null;
             if (['remove_from_catalog','plan_disk_removal','trash_photos'].includes(command)) {
               if (window.failRemoval) throw Error('Injected catalog removal failure');
               const selection = args.selection || {kind:'photos', ids:args.plan.ids};
@@ -1806,7 +1807,10 @@ async function run() {
     await page.locator('.film-tile').filter({has:page.locator('.film-number', {hasText:/^1$/})}).click({button:'right'});
     assert.match(await page.textContent('#selection-count'), /2枚/, 'right click preserves multiple selection');
     await page.click('#photo-export');
-    await page.fill('#export-quality','85');await page.fill('#export-long-edge','2048');
+    await page.fill('#export-quality','85');
+    await page.selectOption('#export-size-mode','long');
+    await page.fill('#export-long-edge','2048');
+    await page.selectOption('#export-limit-mode','limit');
     await page.fill('#export-max-kb','500');await page.fill('#export-naming','trip-{seq}-{name}');
     await page.selectOption('#export-border', 'white');
     await page.selectOption('#export-border-ratio', '0.8');

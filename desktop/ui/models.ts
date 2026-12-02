@@ -14,7 +14,7 @@ export interface Page { items: Photo[]; next: Cursor | null; generation: number;
 export interface Detail { item: Photo; tags: string[]; memo: string }
 export interface Preview { path: string; width: number; height: number; render_width: number; render_height: number; inline_image?: string; pending?: boolean; unavailable?: boolean; error?: string; bound?: number }
 export interface PhotoMetadata { [key: string]: string }
-export interface Shape { kind: string; operation: string; start: Point; end: Point; radius: number; feather: number; opacity: number; points: Point[]; color: [number, number, number]; range: Point }
+export interface Shape { rotation?: number; on_inverted?: boolean; group?: Mask; kind: string; operation: string; start: Point; end: Point; radius: number; feather: number; opacity: number; points: Point[]; color: [number, number, number]; range: Point }
 export interface Mask { name: string; enabled: boolean; invert: boolean; amount: number; shapes: Shape[]; adjustments: Record<string, number> }
 export const filmLooks = {
   'portra-400-v1': 'Kodak PORTRA 400',

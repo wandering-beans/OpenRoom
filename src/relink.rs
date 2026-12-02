@@ -2,12 +2,19 @@
 use crate::{Catalog, FileRecord, Root, file_record};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{TransactionBehavior, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
 };
 use walkdir::WalkDir;
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FolderSelection {
+    Folder { root_id: i64, path: PathBuf },
+    Parent { path: PathBuf, root_ids: Vec<i64> },
+}
 
 #[derive(Default, Serialize)]
 pub struct RelinkReport {
@@ -18,7 +25,8 @@ pub struct RelinkReport {
     pub first_id: Option<i64>,
 }
 
-struct Original {
+struct Original<'a> {
+    root: &'a Root,
     id: i64,
     path: String,
     identity: String,
@@ -27,7 +35,7 @@ struct Original {
     missing: bool,
 }
 
-impl Original {
+impl Original<'_> {
     fn matches(&self, file: &FileRecord) -> bool {
         self.size == file.size && self.modified == file.modified
     }
@@ -52,40 +60,68 @@ impl Catalog {
         cancelled: impl Fn() -> bool,
         reuse_preview: impl Fn(&crate::previews::PreviewRecord, &Path) -> Option<String>,
     ) -> Result<RelinkReport> {
-        ensure!(
-            folder
-                .components()
-                .all(|p| matches!(p, Component::Normal(_))),
-            "Invalid catalog folder"
-        );
+        self.relink_selection_with_previews(
+            &FolderSelection::Folder {
+                root_id,
+                path: folder.into(),
+            },
+            search,
+            cancelled,
+            reuse_preview,
+        )
+    }
+
+    pub fn relink_selection_with_previews(
+        &mut self,
+        selection: &FolderSelection,
+        search: &Path,
+        cancelled: impl Fn() -> bool,
+        reuse_preview: impl Fn(&crate::previews::PreviewRecord, &Path) -> Option<String>,
+    ) -> Result<RelinkReport> {
         let search = search.canonicalize()?;
         ensure!(search.is_dir(), "検索先のフォルダが見つかりません。");
         let search_root = Root {
             id: 0,
             path: search.to_str().context("non-UTF8 search path")?.into(),
         };
-        let old_root = self
-            .roots()?
-            .into_iter()
-            .find(|r| r.id == root_id)
-            .context("登録フォルダが見つかりません。")?;
         let generation: i64 = self
             .conn
             .query_row("SELECT generation FROM state", [], |r| r.get(0))?;
-        let wanted = self.missing_originals(&old_root, folder, &cancelled)?;
+        let (source_roots, folder) = match selection {
+            FolderSelection::Folder { root_id, path } => {
+                ensure!(
+                    path.components().all(|p| matches!(p, Component::Normal(_))),
+                    "Invalid catalog folder"
+                );
+                let root = self
+                    .roots()?
+                    .into_iter()
+                    .find(|r| r.id == *root_id)
+                    .context("登録フォルダが見つかりません。")?;
+                (vec![root], path.as_path())
+            }
+            FolderSelection::Parent { path, root_ids } => {
+                (self.parent_roots(path, root_ids)?, Path::new(""))
+            }
+        };
+        let mut wanted = HashMap::new();
+        for root in &source_roots {
+            self.collect_missing_originals(root, folder, &cancelled, &mut wanted)?;
+        }
         let mut report = RelinkReport::default();
         if wanted.is_empty() {
             return Ok(report);
         }
 
-        let (candidates, claims) =
-            find_candidates(&search_root, &old_root, &wanted, &mut report, &cancelled)?;
+        // A candidate claimed by photos in different child roots is still ambiguous.
+        let (candidates, claims) = find_candidates(&search_root, &wanted, &mut report, &cancelled)?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         ensure!(
             tx.query_row("SELECT generation FROM state", [], |r| r.get::<_, i64>(0))? == generation,
             "検索中にカタログが変更されました。もう一度検索してください。"
         );
         let mut roots = self.roots()?;
+        let mut linked_roots = HashMap::new();
         // Add shallower destination roots first, so nested photos reuse the same root.
         let mut originals: Vec<_> = wanted.into_values().flatten().collect();
         originals.sort_by_key(|original| {
@@ -110,7 +146,7 @@ impl Catalog {
                 continue;
             }
             let path = &paths[0];
-            let old_path = Path::new(&old_root.path).join(&original.path);
+            let old_path = Path::new(&original.root.path).join(&original.path);
             if old_path != *path && old_path.try_exists()? {
                 report.conflicts += 1;
                 continue;
@@ -165,7 +201,7 @@ impl Catalog {
                     relative,
                     file.identity,
                     original.id,
-                    root_id,
+                    original.root.id,
                     original.path,
                     original.identity,
                     original.size,
@@ -192,11 +228,14 @@ impl Catalog {
             }
             report.linked += 1;
             report.first_id.get_or_insert(original.id);
+            linked_roots.insert(original.root.id, &original.root.path);
         }
-        if report.linked > 0 {
-            if !Path::new(&old_root.path).try_exists()? {
+        for (root_id, path) in linked_roots {
+            if !Path::new(path).try_exists()? {
                 tx.execute("DELETE FROM roots WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM items WHERE root_id=?1)", [root_id])?;
             }
+        }
+        if report.linked > 0 {
             tx.execute("UPDATE state SET generation=generation+1", [])?;
         }
         ensure!(!cancelled(), "原本の検索を中止しました。");
@@ -204,13 +243,13 @@ impl Catalog {
         Ok(report)
     }
 
-    fn missing_originals(
+    fn collect_missing_originals<'a>(
         &self,
-        root: &Root,
+        root: &'a Root,
         folder: &Path,
         cancelled: &impl Fn() -> bool,
-    ) -> Result<HashMap<String, Vec<Original>>> {
-        let mut wanted = HashMap::<String, Vec<Original>>::new();
+        wanted: &mut HashMap<String, Vec<Original<'a>>>,
+    ) -> Result<()> {
         let mut statement = self.conn.prepare(
             "SELECT id,path,name,identity,size,modified,missing FROM items WHERE root_id=?",
         )?;
@@ -218,6 +257,7 @@ impl Catalog {
             Ok((
                 r.get::<_, String>(2)?,
                 Original {
+                    root,
                     id: r.get(0)?,
                     path: r.get(1)?,
                     identity: r.get(3)?,
@@ -236,7 +276,7 @@ impl Catalog {
                 wanted.entry(name).or_default().push(original);
             }
         }
-        Ok(wanted)
+        Ok(())
     }
 }
 
@@ -245,8 +285,7 @@ type ClaimCounts = HashMap<PathBuf, usize>;
 
 fn find_candidates(
     search_root: &Root,
-    old_root: &Root,
-    wanted: &HashMap<String, Vec<Original>>,
+    wanted: &HashMap<String, Vec<Original<'_>>>,
     report: &mut RelinkReport,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(CandidatePaths, ClaimCounts)> {
@@ -279,7 +318,7 @@ fn find_candidates(
         };
         for original in originals.iter().filter(|o| o.matches(&record)) {
             // A catalog-marked missing file can already be back at its old path.
-            let previous = Path::new(&old_root.path).join(&original.path);
+            let previous = Path::new(&original.root.path).join(&original.path);
             if original.missing && previous != path && previous.try_exists()? {
                 continue;
             }
@@ -329,6 +368,61 @@ mod tests {
     use super::*;
     use crate::Query;
     use std::{fs, sync::atomic::AtomicBool};
+
+    #[test]
+    fn parent_search_matches_all_selected_roots_together() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let parent = base.join("albums");
+        let a = parent.join("A");
+        let b = parent.join("B");
+        let other = base.join("other/albums/A");
+        fs::create_dir_all(a.join("trip"))?;
+        fs::create_dir_all(&b)?;
+        fs::create_dir_all(&other)?;
+        fs::write(a.join("trip/one.jpg"), b"first")?;
+        fs::write(b.join("two.jpg"), b"second")?;
+        fs::write(other.join("outside.jpg"), b"unrelated")?;
+        fs::write(a.join("same.jpg"), b"shared")?;
+        fs::hard_link(a.join("same.jpg"), b.join("same.jpg"))?;
+
+        let mut catalog = Catalog::open(base.join("catalog.db"))?;
+        let roots = catalog.add_roots(&[a, b, other.clone()])?;
+        catalog.scan(&AtomicBool::new(false), |_| {})?;
+        let originals = catalog.page(&Query::default(), 10, None)?.items;
+        let moved = base.join("moved");
+        fs::rename(&parent, &moved)?;
+        fs::remove_file(moved.join("B/same.jpg"))?;
+        fs::rename(other.join("outside.jpg"), moved.join("outside.jpg"))?;
+
+        let selection = |root_ids| FolderSelection::Parent {
+            path: parent.clone(),
+            root_ids,
+        };
+        let stale = selection(vec![roots[0].id, roots[2].id]);
+        assert!(
+            catalog
+                .relink_selection_with_previews(&stale, &moved, || false, |_, _| None)
+                .is_err()
+        );
+        let group = selection(vec![roots[0].id, roots[1].id]);
+        let report =
+            catalog.relink_selection_with_previews(&group, &moved, || false, |_, _| None)?;
+        assert_eq!(
+            (report.linked, report.conflicts, report.not_found),
+            (2, 2, 0)
+        );
+        for photo in originals {
+            match photo.name.as_str() {
+                "one.jpg" => {
+                    assert_eq!(catalog.source_path(photo.id)?, moved.join("A/trip/one.jpg"))
+                }
+                "two.jpg" => assert_eq!(catalog.source_path(photo.id)?, moved.join("B/two.jpg")),
+                _ => assert_eq!(catalog.detail(photo.id)?.item.root_id, photo.root_id),
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn moved_photos_keep_their_edits_and_unrelated_files_are_not_imported() -> Result<()> {

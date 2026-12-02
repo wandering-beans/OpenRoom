@@ -2,8 +2,9 @@ import type { Root, Folder, Query, Page, Cursor, Detail, Preview, PhotoMetadata,
 export type Language = 'ja' | 'en';
 export interface TrashPlan { ids: number[]; generation: number }
 export interface AvailableUpdate { version: string; notes: string }
-export type ExportFormat = 'jpeg' | 'png' | 'tiff';
-export type CatalogRemoval = { kind: 'photos'; ids: number[] } | { kind: 'folder'; root_id: number; path: string } | { kind: 'parent'; path: string; root_ids: number[] };
+export type ExportFormat = 'jpeg' | 'png' | 'tiff' | 'raw';
+export type FolderSelection = { kind: 'folder'; root_id: number; path: string } | { kind: 'parent'; path: string; root_ids: number[] };
+export type CatalogRemoval = { kind: 'photos'; ids: number[] } | FolderSelection;
 
 export interface ExportRequest {
   ids: number[];
@@ -54,7 +55,7 @@ export interface Commands {
   install_app_update: { args: undefined; result: void };
   roots: { args: undefined; result: Root[] };
   folders: { args: undefined; result: Folder[] };
-  relink_folder: { args: { rootId: number; folder: string }; result: { linked: number; not_found: number; conflicts: number; unreadable: number; first_id: number | null } | null };
+  relink_folder: { args: { selection: FolderSelection }; result: { linked: number; not_found: number; conflicts: number; unreadable: number; first_id: number | null } | null };
   plan_disk_removal: { args: { selection: CatalogRemoval }; result: TrashPlan };
   trash_photos: { args: { plan: TrashPlan }; result: { removed: number; failed: number; errors: string[] } };
   remove_from_catalog: { args: { selection: CatalogRemoval }; result: number };

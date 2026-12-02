@@ -2,7 +2,7 @@ import { createView } from './components/view';
 import { bindWarningBanner } from './components/WarningBanner';
 import { PhotoTile, PhotoRotationButtons, FolderTree, Properties, displayFolderPath, folderLabel, type FolderNode, type ThumbnailLoader } from './components/Library';
 import type { ReactNode, CSSProperties } from 'react';
-import type { CatalogRemoval, Commands, TrashPlan } from './backend';
+import type { CatalogRemoval, Commands, FolderSelection, TrashPlan } from './backend';
 import type { Detail, Photo, Root, Folder, Cursor, Preview, PhotoMetadata, ViewMode, Module, Focus, Query, UiState, PreviewProgress, ScanProgress, Recipe } from './models';
 interface Anchor extends Focus { clientX: number; clientY: number }
 interface ThumbnailJob { item: Photo; key: string; token: number; alive(): boolean; visible(): boolean; complete(result: Preview): void; failed(error: unknown): void; repair: boolean }
@@ -252,7 +252,27 @@ async function rotatePhoto(turns: number, item = items[selected]) {
     for (const button of $('photo-rotation').querySelectorAll('button')) button.disabled = false;
   }
 }
-const photoExport = createPhotoExport({ prepare: allowChange, error: showError, remove: removeLibraryItems, relink: relinkFolder });
+const photoExport = createPhotoExport({
+  async selectedItems(ids) {
+    const byId = new Map(items.map(item => [item.id, item]));
+    return Promise.all(ids.map(async id => byId.get(id) ?? (await invoke('detail', {id})).item));
+  },
+  adjusted: id => adjustedPhotos.has(id),
+  async loadPreview(item, large, edited) {
+    if (!large) return thumbnail(item);
+    if (!edited) return largeJob(item, 1600);
+    const id = item.id;
+    const recipe = await invoke('get_develop', {id});
+    const stored = await invoke('stored_develop_preview', {id, revision: recipe.revision});
+    if (stored) return stored;
+    const frame = await invoke('develop_preview', {id, settings: recipe.settings, bound: 1600});
+    return {
+      path: frame.path, inline_image: frame.inline_image, blob: frame.blob,
+      width: frame.base.source_width, height: frame.base.source_height,
+      render_width: frame.info.width, render_height: frame.info.height,
+    };
+  },
+  prepare: allowChange, error: showError, remove: removeLibraryItems, relink: relinkFolder });
 const review = createReview({
   preview: largeJob, src: convertFileSrc, key: itemKey,
   activate: id => selectPhoto(items.findIndex(item => item.id === id), { reviewFocus: true }),
@@ -295,7 +315,7 @@ $('viewer').addEventListener('keydown', event => {
   }
 });
 
-async function relinkFolder(sourceRoot: number, path: string) {
+async function relinkFolder(selection: FolderSelection) {
   if (!await allowChange()) return;
   const dialog = $('relink-dialog');
   const cancel = () => invoke('cancel_scan').catch(showError);
@@ -305,7 +325,7 @@ async function relinkFolder(sourceRoot: number, path: string) {
   dialog.showModal();
   let report: Commands['relink_folder']['result'];
   try {
-    report = await invoke('relink_folder', { rootId: sourceRoot, folder: path });
+    report = await invoke('relink_folder', { selection });
   } finally {
     delete document.body.dataset.catalogBusy;
     dialog.close();
@@ -313,7 +333,8 @@ async function relinkFolder(sourceRoot: number, path: string) {
   if (!report) return;
   if (report.linked > 0) {
     libraryImageKey = null; readyThumbnails.clear(); thumbnailRequests.clear(); largePreviews.clear(); photoMetadata.clear();
-    if (rootId === sourceRoot) {
+    const sourceRoots = selection.kind === 'parent' ? selection.root_ids : [selection.root_id];
+    if (rootId !== null && sourceRoots.includes(rootId)) {
       rootId = null; folderPath = null; allFoldersSelected = false;
       $('title').textContent = t('すべての写真');
     }

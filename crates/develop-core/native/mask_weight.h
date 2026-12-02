@@ -14,6 +14,8 @@ float local_mask_weight(uint kind, float2 xy, float3 encoded, float4 ends, float
         float length2 = dot(delta, delta);
         weight = length2 < 1e-10f ? 0.f : clamp(1.f - dot(offset, delta) / length2, 0.f, 1.f);
     } else if (kind == 2u) {
+        offset = float2(offset.x * target.y + offset.y * target.x / controls.x,
+                        offset.y * target.y - offset.x * target.x * controls.x);
         weight = clamp((1.f - length(offset / max(abs(delta), float2(0.001f, 0.001f)))) / feather, 0.f, 1.f);
     } else if (kind == 3u) {
         float light = dot(encoded, float3(0.2126f, 0.7152f, 0.0722f));

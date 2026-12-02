@@ -1,5 +1,13 @@
 use super::{tests::fixture, *};
+use advanced_explorer::relink::FolderSelection;
 use std::{fs, sync::Barrier};
+
+fn root_selection(root_id: i64) -> FolderSelection {
+    FolderSelection::Folder {
+        root_id,
+        path: PathBuf::new(),
+    }
+}
 
 fn both(store: &Store, catalog: &Catalog, id: i64) -> Vec<(String, Vec<u8>)> {
     [384, 1600]
@@ -61,7 +69,7 @@ fn concurrent_then_relink(sample: Option<PathBuf>) {
     fs::rename(&root, &moved).unwrap();
     let result = state
         .library
-        .relink_folder(&mut cat, root_id, Path::new(""), &moved, || false)
+        .relink_folder(&mut cat, &root_selection(root_id), &moved, || false)
         .unwrap();
     assert_eq!(result.not_found + result.unreadable + result.conflicts, 0);
     assert_eq!(both(&state.library, &cat, id), original);
@@ -73,7 +81,7 @@ fn concurrent_then_relink(sample: Option<PathBuf>) {
     let id2 = cat.roots().unwrap()[0].id;
     state
         .library
-        .relink_folder(&mut cat, id2, Path::new(""), &moved_again, || false)
+        .relink_folder(&mut cat, &root_selection(id2), &moved_again, || false)
         .unwrap();
     let backup = dir.path().join("backup.openroom");
     state.library.backup(&state.db, &backup).unwrap();
@@ -124,7 +132,7 @@ fn relink_repairs_only_bad_thumbnail_and_rejects_a_different_original() {
         .unwrap();
     let report = state
         .library
-        .relink_folder(&mut cat, root_id, Path::new(""), &moved, || false)
+        .relink_folder(&mut cat, &root_selection(root_id), &moved, || false)
         .unwrap();
     assert_eq!(report.linked, 2);
     assert!(
@@ -237,7 +245,7 @@ fn cancel_rolls_back_preview_and_stale_edit_cannot_inherit_pixels() {
     .unwrap();
     state
         .library
-        .relink_folder(&mut cat, root_id, Path::new(""), &moved, || false)
+        .relink_folder(&mut cat, &root_selection(root_id), &moved, || false)
         .unwrap();
     for id in ids {
         assert_ne!(
@@ -269,7 +277,7 @@ fn different_file_restored_to_the_same_path_must_render_again() {
         .unwrap();
     let result = state
         .library
-        .relink_folder(&mut cat, root_id, Path::new(""), &root, || false)
+        .relink_folder(&mut cat, &root_selection(root_id), &root, || false)
         .unwrap();
     assert_eq!(result.linked, 1);
     assert!(
@@ -304,7 +312,7 @@ fn thousand_completed_previews_survive_reopen() {
     let t = std::time::Instant::now();
     let result = state
         .library
-        .relink_folder(&mut cat, root_id, Path::new(""), &moved, || false)
+        .relink_folder(&mut cat, &root_selection(root_id), &moved, || false)
         .unwrap();
     assert_eq!(result.linked, 1000);
     state.library = std::sync::Arc::new(Store::new(&state.db).unwrap());

@@ -1,3 +1,4 @@
+import { MaskLayerActions, MaskToolIcon, maskTools, operationLabels, type MaskOperation } from './components/MaskLayerActions';
 import { createView } from './components/view';
 import { DevelopToolsLayout } from './components/DevelopToolsLayout';
 import { createElement, type ReactNode } from 'react';
@@ -5,7 +6,9 @@ import { PreviewSource, workflow as nativeWorkflow } from './backend';
 import type { Invoke } from './backend';
 import type { Settings, SettingsPatch, SettingKey, Mask, Shape, Point, Crop, Edit, ErrorHandler, SavedRecipe, WorkflowRequest, DevelopedPreview } from './models';
 interface ToolOptions { invoke: Invoke; get(): { settings: Settings | null; defaults: Settings | null }; edit: Edit; interact(change: (settings: Settings) => void): void; finishGesture(): void; refresh(): void; error: ErrorHandler; selectedIds(): number[]; selectionChanged(): void; save(): Promise<boolean>; busy(value?: boolean): boolean; rendering(): boolean; status(text: string): void; saved(id: number): void }
-interface Drag { start: Point; end: Point; original?: Crop; crop?: Crop; anchor?: Point; direction?: Point; ratio?: number; handle?: string; shape?: Shape; pan?: { bounds: DOMRect; offset: Point } }
+import { gradientHandles, editGradient, type GradientHandle } from './gradient-geometry';
+interface GradientEdit { original: Shape; index: number; handle: GradientHandle }
+interface Drag { gradient?: GradientEdit; start: Point; end: Point; original?: Crop; crop?: Crop; anchor?: Point; direction?: Point; ratio?: number; handle?: string; shape?: Shape; pan?: { bounds: DOMRect; offset: Point } }
 import { element as $, context2d } from './dom';
 import { t } from './i18n';
 import { estimateStraighteningAngle } from "./straighten";
@@ -36,6 +39,7 @@ export function createDevelopTools({
     maskIndex = -1,
     drag: Drag | null = null,
     reference: Settings | null = null;
+  let partIndex = -1;
   let ratioLocked = true;
   let angleAdjusting = false;
   const surroundSource = new PreviewSource();
@@ -69,12 +73,14 @@ export function createDevelopTools({
     currentId: number | null = null;
   const layoutHost = $('develop-tools-layout');
   createView(layoutHost).render(<DevelopToolsLayout />);
+  let operation: MaskOperation = 'add';
   const sections = [$('crop-tool-panel') as HTMLDetailsElement, $('mask-tool-panel') as HTMLDetailsElement];
   const maskPalette = $<HTMLFieldSetElement>('mask-palette');
   const layersView = createView($('mask-layers'));
   const toolbar = $('develop-toolstrip');
   createView(toolbar).render((['', 'crop', 'brush'] as const).map((tool, index) => <button key={tool} data-tool={tool} title={[t('補正'), t('切り抜きと角度補正'), t('マスク')][index]} aria-label={[t('補正'), t('切り抜きと角度補正'), t('マスク')][index]} onClick={() => {
-    setMode(tool);
+    const selected = get().settings?.masks[maskIndex]?.shapes[partIndex];
+    setMode(tool === 'brush' && selected && ['linear','radial'].includes(selected.kind) ? selected.kind : tool);
     if (tool === 'brush') $('develop-panel').querySelector('.develop-scroll')!.scrollTop = 0;
     else if (tool) sections[0].scrollIntoView({block:'nearest'});
   }}><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -279,11 +285,12 @@ export function createDevelopTools({
         x1:drag.start[0], y1:drag.start[1], x2:drag.end[0], y2:drag.end[1], stroke:'white', 'stroke-width':.003,
       });
     } else {
-      const shapes = [
-        ...(state.settings.masks?.[maskIndex]?.shapes || []),
-        ...(drag?.shape ? [drag.shape] : []),
-      ];
       const mask = state.settings.masks?.[maskIndex];
+      const shapes = [...(mask?.shapes ?? [])];
+      if (drag?.shape) {
+        if (drag.gradient) shapes[drag.gradient.index] = drag.shape;
+        else shapes.push(drag.shape);
+      }
       if (masking && $('mask-overlay').checked && shapes.length) {
         const scale = Math.min(1, 320 / Math.max(rect.width, rect.height));
         const preview = maskImage({shapes, invert: mask?.invert ?? false},
@@ -308,6 +315,7 @@ export function createDevelopTools({
         else if (s.kind === "radial")
           shape("ellipse", {
             ...attrs,
+            transform: radialTransform(s, rect.width / rect.height),
             cx: s.start[0],
             cy: s.start[1],
             rx: Math.abs(s.end[0] - s.start[0]),
@@ -321,6 +329,22 @@ export function createDevelopTools({
             x2: s.end[0],
             y2: s.end[1],
           });
+      }
+    }
+    if (masking && rect.width && rect.height) {
+      const gradient = drag?.gradient ? drag.shape : state.settings.masks[maskIndex]?.shapes[partIndex];
+      if (gradient && ['linear', 'radial'].includes(gradient.kind)) {
+        const handles = gradientHandles(gradient, rect.width, rect.height);
+        const rotation = handles.find(([key]) => key === 'rotate')?.[1];
+        if (rotation) shape('line', {x1:gradient.start[0], y1:gradient.start[1], x2:rotation[0], y2:rotation[1],
+          stroke:'#fffd', 'stroke-width':1, 'stroke-dasharray':'3 3', 'vector-effect':'non-scaling-stroke'});
+        for (const [key, [cx, cy]] of handles) {
+          shape('ellipse', {cx, cy, rx:10 / rect.width, ry:10 / rect.height, fill:'transparent',
+            'data-gradient-handle':key, style:'cursor:grab'});
+          shape('ellipse', {cx, cy, rx:4.5 / rect.width, ry:4.5 / rect.height,
+            fill:key === 'center' ? '#96d7ff' : 'white', stroke:'#202020', 'stroke-width':1.5,
+            'vector-effect':'non-scaling-stroke', 'pointer-events':'none'});
+        }
       }
     }
     if (cropping && angleAdjusting && rect.width > 0 && rect.height > 0) {
@@ -358,6 +382,12 @@ export function createDevelopTools({
       clamp((event.clientY - r.top) / r.height),
     ];
   }
+  function radialTransform(shape: Shape, aspect: number) {
+    const [x, y] = shape.start;
+    const angle = shape.rotation ?? 0;
+    const c = Math.cos(angle), s = Math.sin(angle);
+    return `matrix(${c} ${s * aspect} ${-s / aspect} ${c} ${x - c*x + s*y/aspect} ${y - s*x*aspect - c*y})`;
+  }
   function canPanPhoto(p: Point, [x, y, width, height]: Crop) {
     return p[0] > x && p[0] < x + width && p[1] > y && p[1] < y + height && (width < 1 || height < 1);
   }
@@ -382,17 +412,23 @@ export function createDevelopTools({
   }
   function canAddMaskContent(shapes: Shape[], newMaskCount = 0) {
     const masks = get().settings!.masks;
-    const countPoints = (items: Shape[]) =>
-      items.reduce((sum, shape) => sum + (shape.points?.length || 0), 0);
-    const points = masks.reduce(
-      (sum, mask) => sum + countPoints(mask.shapes),
-      countPoints(shapes),
-    );
-    if (
-      masks.length + newMaskCount > 32 ||
-      points > 32768 ||
-      (!newMaskCount && (masks[maskIndex]?.shapes.length || 0) + shapes.length > 256)
-    ) {
+    function count(items: Shape[], depth = 0): {parts: number; points: number; depth: number} {
+      const result = {parts:items.length, points:0, depth};
+      for (const item of items) {
+        result.points += item.points.length;
+        if (item.group) {
+          const size = count(item.group.shapes, depth + 1);
+          result.parts += size.parts;
+          result.points += size.points;
+          result.depth = Math.max(result.depth, size.depth);
+        }
+      }
+      return result;
+    }
+    const extra = count(shapes);
+    const current = !newMaskCount && masks[maskIndex] ? count(masks[maskIndex].shapes).parts : 0;
+    const points = masks.reduce((sum, m) => sum + count(m.shapes).points, extra.points);
+    if (masks.length + newMaskCount > 32 || points > 32768 || current + extra.parts > 256 || extra.depth > 8) {
       status(t("マスクの上限に達しました。不要なマスクや描画を削除してください。"));
       return false;
     }
@@ -417,7 +453,7 @@ export function createDevelopTools({
       .map((v) => v / 255) as [number, number, number];
   }
   svg.onpointerdown = (event) => {
-    if (!get()?.settings || !mode || busy()) return;
+    if (!get()?.settings || !mode || busy() || drag || event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     svg.focus({preventScroll:true});
     svg.setPointerCapture(event.pointerId);
@@ -444,9 +480,18 @@ export function createDevelopTools({
         svg.style.cursor = 'grabbing';
       }
     } else if (mode !== "straighten") {
+      const handle = (event.target as Element).getAttribute('data-gradient-handle') as GradientHandle | null;
+      const mask = get().settings!.masks[maskIndex];
+      if (handle && mask?.shapes[partIndex]) {
+        const original = mask.shapes[partIndex];
+        drag.gradient = {original, index:partIndex, handle};
+        drag.shape = original;
+        return;
+      }
       drag.shape = {
         kind: mode,
-        operation: 'add',
+        operation: mask ? operation : 'add',
+        ...(mask?.invert ? {on_inverted:true} : {}),
         start,
         end: start,
         radius: Number($("mask-radius").value),
@@ -469,6 +514,7 @@ export function createDevelopTools({
     draw();
   };
   svg.onpointermove = (event) => {
+    if (drag && !svg.hasPointerCapture(event.pointerId)) return;
     // Measure against the image before the drag; its displayed position now follows the pointer.
     const p = point(event, drag?.pan?.bounds);
     if (!drag) {
@@ -516,6 +562,10 @@ export function createDevelopTools({
         }
         drag.crop = [anchor[0] - (directionX < 0 ? width : 0), anchor[1] - (directionY < 0 ? height : 0), width, height];
       }
+    } else if (drag.gradient) {
+      const {original, handle} = drag.gradient;
+      const rect = svg.getBoundingClientRect();
+      drag.shape = editGradient(original, handle, drag.start, p, rect.width / rect.height);
     } else if (drag.shape) {
       drag.shape.end = p;
       if (mode === "brush" && drag.shape.points.length < 4096) {
@@ -527,7 +577,7 @@ export function createDevelopTools({
     draw();
   };
   svg.onpointerup = (event) => {
-    if (!drag) return;
+    if (!drag || !svg.hasPointerCapture(event.pointerId)) return;
     const value = drag;
     drag = null;
     if (value.pan) svg.style.cursor = 'grab';
@@ -549,8 +599,13 @@ export function createDevelopTools({
         }, t("水平線の補正"));
       }
       setMode("crop");
+    } else if (value.gradient && value.shape) {
+      const index = value.gradient.index, updated = value.shape;
+      if (value.gradient.original !== updated)
+        edit(s => { s.masks[maskIndex].shapes[index] = updated; }, t('範囲を編集'));
     } else if (
-      value.shape &&
+      value.shape && (mode === 'brush' || mode === 'color' || mode === 'luminance' ||
+        value.shape.start.some((n, axis) => Math.abs(n - value.shape!.end[axis]) > .0001)) &&
       canAddMaskContent([value.shape], get().settings!.masks[maskIndex] ? 0 : 1)
     )
       edit((s) => {
@@ -558,6 +613,7 @@ export function createDevelopTools({
           s.masks.push(newMask(value.shape!));
           maskIndex = s.masks.length - 1;
         } else s.masks[maskIndex].shapes.push(value.shape!);
+        partIndex = s.masks[maskIndex].shapes.length - 1;
       }, t("マスクを描画"));
     draw();
   };
@@ -585,6 +641,7 @@ export function createDevelopTools({
     const wasCropping = mode === 'crop' || mode === 'straighten';
     const hadComparison = Boolean($('compare-mode').value);
     photoOffset = [0, 0];
+    drag = null;
     mode = value;
     angleAdjusting = false;
     $("crop-feedback").hidden = true;
@@ -694,25 +751,60 @@ export function createDevelopTools({
     edit((s) => {
       s.constrain_crop = (event.target as HTMLInputElement).checked;
     }, t("画像に固定"));
-  $("mask-new").onclick = () => {
-    $('mask-types').hidden = !$('mask-types').hidden;
-    $('mask-new').setAttribute('aria-expanded', String(!$('mask-types').hidden));
-  };
-  for (const button of $('mask-types').querySelectorAll('button')) button.onclick = () => {
+  const newMaskButton = $('mask-new'), newMaskTools = $('mask-types');
+  function showNewTools(open: boolean) {
+    newMaskTools.hidden = !open;
+    newMaskButton.setAttribute('aria-expanded', String(open));
+  }
+  newMaskButton.onclick = () => showNewTools(Boolean(newMaskTools.hidden));
+  document.addEventListener('pointerdown', event => {
+    if (!newMaskTools.hidden && !newMaskButton.contains(event.target as Node) && !newMaskTools.contains(event.target as Node)) showNewTools(false);
+  });
+  maskPalette.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !newMaskTools.hidden) {
+      event.preventDefault(); event.stopPropagation();
+      showNewTools(false); newMaskButton.focus();
+    }
+  });
+  for (const button of newMaskTools.querySelectorAll('button')) button.onclick = () => {
     finishGesture();
-    maskIndex = -1;
-    $('mask-types').hidden = true;
-    $('mask-new').setAttribute('aria-expanded', 'false');
+    maskIndex = partIndex = -1;
+    operation = 'add';
+    showNewTools(false);
     setMode(button.dataset.maskType!);
   };
+  function selectPart(index: number, part: number) {
+    maskIndex = index; partIndex = part;
+    const shape = get().settings!.masks[index].shapes[part];
+    operation = shape.operation as MaskOperation;
+    setMode(Object.hasOwn(maskTools, shape.kind) ? shape.kind : 'brush');
+  }
+  function chooseTool(op: MaskOperation, kind: string) {
+    partIndex = -1;
+    operation = op;
+    setMode(kind);
+  }
+  function combineMask(op: MaskOperation, sourceIndex: number) {
+    const masks = get().settings?.masks;
+    const source = masks?.[sourceIndex], target = masks?.[maskIndex];
+    if (!source || !target || target === source) return;
+    const combined: Shape = {
+      kind:'group', operation:op, on_inverted:target.invert,
+      group:{...copy(source), amount:1, enabled:true, adjustments:{}},
+      start:[0,0], end:[0,0], points:[], radius:1, opacity:1, feather:0, color:[0,0,0], range:[0,1],
+    };
+    if (!canAddMaskContent([combined])) return;
+    operation = op;
+    edit(s => { s.masks[maskIndex].shapes.push(combined); partIndex = s.masks[maskIndex].shapes.length - 1; }, t('範囲の合成'));
+  }
   $('mask-overlay').onchange = draw;
   for (const key of ['radius', 'feather'] as const) {
     const input = $(`mask-${key}`);
     input.oninput = () => {
-      if (!get().settings!.masks[maskIndex]) return;
+      if (!get().settings!.masks[maskIndex]?.shapes[partIndex]) return;
       interact(s => {
-        for (const shape of s.masks[maskIndex].shapes)
-          if (shape.kind === mode) shape[key] = Number(input.value);
+        const selected = s.masks[maskIndex].shapes[partIndex];
+        if (selected?.kind === mode) selected[key] = Number(input.value);
       });
     };
     input.onchange = input.onblur = input.onpointercancel = finishGesture;
@@ -724,13 +816,15 @@ export function createDevelopTools({
   $('local-monochrome').onchange = event => edit(s => {
     if (s.masks[maskIndex]) s.masks[maskIndex].adjustments.monochrome = (event.target as HTMLInputElement).checked ? 1 : 0;
   }, t("マスクの白黒"));
-  for (const [id, direction] of [['mask-up', 1], ['mask-down', -1]] as const) $(id).onclick = () => edit(s => {
-    const next = maskIndex + direction;
-    if (maskIndex < 0 || next < 0 || next >= s.masks.length) return;
-    [s.masks[maskIndex], s.masks[next]] = [s.masks[next], s.masks[maskIndex]];
-    maskIndex = next;
-  }, t("マスクの順序を変更"));
-  $("mask-copy").onclick = () => {
+  function reorderMask(direction: number) {
+    edit(s => {
+      const next = maskIndex + direction;
+      if (maskIndex < 0 || next < 0 || next >= s.masks.length) return;
+      [s.masks[maskIndex], s.masks[next]] = [s.masks[next], s.masks[maskIndex]];
+      maskIndex = next;
+    }, t("マスクの順序を変更"));
+  }
+  function duplicateMask() {
     const source = get().settings!.masks[maskIndex];
     if (!source || !canAddMaskContent(source.shapes, 1)) return;
     edit((s) => {
@@ -741,12 +835,13 @@ export function createDevelopTools({
         maskIndex = s.masks.length - 1;
       }
     }, t("マスク複製"));
-  };
-  $("mask-delete").onclick = () =>
+  }
+  function removeMask() {
     edit((s) => {
       if (maskIndex >= 0) s.masks.splice(maskIndex, 1);
       maskIndex = -1;
     }, t("マスク削除"));
+  }
   $('mask-name').onchange = event => edit(value => {
     if (value.masks[maskIndex]) value.masks[maskIndex].name = (event.target as HTMLInputElement).value;
   }, t('マスク設定'));
@@ -764,6 +859,22 @@ export function createDevelopTools({
   }
   const imageAspect = () => Number($('full-image').getAttribute('width')) / Number($('full-image').getAttribute('height')) || 1;
   let layerAspect = 1;
+  const partNames: Record<string,string> = {...maskTools, color:'色域マスク', luminance:'輝度域マスク', group:'結合した範囲'};
+  function partRows(shapes: Shape[], index: number) {
+    const counts = new Map<string, number>();
+    const signs: Record<string, string> = {add:'＋', subtract:'−', intersect:'∩'};
+    return shapes.map((shape, part) => {
+      const number = (counts.get(shape.kind) ?? 0) + 1;
+      counts.set(shape.kind, number);
+      const label = shape.group?.name || t(partNames[shape.kind]) + ' ' + number;
+      const action = t(operationLabels[shape.operation as MaskOperation]);
+      return <button key={part} data-mask-part={part} aria-pressed={partIndex === part}
+        aria-label={part ? `${label} (${action})` : label} onClick={() => selectPart(index, part)}>
+        <MaskToolIcon kind={shape.kind}/><span>{label}</span>
+        {part > 0 && <small title={action} aria-hidden="true">{signs[shape.operation]}</small>}
+      </button>;
+    });
+  }
   function sync() {
     const state = get();
     if (!state?.settings) return;
@@ -772,29 +883,40 @@ export function createDevelopTools({
     const aspect = layerAspect = imageAspect();
     const thumbWidth = Math.max(1, Math.round(40 * Math.min(1, aspect)));
     const thumbHeight = Math.max(1, Math.round(40 * Math.min(1, 1 / aspect)));
-    const signature = JSON.stringify([maskIndex, thumbWidth, thumbHeight,
+    const signature = JSON.stringify([maskIndex, partIndex, thumbWidth, thumbHeight,
       s.masks.map(mask => [mask.name, mask.enabled, mask.invert, mask.shapes])]);
     if (signature !== layerSignature) {
       layerSignature = signature;
       layersView.render(s.masks.map((mask, index) => <div key={index} className="mask-layer-row">
         <button className="mask-layer" data-mask-index={index} aria-pressed={index === maskIndex} onClick={() => {
-          finishGesture(); maskIndex = index;
-          setMode(['brush', 'linear', 'radial'].includes(mask.shapes[0]?.kind) ? mask.shapes[0].kind : 'brush');
+          selectPart(index, 0);
         }}><img draggable={false} alt="" width={40} height={40} src={maskImage(mask, thumbWidth, thumbHeight) || undefined} /><span>{mask.name + (mask.enabled ? '' : t('（無効）'))}</span></button>
-        {index === maskIndex && <div id="mask-layer-settings">
+        {index === maskIndex && <>
+        <div className="mask-parts" role="group" aria-label={t('編集する範囲')}>
+          {partRows(mask.shapes, index)}
+        </div>
+        <MaskLayerActions masks={s.masks} index={index} choose={chooseTool} combine={combineMask} reorder={reorderMask} duplicate={duplicateMask} remove={removeMask}/>
+        <div id="mask-layer-settings">
           <label><input id="mask-enabled" type="checkbox" checked={mask.enabled} onChange={event => edit(value => { value.masks[index].enabled = event.target.checked; }, t('マスク設定'))} />{t('有効')}</label>
           <label><input id="mask-invert" type="checkbox" checked={mask.invert} onChange={event => edit(value => { value.masks[index].invert = event.target.checked; }, t('マスク設定'))} />{t('反転')}</label>
-        </div>}
+        </div></>}
       </div>).reverse());
     }
     const mask = s.masks[maskIndex];
-    $('mask-draw-help').textContent = mask ? t("上のレイヤーほど後から適用します。写真をドラッグすると選択中のレイヤーに範囲を追加します。") : t("写真をドラッグして新しいマスクの範囲を指定してください。");
+    if (!mask || partIndex >= mask.shapes.length) partIndex = -1;
+    const selected = mask?.shapes[partIndex];
+    let help = t('写真をドラッグして新しいマスクの範囲を指定してください。');
+    if (mask) {
+      help = operation === 'subtract' ? t('写真をドラッグして範囲を消去します。') :
+        operation === 'intersect' ? t('写真をドラッグして、重なる範囲だけを残します。') : t('写真をドラッグして範囲を追加します。');
+      if (selected?.kind === 'linear') help += t('中心で移動、両端で向きと幅を調整できます。');
+      if (selected?.kind === 'radial') help += t('中心で移動、四辺で半径、外側の点で回転を調整できます。');
+    }
+    $('mask-draw-help').textContent = help;
     $('local-heading').textContent = mask ? t("{0}の基本補正", mask.name) : t("マスクの基本補正");
-    for (const id of ['mask-copy', 'mask-delete', 'mask-reset', 'local-monochrome'] as const) $(id).disabled = !mask;
+    for (const id of ['mask-reset', 'local-monochrome'] as const) $(id).disabled = !mask;
     $('local-monochrome').checked = Boolean(mask?.adjustments.monochrome);
-    $('mask-up').disabled = !mask || maskIndex === s.masks.length - 1;
-    $('mask-down').disabled = !mask || maskIndex === 0;
-    const shape = mask?.shapes.findLast(shape => shape.kind === mode);
+    const shape = selected?.kind === mode ? selected : undefined;
     if (shape) for (const key of ['radius', 'feather'] as const) {
       const input = $(`mask-${key}`);
       if (document.activeElement !== input) input.value = String(shape[key]);
@@ -1037,7 +1159,8 @@ export function createDevelopTools({
       surround = null;
       displayedAngle = 0;
       ratioLocked = true; $('crop-ratio').value = 'original';
-      maskIndex = -1;
+      maskIndex = partIndex = -1;
+      operation = 'add';
       mode = "";
       reference = null;
       drag = null;

@@ -106,8 +106,7 @@ pub async fn relink_folder(
     app: tauri::AppHandle,
     window: tauri::Window,
     state: State<'_, AppState>,
-    root_id: i64,
-    folder: String,
+    selection: advanced_explorer::relink::FolderSelection,
 ) -> Reply<Option<advanced_explorer::relink::RelinkReport>> {
     let _batch = state.library.batch.clone().try_lock_owned().map_err(|_| "プレビュー生成が終わってから操作してください。")?;
     if state.scanning.swap(true, Ordering::SeqCst) {
@@ -124,7 +123,7 @@ pub async fn relink_folder(
         };
         let directory = chosen.into_path().map_err(|error| anyhow::anyhow!(error.to_string()))?;
         let mut catalog = Catalog::open(db)?;
-        let report = library.relink_folder(&mut catalog, root_id, folder.as_ref(), &directory, || {
+        let report = library.relink_folder(&mut catalog, &selection, &directory, || {
             cancel.load(Ordering::Relaxed)
         })?;
         Ok(Some(report))

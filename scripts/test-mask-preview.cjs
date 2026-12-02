@@ -21,6 +21,18 @@ const path = require('node:path');
     const inverted = maskCoverage({shapes:[selection],invert:true}, 64, 32);
     for (let i=0; i<original.length; i++) assert.ok(Math.abs(inverted[i]+original[i]-1)<1e-6);
   }
+  const ellipse = {...shape, kind:'radial', start:[.5,.5], end:[.70,.55], rotation:Math.PI/2, feather:0};
+  const raster = maskCoverage({shapes:[ellipse]}, 100, 50);
+  assert.ok(raster[12*100+50] > .99 && raster[25*100+63] === 0);
+  const invertedMask = {shapes:[ellipse], invert:true};
+  const brush = {...shape, kind:'brush', points:[[.3,.4]], radius:.2, feather:.6};
+  const brushPixels = maskCoverage({shapes:[brush]},100,50);
+  const erased = maskCoverage({shapes:[ellipse,{...brush,operation:'subtract',on_inverted:true}],invert:true},100,50);
+  const grouped = maskCoverage({shapes:[brush,{...shape,kind:'group',group:invertedMask,operation:'intersect'}]},100,50);
+  for (let i=0;i<raster.length;i++) {
+    assert.ok(Math.abs(erased[i]-(1-raster[i])*(1-brushPixels[i]))<1e-6);
+    assert.ok(Math.abs(grouped[i]-(1-raster[i])*brushPixels[i])<1e-6);
+  }
   const dot = {...shape,kind:'brush',points:[[.5,.5]],radius:.2,feather:0};
   const pixels = maskCoverage({shapes:[dot]}, 80, 40);
   const horizontal = [...pixels.slice(20*80,21*80)].filter(v=>v>0).length;

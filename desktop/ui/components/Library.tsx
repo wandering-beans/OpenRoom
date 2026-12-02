@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent, type KeyboardEvent } from 'react';
 import { t, metadataValue } from '../i18n';
-import type { CatalogRemoval } from '../backend';
+import type { FolderSelection } from '../backend';
 import type { Photo, Preview, Root, PhotoMetadata } from '../models';
 
 export interface ThumbnailLoader {
@@ -89,7 +89,7 @@ export function PhotoTile({ photo, index, film, visible, selected, active, adjus
 }
 
 export interface FolderNode { path: string; name: string; count: number; children: Map<string, FolderNode> }
-interface FolderProps { root: Root; node: FolderNode; depth: number; filter: string; rootId: number | null; folderPath: string | null; allSelected: boolean; choose(root: Root, node: FolderNode): void; menu(selection: Exclude<CatalogRemoval, { kind: 'photos' }>, event: MouseEvent | KeyboardEvent): void }
+interface FolderProps { root: Root; node: FolderNode; depth: number; filter: string; rootId: number | null; folderPath: string | null; allSelected: boolean; choose(root: Root, node: FolderNode): void; menu(selection: FolderSelection, event: MouseEvent | KeyboardEvent): void }
 function matches(node: FolderNode, filter: string): boolean {
   return !filter || node.name.toLocaleLowerCase().includes(filter) || [...node.children.values()].some(child => matches(child, filter));
 }
