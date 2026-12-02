@@ -18,6 +18,8 @@ pub enum FilmLook {
     #[serde(rename = "portra-400-v1")]
     PortraV1,
     #[serde(rename = "portra-400-v2")]
+    PortraV2,
+    #[serde(rename = "portra-400-v3")]
     Portra,
     #[serde(rename = "pro-400h-v1")]
     Pro400HV1,
@@ -32,6 +34,8 @@ pub enum FilmLook {
     #[serde(rename = "velvia-50-v1")]
     VelviaV1,
     #[serde(rename = "velvia-50-v2")]
+    VelviaV2,
+    #[serde(rename = "velvia-50-v3")]
     Velvia,
     #[serde(rename = "provia-100f-v1")]
     ProviaV1,
@@ -40,6 +44,8 @@ pub enum FilmLook {
     #[serde(rename = "ultramax-400-v1")]
     UltramaxV1,
     #[serde(rename = "ultramax-400-v2")]
+    UltramaxV2,
+    #[serde(rename = "ultramax-400-v3")]
     Ultramax,
     #[serde(rename = "gold-200-v1")]
     Gold200V1,

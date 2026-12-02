@@ -71,6 +71,7 @@ fn film_looks_round_trip_and_follow_the_photo() {
     for id in [
         "portra-400-v1",
         "portra-400-v2",
+        "portra-400-v3",
         "pro-400h-v1",
         "pro-400h-v2",
         "tri-x-400-v1",
@@ -78,10 +79,12 @@ fn film_looks_round_trip_and_follow_the_photo() {
         "tri-x-400-v3",
         "velvia-50-v1",
         "velvia-50-v2",
+        "velvia-50-v3",
         "provia-100f-v1",
         "provia-100f-v2",
         "ultramax-400-v1",
         "ultramax-400-v2",
+        "ultramax-400-v3",
         "gold-200-v1",
         "gold-200-v2",
     ] {

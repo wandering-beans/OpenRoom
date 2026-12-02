@@ -47,7 +47,8 @@ fn build_tools() -> Vec<Tool> {
                     "type": ["string", "null"],
                     "enum": [
                         Portra, Pro400H, TriX, Velvia, Provia, Ultramax, Gold200,
-                        PortraV1, Pro400HV1, TriXV1, TriXV2, VelviaV1, ProviaV1, UltramaxV1, Gold200V1,
+                        PortraV1, PortraV2, Pro400HV1, TriXV1, TriXV2, VelviaV1, VelviaV2,
+                        ProviaV1, UltramaxV1, UltramaxV2, Gold200V1,
                         null
                     ]
                 }),

@@ -27,7 +27,7 @@ module.exports = async function testAllSliders(page) {
     });
     if (id === 'develop-film_grain') {
       if (!await page.locator('#sidebar').isVisible()) await page.click('#toggle-sidebar');
-      await page.click('[data-film-look="portra-400-v2"]');
+      await page.click('[data-film-look="portra-400-v3"]');
     }
     if (id.startsWith('develop-mixer-')) await page.selectOption('#develop-mixer-channel', id.split('-')[2]);
     if (id.startsWith('develop-grading-')) await page.click(`[data-grading-mode="${id.split('-')[2]}"]`);

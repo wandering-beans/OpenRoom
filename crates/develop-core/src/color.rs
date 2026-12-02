@@ -19,6 +19,7 @@ pub struct ColorTransform {
     curve_tables: [Vec<f32>; 4],
     curve_to_wide: [[f32; 3]; 3],
     curve_from_wide: [[f32; 3]; 3],
+    mixer: [[f32; 3]; 8],
     has_mixer: bool,
     has_global_grading: bool,
     has_zone_grading: bool,
@@ -85,6 +86,7 @@ impl ColorTransform {
             })
             .collect();
         let film_points: [_; 4] = std::array::from_fn(|i| settings.film_look.and_then(|look| look.curve_points(i)));
+        let mixer = settings.film_look.map_or(settings.mixer, |look| look.mixer(settings.mixer));
         let srgb_profile = moxcms::ColorProfile::new_srgb();
         let wide_profile = moxcms::ColorProfile::new_pro_photo_rgb();
         let active_grades = settings.grading.map(|[_, s, l]| s != 0. || l != 0.);
@@ -113,9 +115,13 @@ impl ColorTransform {
                 }
                 let user_curve = (!points.is_empty()).then(|| crate::curve::PointCurve::new(points));
                 let film_curve = film_points[channel].as_ref().map(|p| crate::curve::PointCurve::new(p));
+                let refinement = settings.film_look
+                    .and_then(|look| look.refinement(channel))
+                    .map(crate::curve::PointCurve::new);
                 (0..=4096).map(|i| {
                     let input = i as f32 / 4096.;
                     let value = film_curve.as_ref().map_or(input, |c| c.sample(input));
+                    let value = refinement.as_ref().map_or(value, |c| c.sample(value));
                     match &user_curve {
                         Some(c) => c.sample(value),
                         None if settings.curves[channel] == [0., 0.25, 0.5, 0.75, 1.] => value,
@@ -131,7 +137,8 @@ impl ColorTransform {
                 .transform_matrix(&srgb_profile)
                 .v
                 .map(|row| row.map(|v| v as f32)),
-            has_mixer: settings.mixer.iter().flatten().any(|value| *value != 0.),
+            mixer,
+            has_mixer: mixer.iter().flatten().any(|value| *value != 0.),
             has_global_grading: active_grades[3],
             has_zone_grading: active_grades[..3].contains(&true),
             grading: settings.grading.map(|[hue, saturation, brightness]| {
@@ -271,7 +278,7 @@ impl ColorTransform {
             let mut weight_sum = 0.;
             for (center, values) in [0., 30., 60., 120., 180., 240., 270., 300.]
                 .into_iter()
-                .zip(settings.mixer)
+                .zip(self.mixer)
             {
                 let weight = (1. - circular_distance(hue, center) / 45.).max(0.);
                 weight_sum += weight;

@@ -52,8 +52,8 @@ fn develop_patch_advertises_current_and_legacy_film_looks() {
     let choices = tool.input_schema["properties"]["patch"]["properties"]["film_look"]["enum"]
         .as_array().unwrap();
     for (family, current) in [
-        ("portra-400", 2), ("pro-400h", 2), ("tri-x-400", 3), ("velvia-50", 2),
-        ("provia-100f", 2), ("ultramax-400", 2), ("gold-200", 2),
+        ("portra-400", 3), ("pro-400h", 2), ("tri-x-400", 3), ("velvia-50", 3),
+        ("provia-100f", 2), ("ultramax-400", 3), ("gold-200", 2),
     ] {
         for version in 1..=current {
             let id = format!("{family}-v{version}");

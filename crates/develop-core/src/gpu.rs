@@ -176,7 +176,7 @@ impl ColorTransform {
             from_wide: self.curve_from_wide.map(padded),
             grading: self.grading.map(padded),
             mixer: std::array::from_fn(|i| {
-                let [h, s, l] = settings.mixer[i];
+                let [h, s, l] = self.mixer[i];
                 [h, s, l, [0., 30., 60., 120., 180., 240., 270., 300.][i]]
             }),
         };
