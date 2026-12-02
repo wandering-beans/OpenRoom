@@ -1,10 +1,10 @@
 {
-  "version": "0.7.25",
-  "notes": "現像画面で6種類のフィルムルックを選べるようになりました。粒状感は写真ごとに調整でき、プレビューと書き出しの両方に反映されます。\n\nApple Silicon搭載Macでは、Bayer配列のRAWにAIノイズ除去を使えます。処理の強さを調整し、同じ位置で処理前後を等倍比較してから、16ビットのリニアDNGとして保存できます。元のRAWと編集履歴は保持されます。\n\nNikon 24–85mm VRで撮影したRAWをノイズ除去したときに、DNGのレンズ補正が外れて比較画像がずれる問題を修正しました。",
+  "version": "0.7.26",
+  "notes": "フィルムルックにKodak GOLD 200を追加しました。以前のバージョンで保存した写真は、元のフィルム設定で現像できます。\n\nRAW現像で露出やホワイトバランスを続けて調整するときにプレビューを再利用し、スライダーを動かしたときの待ち時間を短くしました。\n\n同梱のコマンドラインツール `openroomctl` から、起動中のOpenRoomで写真を検索し、現像設定の変更や書き出しができます。",
   "platforms": {
     "linux-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/ubuntu-v0.7.25/OpenRoom-0.7.25-linux-x86_64.AppImage",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSRzY2b01jYmFXWjd3MGZ0WEVUbmk4UHNGRW5QSkc4YXZGK3Y2S21mV01aUTVMNW9XbGwxWmJDUWZ4YnBTM0M5RldESzd1bGFPMnE4dzdNenFyeFFSM1BJSmdROGpiVWdRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTI5ODkxCWZpbGU6T3BlblJvb20tMC43LjI1LWxpbnV4LXg4Nl82NC5BcHBJbWFnZQl2ZXJzaW9uOjAuNy4yNQpQWkp4VkZlMEJOWU1WVURyR0gxV1VEek5jbWlCQzBNVDRiMVJPYlVUU1U3QkNYN3g0c0h0ZHRoZGRCRHdXdURnZmRUOGZlTHhvTVpjdFlxY1Z3MlNDdz09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/ubuntu-v0.7.26/OpenRoom-0.7.26-linux-x86_64.AppImage",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSRzY2b01jYmFXWjJVRjV1TW5aWjFqR00yQ1RNQzlzMEI2eWRIZkgwWWhrN3VIamZkZ2lCa1BFOFBzL3ZVWkdYMC9XMXU4aUlVTEE4cE9KRXpEZUJJZ3VuRCtYMytwU2dRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTgyMTg5CWZpbGU6T3BlblJvb20tMC43LjI2LWxpbnV4LXg4Nl82NC5BcHBJbWFnZQl2ZXJzaW9uOjAuNy4yNgo2QnpqTEd4Tm9mMTF1SnJid0tHMW5HOUlIQlpPaHNpamhkZjhDMHQ0UGNBRGF0V1lrc1VTZ0xKOVJaVFpWdXVWOUZMS2I0d0ZkL0ZQZi9JV0ZuWmdDQT09Cg=="
     }
   }
 }
