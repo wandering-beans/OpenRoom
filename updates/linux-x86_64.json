@@ -1,10 +1,10 @@
 {
-  "version": "0.7.26",
-  "notes": "フィルムルックにKodak GOLD 200を追加しました。以前のバージョンで保存した写真は、元のフィルム設定で現像できます。\n\nRAW現像で露出やホワイトバランスを続けて調整するときにプレビューを再利用し、スライダーを動かしたときの待ち時間を短くしました。\n\n同梱のコマンドラインツール `openroomctl` から、起動中のOpenRoomで写真を検索し、現像設定の変更や書き出しができます。",
+  "version": "0.7.27",
+  "notes": "レンズ補正データの更新だけで、保存済みのRAWプレビューを起動時にすべて作り直す問題を修正しました。新しい補正は写真を表示するときに反映します。未生成のプレビューや、中断した読み込みは引き続き起動時に処理します。",
   "platforms": {
     "linux-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/ubuntu-v0.7.26/OpenRoom-0.7.26-linux-x86_64.AppImage",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSRzY2b01jYmFXWjJVRjV1TW5aWjFqR00yQ1RNQzlzMEI2eWRIZkgwWWhrN3VIamZkZ2lCa1BFOFBzL3ZVWkdYMC9XMXU4aUlVTEE4cE9KRXpEZUJJZ3VuRCtYMytwU2dRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTgyMTg5CWZpbGU6T3BlblJvb20tMC43LjI2LWxpbnV4LXg4Nl82NC5BcHBJbWFnZQl2ZXJzaW9uOjAuNy4yNgo2QnpqTEd4Tm9mMTF1SnJid0tHMW5HOUlIQlpPaHNpamhkZjhDMHQ0UGNBRGF0V1lrc1VTZ0xKOVJaVFpWdXVWOUZMS2I0d0ZkL0ZQZi9JV0ZuWmdDQT09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/ubuntu-v0.7.27/OpenRoom-0.7.27-linux-x86_64.AppImage",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSRzY2b01jYmFXWjJqMWsxdjdzdzRDeUtUbVdBL1pxWCsrcGJJVllNSG0xVzR1bkxKZEN0S3FHRU1lMWpNUEYwZnBmcFVUVnM0aTBQVjRYRmJyVzB2VUpkK29MTW9vTWc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTg1Mzc5CWZpbGU6T3BlblJvb20tMC43LjI3LWxpbnV4LXg4Nl82NC5BcHBJbWFnZQl2ZXJzaW9uOjAuNy4yNwpISDZaVGdDdzhYdkVzY2ZsOTNteVp0OHFwNnI1WnRRM0tBRklKN08yYWJWOVJwRlJZOUw5dUZ3QjZhRFRxQy81YWx2ZVVWZHpINWM1TjZqb0h6dXJCQT09Cg=="
     }
   }
 }
