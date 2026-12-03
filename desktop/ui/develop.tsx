@@ -423,6 +423,8 @@ export function createDevelop({
     }
   }
   let pendingHistogram: DevelopedPreview['info']['histogram'] | null = null;
+  const histogramPanel = $('develop-histogram').closest('details')!;
+  histogramPanel.addEventListener('toggle', drawHistogram);
   let histogramVisible = false;
   new IntersectionObserver(([entry]) => {
     histogramVisible = entry.isIntersecting;
@@ -445,7 +447,7 @@ export function createDevelop({
     drawHistogram();
   }
   function drawHistogram() {
-    if (!histogramVisible || !pendingHistogram) return;
+    if (!histogramPanel.open || !histogramVisible || !pendingHistogram) return;
     const binsByChannel = pendingHistogram;
     pendingHistogram = null;
     const [red, green, blue] = binsByChannel;
