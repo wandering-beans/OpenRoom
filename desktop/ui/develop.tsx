@@ -200,7 +200,7 @@ export function createDevelop({
     if (!settings) return;
     const changedKeys = (Object.keys(settings) as SettingKey[]).filter(key => !equal(previous[key], settings![key]));
     const field = changedKeys.length === 1 && Object.values(fields).flat().find(row => row[0] === changedKeys[0]);
-    pendingStep = { label: field ? field[1] : t("設定変更") };
+    pendingStep = { label: field ? field[1] : changedKeys[0] === 'repairs' ? t('スポット修復') : t("設定変更") };
   }
   function remember(previous: Settings, label?: string) {
     if (!equal(previous, settings)) { undo.push(previous); if (undo.length > 10) undo.shift(); redo = []; recordStep(previous, label); }
@@ -813,6 +813,12 @@ export function createDevelop({
   document.addEventListener('keydown', event => {
     if ($('app-shell').inert || $('workspace').inert || document.querySelector('dialog[open]') || !$('photo-menu').hidden || document.body.dataset.catalogBusy) return;
     if (!active || event.defaultPrevented || event.isComposing) return;
+    if (event.key.toLowerCase() === 'q' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
+        && settings && !loading && !exporting && !leaving && !(event.target as Element).closest('input,textarea,select,[contenteditable="true"]')) {
+      event.preventDefault();
+      tools.toggleRepair();
+      return;
+    }
     if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
         && !loading && !exporting && !leaving
         && !(event.target as Element).closest('input:not(#develop-angle), textarea, select, button:not([data-tool="crop"]), summary, a[href], [contenteditable]:not([contenteditable="false"]), [role="textbox"]')

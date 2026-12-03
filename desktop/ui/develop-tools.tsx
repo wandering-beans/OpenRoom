@@ -1,3 +1,4 @@
+import { createRepairTool } from './repair-tool';
 import { RecipeThumbnail } from './components/RecipeThumbnail';
 import { MaskLayerActions, MaskToolIcon, maskTools, operationLabels, type MaskOperation } from './components/MaskLayerActions';
 import { createView } from './components/view';
@@ -103,13 +104,13 @@ export function createDevelopTools({
   const maskPalette = $<HTMLFieldSetElement>('mask-palette');
   const layersView = createView($('mask-layers'));
   const toolbar = $('develop-toolstrip');
-  createView(toolbar).render((['', 'crop', 'brush'] as const).map((tool, index) => <button key={tool} data-tool={tool} title={[t('補正'), t('切り抜きと角度補正'), t('マスク')][index]} aria-label={[t('補正'), t('切り抜きと角度補正'), t('マスク')][index]} onClick={() => {
+  createView(toolbar).render((['', 'crop', 'repair', 'brush'] as const).map((tool, index) => <button key={tool} data-tool={tool} title={[t('補正'), t('切り抜きと角度補正'), t('スポット修復')+' (Q)', t('マスク')][index]} aria-label={[t('補正'), t('切り抜きと角度補正'), t('スポット修復'), t('マスク')][index]} onClick={() => {
     const selected = get().settings?.masks[maskIndex]?.shapes[partIndex];
     setMode(tool === 'brush' && selected && ['linear','radial'].includes(selected.kind) ? selected.kind : tool);
-    if (tool === 'brush') $('develop-panel').querySelector('.develop-scroll')!.scrollTop = 0;
+    if (tool === 'brush' || tool === 'repair') $('develop-panel').querySelector('.develop-scroll')!.scrollTop = 0;
     else if (tool) sections[0].scrollIntoView({block:'nearest'});
   }}><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
-    {tool === '' ? <><path d="M3 6h18M3 12h18M3 18h18" /><circle cx="8" cy="6" r="2" /><circle cx="16" cy="12" r="2" /><circle cx="9" cy="18" r="2" /></> : tool === 'crop' ? <path d="M7 3v14h14M3 7h14v14M4 20 20 4" /> : <><circle cx="12" cy="12" r="8" strokeDasharray="2 2" /><circle cx="12" cy="12" r="5" opacity=".4" /></>}
+    {tool === '' ? <><path d="M3 6h18M3 12h18M3 18h18" /><circle cx="8" cy="6" r="2" /><circle cx="16" cy="12" r="2" /><circle cx="9" cy="18" r="2" /></> : tool === 'crop' ? <path d="M7 3v14h14M3 7h14v14M4 20 20 4" /> : tool === 'repair' ? <><path d="M5 12 12 5a5 5 0 0 1 7 7l-7 7a5 5 0 0 1-7-7Z"/><path d="m9 8 7 7m-9-4 6 6"/></> : <><circle cx="12" cy="12" r="8" strokeDasharray="2 2" /><circle cx="12" cy="12" r="5" opacity=".4" /></>}
   </svg></button>));
   const groups: Record<string, SettingKey[]> = {
     basic: [
@@ -175,6 +176,7 @@ export function createDevelopTools({
       "grain_roughness",
     ],
     masks: ["masks"],
+    repairs: ["repairs"],
   };
   const labels = [
     t("基本補正"),
@@ -183,9 +185,10 @@ export function createDevelopTools({
     t("切り抜き・変形"),
     t("効果"),
     t("部分補正"),
+    t("スポット修復"),
   ];
   for (const host of ['copy-fields', 'sync-fields']) {
-    createView($(host)).render(Object.keys(groups).map((key, index) => <label key={key}><input type="checkbox" defaultChecked data-group={key} />{labels[index]}</label>));
+    createView($(host)).render(Object.keys(groups).map((key, index) => <label key={key}><input type="checkbox" defaultChecked={key !== 'repairs'} data-group={key} />{labels[index]}</label>));
   }
   function fields(host = "copy-fields") {
     return [...$(host).querySelectorAll<HTMLInputElement>("input:checked")].flatMap(
@@ -201,16 +204,30 @@ export function createDevelopTools({
   }
   const svg = $<SVGSVGElement>('develop-overlay');
   const overlayView = createView(svg);
+  const repair = createRepairTool(() => get().settings, edit, interact, finishGesture, () => setMode(''), redrawOverlay, status);
+  let waitingForRepairView = false;
+  // Work in original coordinates so changing geometry later cannot move a repair off its blemish.
+  const repairGeometry = {angle:0, perspective_h:0, perspective_v:0, scale:100, distortion:0, aspect:0, offset_x:0, offset_y:0};
+  const warped = (s: Settings) => Object.entries(repairGeometry).some(([key,v]) => s[key as keyof typeof repairGeometry] !== v);
+  svg.addEventListener('keydown', e => {
+    if (mode !== 'repair' || drag || busy()) return;
+    if (e.key === 'Delete' || e.key === 'Backspace') repair.remove();
+    else if (e.key === 'Escape') setMode('');
+    else return;
+    e.preventDefault(); e.stopPropagation();
+  });
   function draw() {
     $('snapshot-end').hidden = !$('compare-mode').value;
     const state = get();
     const cropping = mode === 'crop' || mode === 'straighten';
-    const masking = Boolean(mode && !cropping);
+    const repairing = mode === 'repair';
+    const masking = Boolean(mode && !cropping && !repairing);
+    $('repair-tool-panel').hidden = !repairing;
     maskPalette.hidden = !masking || !state?.settings;
     sections[0].open = cropping;
     sections[1].open = masking;
     for (const section of $('develop-controls').querySelectorAll<HTMLElement>(':scope > details'))
-      if (section.tagName === 'DETAILS' && section !== sections[0] && section !== sections[1]) section.hidden = masking;
+      if (section.tagName === 'DETAILS' && section !== sections[0] && section !== sections[1]) section.hidden = masking || repairing;
     for (const id of ['develop-reset', 'develop-previous', 'develop-copy', 'develop-paste']) $(id).hidden = masking;
     $('mask-radius-row').hidden = mode !== 'brush';
     $('mask-feather-row').hidden = mode === 'linear';
@@ -247,7 +264,9 @@ export function createDevelopTools({
         overlay.push(createElement(tag, {...properties, key: overlay.length, style: {cursor: properties.style.slice('cursor:'.length)}}));
       } else overlay.push(createElement(tag, {...properties, key: overlay.length}));
     };
-    if (cropping) {
+    if (repairing) {
+      if (!waitingForRepairView) overlay.push(repair.overlay(state.settings,rect));
+    } else if (cropping) {
       if (surround && displayedAngle && rect.width && rect.height) {
         // The renderer rotates and enlarges the photo to cover the unchanged output canvas.
         // Show the missing edges only; the entire central rectangle keeps its native pixels.
@@ -494,13 +513,15 @@ export function createDevelopTools({
       .map((v) => v / 255) as [number, number, number];
   }
   svg.onpointerdown = (event) => {
-    if (!get()?.settings || !mode || busy() || drag || event.button !== 0 || !event.isPrimary) return;
+    if (!get()?.settings || !mode || (mode === 'repair' && waitingForRepairView) || busy() || drag || event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     svg.focus({preventScroll:true});
     svg.setPointerCapture(event.pointerId);
     const start = point(event);
     drag = { start, end: start };
-    if (mode === "crop") {
+    if (mode === 'repair') {
+      repair.begin(start,event.target as Element,svg.getBoundingClientRect());
+    } else if (mode === "crop") {
       const c = get().settings!.crop;
       drag.original = copy(c);
       drag.crop = copy(c);
@@ -559,6 +580,7 @@ export function createDevelopTools({
     // Measure against the image before the drag; its displayed position now follows the pointer.
     const p = point(event, drag?.pan?.bounds);
     if (!drag) {
+      if (mode === 'repair') { repair.hover(p); redrawOverlay(); }
       const crop = mode === 'crop' && get()?.settings?.crop;
       const corner = crop && cropCornerAt(p, crop);
       svg.style.cursor = corner ? `${corner.right === corner.bottom ? 'nwse' : 'nesw'}-resize`
@@ -566,7 +588,9 @@ export function createDevelopTools({
       return;
     }
     drag.end = p;
-    if (mode === "crop") {
+    if (mode === 'repair') {
+      repair.move(p,svg.getBoundingClientRect());
+    } else if (mode === "crop") {
       const [x, y, w, h] = drag.original!;
       if (drag.pan) {
         drag.crop = [
@@ -623,7 +647,10 @@ export function createDevelopTools({
     drag = null;
     if (value.pan) svg.style.cursor = 'grab';
     svg.releasePointerCapture(event.pointerId);
-    if (mode === "crop") {
+    if (mode === 'repair') {
+      repair.move(point(event),svg.getBoundingClientRect());
+      repair.commit();
+    } else if (mode === "crop") {
       if (value.crop![2] >= 0.01 && value.crop![3] >= 0.01)
         edit((s) => {
           s.crop = value.crop!;
@@ -659,15 +686,20 @@ export function createDevelopTools({
     draw();
   };
   svg.onpointerenter = () => svg.classList.add('crop-hover');
-  svg.onpointerleave = () => svg.classList.remove('crop-hover');
+  svg.onpointerleave = () => { svg.classList.remove('crop-hover'); if (mode === 'repair') { repair.hover(null); redrawOverlay(); } };
   $('crop-overlay').onchange = draw;
+  svg.onlostpointercapture = () => {
+    if (mode === 'repair' && drag) { repair.cancel(); drag = null; draw(); }
+  };
   svg.onpointercancel = () => {
+    if (mode === 'repair') repair.cancel();
     if (drag?.pan) { photoOffset = drag.pan.offset; svg.style.cursor = 'grab'; }
     drag = null;
     draw();
   };
   function previewSettings(settings: Settings) {
     const value = copy(settings);
+    if (mode === 'repair') Object.assign(value, repairGeometry);
     if (mode) {
       value.crop = [0, 0, 1, 1];
       value.constrain_crop = false;
@@ -679,6 +711,9 @@ export function createDevelopTools({
     const settings = get().settings;
     const changedCropPreview = Boolean(mode) !== Boolean(value) && settings &&
       (settings.constrain_crop || settings.crop.some((component, index) => component !== (index < 2 ? 0 : 1)));
+    const changedRepairView = settings && (mode === 'repair') !== (value === 'repair') && warped(settings);
+    waitingForRepairView = value === 'repair' && Boolean(changedCropPreview || changedRepairView);
+    repair.cancel();
     const wasCropping = mode === 'crop' || mode === 'straighten';
     const hadComparison = Boolean($('compare-mode').value);
     photoOffset = [0, 0];
@@ -687,13 +722,13 @@ export function createDevelopTools({
     angleAdjusting = false;
     $("crop-feedback").hidden = true;
     $("photo-tool").value = value;
-    const selectedTool = !value ? '' : ['crop', 'straighten'].includes(value) ? 'crop' : 'brush';
+    const selectedTool = value === 'repair' ? 'repair' : !value ? '' : ['crop', 'straighten'].includes(value) ? 'crop' : 'brush';
     for (const button of toolbar.querySelectorAll('button'))
       button.setAttribute("aria-pressed", String(button.dataset.tool === selectedTool));
     reference = null;
     $("compare-mode").value = "";
     // Switching tools alone must not reopen a photo on a disconnected drive.
-    if (settings && (hadComparison || changedCropPreview
+    if (settings && (hadComparison || changedCropPreview || changedRepairView
         || (!wasCropping && selectedTool === 'crop' && settings.angle !== 0))) {
       refresh();
     }
@@ -912,6 +947,7 @@ export function createDevelopTools({
     const state = get();
     if (!state?.settings) return;
     const s = state.settings;
+    if (mode === 'repair') repair.sync();
     if (maskIndex >= s.masks.length) maskIndex = -1;
     const aspect = layerAspect = imageAspect();
     const thumbWidth = Math.max(1, Math.round(40 * Math.min(1, aspect)));
@@ -1184,6 +1220,7 @@ export function createDevelopTools({
     refresh();
   };
   return {
+    toggleRepair() { setMode(mode === 'repair' ? '' : 'repair'); },
     finishCrop() {
       if (!get().settings || drag || !['crop', 'straighten'].includes(mode)) return false;
       setMode('');
@@ -1212,6 +1249,7 @@ export function createDevelopTools({
       }
     },
     displayed(recipe: Settings) {
+      if (!warped(recipe) && !recipe.constrain_crop && recipe.crop[2] === 1 && recipe.crop[3] === 1) waitingForRepairView = false;
       displayedAngle = recipe.angle;
       if (recipe.masks.length && imageAspect() !== layerAspect) sync();
       else redrawOverlay();
@@ -1255,6 +1293,7 @@ export function createDevelopTools({
       surround = null;
       displayedAngle = 0;
       ratioLocked = true; $('crop-ratio').value = 'original';
+      repair.reset(); waitingForRepairView = false;
       maskIndex = partIndex = -1;
       operation = 'add';
       mode = "";

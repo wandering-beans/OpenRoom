@@ -1,0 +1,67 @@
+const assert = require('node:assert/strict');
+
+module.exports = async function testRepair(page) {
+  await page.goto(new URL('/', page.url()).href);
+  await page.click('#module-develop');
+  await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-'));
+  await page.keyboard.press('q');
+  const panel = page.locator('#repair-tool-panel');
+  await panel.waitFor();
+  const overlay = page.locator('#develop-overlay');
+  const rect = await overlay.boundingBox();
+  const at = (x, y) => [rect.x + rect.width * x, rect.y + rect.height * y];
+  const waitCount = (n) =>
+    page.waitForFunction(
+      (n) => calls.filter((c) => c.command === 'save_develop').at(-1)?.args.settings.repairs.length === n,
+      n,
+    );
+  await page.mouse.click(...at(0.42, 0.48));
+  await waitCount(1);
+  const read = () =>
+    page.evaluate(() => calls.filter((c) => c.command === 'save_develop').at(-1).args.settings.repairs);
+  const [first] = await read();
+  if (process.env.AE_UI_SCREENSHOT)
+    await page.screenshot({ path: process.env.AE_UI_SCREENSHOT.replace('.png', '-repair.png') });
+  await panel.getByRole('checkbox').uncheck();
+  await overlay.locator('[data-spot]').first().waitFor({state:'detached'});
+  await panel.getByRole('checkbox').check();
+  assert.equal(first.mode, 'heal');
+  assert.notDeepEqual(first.source, first.target);
+  const source = overlay.locator('[data-handle="source"] ellipse').last();
+  const bounds = await source.boundingBox();
+  await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(...at(0.7, 0.3), { steps: 6 });
+  await page.mouse.up();
+  await page.waitForFunction(
+    () => calls.filter((c) => c.command === 'save_develop').at(-1).args.settings.repairs[0].source[0] > 0.67,
+  );
+  assert.deepEqual((await read())[0].target, first.target);
+  await panel.locator('[data-repair-mode="clone"]').click();
+  await panel.locator('[data-repair-field="opacity"]').focus();
+  await page.keyboard.press('ArrowLeft');
+  await page.waitForFunction(() => {
+    const spot = calls.filter((c) => c.command === 'save_develop').at(-1).args.settings.repairs[0];
+    return spot.mode === 'clone' && spot.opacity === 0.99;
+  });
+  await page.mouse.move(...at(0.18, 0.68));
+  await page.mouse.down();
+  await page.mouse.move(...at(0.4, 0.68), { steps: 10 });
+  await page.mouse.up();
+  await waitCount(2);
+  assert.ok((await read())[1].stroke.length > 1);
+  await overlay.focus();
+  await page.keyboard.press('Backspace');
+  await waitCount(1);
+  await panel.getByRole('button', { name: '閉じる' }).click();
+  assert.equal(await overlay.isVisible(), false);
+  await page.click('#module-library');
+  await page.click('#module-develop');
+  await page.click('[data-tool="repair"]');
+  await overlay.locator('[data-handle="target"] ellipse').last().click();
+  await panel.getByRole('button', { name: '修復箇所を削除' }).click();
+  await waitCount(0);
+  await page.click('#develop-undo');
+  await waitCount(1);
+  assert.equal((await read())[0].mode, 'clone');
+};

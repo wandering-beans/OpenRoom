@@ -297,7 +297,7 @@ fn request(
         version,
         &base,
         bound,
-        serde_json::to_string(settings)?,
+        settings.preview_cache_recipe()?,
     )
         .hash(&mut hash);
     let image = cache.join(format!("develop-{:x}.png", hash.finish()));

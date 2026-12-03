@@ -1,5 +1,18 @@
 // UI text only. User filenames, tags, notes, and custom names are never translated.
 export const english = {
+  "修復ブラシの上限に達しました。不要な修復箇所を削除してください。": "Repair brush limit reached. Delete unused spots.",
+  "修復ピンを表示": "Show repair pins",
+  "参照元 {0}": "Source {0}",
+  "修復箇所 {0}": "Repair spot {0}",
+  "スポット修復": "Spot repair",
+  "修復": "Heal",
+  "クローン": "Clone",
+  "サイズ": "Size",
+  "不透明度": "Opacity",
+  "モード": "Mode",
+  "修復箇所を削除": "Delete spot",
+  "修復箇所は256個まで追加できます。": "You can add up to 256 spots.",
+  "消したい箇所をクリックするか、ドラッグでなぞります。参照元は円をドラッグして変更できます。": "Click a spot or brush over it. Drag the source circle to sample another area.",
   "比較を終了": "End comparison",
   "一般": "General",
   "アップデート": "Updates",

@@ -407,6 +407,15 @@ footer { height: 17px; flex: none; padding: 0 20px; background: #080808; display
 .adjustment-heading:first-child { margin-top: 0; border: 0; }
 .develop-toolstrip { display: flex; justify-content: space-around; border-top: 1px solid #171717; border-bottom: 1px solid #171717; padding: 7px 5px; background: #393939; }
 .develop-toolstrip button { display: grid; place-items: center; width: 32px; height: 28px; padding: 5px 7px; }
+.repair-modes { display:flex; gap:3px; margin:4px 0 8px; }
+.repair-modes button { flex:1; }
+.repair-modes button[aria-pressed="true"] { background:#626262; color:white; }
+.tool-options label.repair-range { display:grid; grid-template-columns:4.5em minmax(0,1fr) 3em; align-items:center; gap:6px; }
+.tool-options .repair-range input[type=range] { width:100%; min-width:0; }
+.tool-options label.repair-pin-toggle { justify-content:flex-start; }
+.repair-range output { text-align:right; font-variant-numeric:tabular-nums; }
+.repair-overlay { stroke:white; stroke-width:1.4; filter:drop-shadow(0 0 1px black); }
+.repair-pin { cursor:move; }
 .develop-toolstrip svg { fill: #393939; }
 .develop-toolstrip button[aria-pressed="true"] { color: #fff; background: #555; }
 .develop-left { border: 0; margin: 0; padding: 0; min-width: 0; }

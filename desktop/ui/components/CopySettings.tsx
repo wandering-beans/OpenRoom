@@ -39,6 +39,7 @@ const groups: CopyGroup[] = [
     { label: '角度・回転・反転', fields: ['angle', 'quarter_turns', 'flip_h', 'flip_v'] },
     { label: '切り抜き範囲', fields: ['crop'] },
   ] },
+  { label: '修復', checked: false, options: [{ label: 'スポット修復', fields: ['repairs'] }] },
   { label: 'マスク', checked: false, options: [{ label: '部分補正', fields: ['masks'] }] },
 ];
 

@@ -28,7 +28,18 @@ export const filmLooks = {
 type PriorVersion<T> = T extends `${infer Stock}-v${'2' | '3'}` ? `${Stock}-v1` : never;
 type LegacyFilmLook = PriorVersion<keyof typeof filmLooks> | 'tri-x-400-v2' | 'ultramax-400-v2' | 'portra-400-v2' | 'velvia-50-v2';
 
+export interface RepairSpot {
+  mode: 'heal' | 'clone';
+  target: Point;
+  source: Point;
+  stroke?: Point[];
+  radius: number;
+  feather: number;
+  opacity: number;
+}
+
 export interface Settings {
+  repairs: RepairSpot[];
   film_look: keyof typeof filmLooks | LegacyFilmLook | null;
   film_grain: number;
   version: number;

@@ -9,6 +9,7 @@ mod color;
 mod curve;
 pub mod film;
 pub mod masks;
+pub mod repair;
 mod raster_tone;
 mod raw_color;
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
@@ -649,6 +650,10 @@ fn spatial<'a>(
     );
     let scale = pixels.width().max(pixels.height()) as f32
         / info.source_width.max(info.source_height) as f32;
+    let mut pixels = pixels;
+    for spot in settings.repairs.iter().filter(|spot| spot.opacity > 0.) {
+        spot.apply(pixels.to_mut(), cancelled)?;
+    }
     let pixels = geometry(pixels, settings);
     if !needs_detail(settings) {
         return Ok(pixels);

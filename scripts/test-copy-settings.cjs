@@ -23,7 +23,7 @@ module.exports = async function testCopySettings(page) {
   await page.locator('#copy-settings-dialog[open]').waitFor();
   const selected = await page.locator('[data-copy-field]').evaluateAll(inputs => Object.fromEntries(inputs.map(input => [input.dataset.copyField,input.checked])));
   for (const field of ['monochrome','temperature','exposure','contrast','highlights','shadows','whites','blacks','texture','clarity','dehaze','vibrance','saturation','curves','point_curves','mixer','grading','sharpen','noise_luma','noise_color','distortion','vignette','grain']) assert.equal(selected[field],true,field);
-  for (const field of ['perspective_h','angle','crop','masks']) assert.equal(selected[field],false,field);
+  for (const field of ['perspective_h','angle','crop','masks','repairs']) assert.equal(selected[field],false,field);
   await page.getByRole('button',{name:'チェックしない',exact:true}).click();
   assert.equal(await page.locator('#copy-settings-confirm').isEnabled(),false);
   await page.getByRole('button',{name:'すべてをチェック',exact:true}).click();
@@ -37,7 +37,7 @@ module.exports = async function testCopySettings(page) {
   await page.waitForFunction(() => calls.some(c=>c.command==='refresh_library_preview'&&c.args.id===2));
   const pasted = await page.evaluate(async () => (await __TAURI__.core.invoke('get_develop',{id:2})).settings);
   for (const key of Object.keys(pasted)) {
-    const retained = ['version','angle','crop','masks','perspective_h','perspective_v','scale','aspect','offset_x','offset_y','constrain_crop','quarter_turns','flip_h','flip_v'].includes(key);
+    const retained = ['version','angle','crop','masks','repairs','perspective_h','perspective_v','scale','aspect','offset_x','offset_y','constrain_crop','quarter_turns','flip_h','flip_v'].includes(key);
     assert.deepEqual(pasted[key], (retained ? original.destination : original.source)[key], key);
   }
   const save = await page.evaluate(() => calls.filter(c=>c.command==='save_develop'&&c.args.id===2).at(-1).args);

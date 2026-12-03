@@ -74,6 +74,8 @@ pub struct Settings {
     pub grain: f32,
     pub grain_size: f32,
     pub grain_roughness: f32,
+    // Keep new spatial edits at the end for compatibility with existing preview cache keys.
+    pub repairs: Vec<crate::repair::Spot>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -81,6 +83,7 @@ impl Default for Settings {
             version: 1,
             film_look: None,
             film_grain: crate::film::DEFAULT_GRAIN_STRENGTH,
+            repairs: Vec::new(),
             masks: Vec::new(),
             aspect: 0.,
             offset_x: 0.,
@@ -157,7 +160,18 @@ impl Settings {
         self.crop == [0., 0., 1., 1.] && self.quarter_turns == 0 && !self.flip_h && !self.flip_v
             && !self.has_geometry_transform() && !self.constrain_crop
             && self.texture == 0. && self.clarity == 0. && self.vignette == 0. && self.grain == 0.
+            && self.repairs.iter().all(|spot| spot.opacity == 0.)
             && self.film_look.is_none() && !self.masks.iter().any(|mask| mask.affects_pixels())
+    }
+
+    pub fn preview_cache_recipe(&self) -> Result<String> {
+        let mut json = serde_json::to_string(self)?;
+        // Existing previews hash the ordered, full settings object from before spot repair.
+        if let Some(previous) = json.strip_suffix(r#","repairs":[]}"#) {
+            json.truncate(previous.len());
+            json.push('}');
+        }
+        Ok(json)
     }
 
     /// Version 1 defaults are part of the on-disk format; changing them requires a new version.
@@ -309,6 +323,13 @@ impl Settings {
                 "Invalid color grading"
             );
         }
+        ensure!(self.repairs.len() <= 256, "Too many repair spots");
+        let mut stroke_points = 0;
+        for spot in &self.repairs {
+            spot.validate()?;
+            stroke_points += spot.stroke.len();
+        }
+        ensure!(stroke_points <= 16384, "Too many repair brush points");
         ensure!(self.masks.len() <= 32, "Too many masks (maximum 32)");
         let mut points = 0;
         for mask in &self.masks {

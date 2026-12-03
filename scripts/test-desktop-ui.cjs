@@ -64,7 +64,7 @@ async function run() {
       const savedRecipes=[];
       const defaults = {
         film_look:null,film_grain:35,
-        version: 1, masks:[], aspect:0, offset_x:0, offset_y:0, constrain_crop:false, exposure: 0, temperature: 0, tint: 0, raw_temperature: null, raw_tint: 0, raster_temperature: null, raster_reference_temperature: null, raster_tint: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
+        version: 1, repairs:[], masks:[], aspect:0, offset_x:0, offset_y:0, constrain_crop:false, exposure: 0, temperature: 0, tint: 0, raw_temperature: null, raw_tint: 0, raster_temperature: null, raster_reference_temperature: null, raster_tint: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
         texture: 0, clarity: 0, dehaze: 0, vibrance: 0, saturation: 0, monochrome: false,
         point_curves:[[],[],[],[]], curves: Array.from({length:4}, () => [0,.25,.5,.75,1]), mixer: Array.from({length:8}, () => [0,0,0]),
         grading: Array.from({length:4}, () => [0,0,0]), grading_balance:0, grading_blending:50,
@@ -709,6 +709,7 @@ async function run() {
       await require('./test-warnings.cjs')(page, new URL('/',page.url()).href);
       assert.deepEqual(failures, []); return;
     }
+    if (process.argv.includes('--repair')) { await require('./test-repair.cjs')(page); assert.deepEqual(failures, []); return; }
     if (process.argv.includes('--copy-settings')) { await require('./test-copy-settings.cjs')(page); assert.deepEqual(failures, []); return; }
     if (process.argv.includes('--lens')) { await require('./test-lens-correction.cjs')(page); assert.deepEqual(failures, []); return; }
     if (process.argv.includes('--grading')) { await require('./test-color-grading.cjs')(page); assert.deepEqual(failures, []); return; }
@@ -2323,6 +2324,7 @@ async function run() {
     await require('./test-raw-wb-ui.cjs')(page, `http://127.0.0.1:${server.address().port}`);
     await require('./test-crop-panel.cjs')(page, `http://127.0.0.1:${server.address().port}`);
     await require('./test-crop-pan.cjs')(page, `http://127.0.0.1:${server.address().port}`);
+    await require('./test-repair.cjs')(page);
     await require('./test-masks.cjs')(page, `http://127.0.0.1:${server.address().port}`);
     await require('./test-histogram.cjs')(page, `http://127.0.0.1:${server.address().port}`);
     await page.goto(`http://127.0.0.1:${server.address().port}`);
