@@ -1016,17 +1016,11 @@ impl Store {
             if request.is_some() { self.counts.lock().unwrap().entry(id).or_default().renders += 1; }
             let (json, _) = catalog.develop_recipe(id)?;
             let render_source = || -> Result<_> {
-                let intermediate = temporary.path().join("source.tif");
-                let info = state.renderer.render(
+                state.renderer.library_pixels(
                     &request.as_ref().unwrap().source,
-                    &intermediate,
-                    1600,
+                    temporary.path(),
                     cancelled,
-                )?;
-                Ok((
-                    advanced_explorer_media::preview::read_srgb(&intermediate)?,
-                    info,
-                ))
+                )
             };
             let mut camera_saturation = None;
             let (pixels, info) = if let Some(stored) = &stored {

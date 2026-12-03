@@ -15,6 +15,10 @@ mod raw_color;
 mod rtengine;
 mod settings;
 pub mod timing;
+#[cfg(all(target_os = "windows", feature = "direct3d"))]
+mod thumbnail;
+#[cfg(all(target_os = "windows", feature = "direct3d"))]
+pub use thumbnail::library_thumbnail;
 use anyhow::{Context, Result, ensure};
 use image::{
     DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, Rgba, Rgba32FImage, RgbaImage, imageops,

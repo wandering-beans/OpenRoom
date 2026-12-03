@@ -101,17 +101,9 @@ VK_BINDING(1) cbuffer ColorParameters : register(b0) { Parameters p; };
 VK_BINDING(2) StructuredBuffer<float> tone : register(t0);
 VK_BINDING(3) StructuredBuffer<float> curves : register(t1);
 VK_BINDING(4) StructuredBuffer<float> transfer : register(t2);
-[numthreads(256, 1, 1)]
-void correct_color(uint3 thread : SV_DispatchThreadID) {
-    uint index = thread.x + thread.y * (65535u * 256u);
-    uint localIndex = index;
-#ifdef OPENROOM_VULKAN
-    // Bounded Vulkan tiles retain full-image coordinates for vignette and grain.
-    index += p.dimensions_flags.w;
-#endif
+bool correct_pixel(inout float4 pixel, uint index) {
     uint width = p.dimensions_flags.x, height = p.dimensions_flags.y, flags = p.dimensions_flags.z;
-    if (index >= width * height) return;
-    precise float3 rgb = pixels[localIndex].rgb;
+    precise float3 rgb = pixel.rgb;
     uint mask_kind = (flags >> 12) & 7u;
     float weight = 1.f;
     if (mask_kind != 0u) {
@@ -121,7 +113,7 @@ void correct_color(uint3 thread : SV_DispatchThreadID) {
         float3 encoded = mask_kind >= 3u ? srgb3(rgb, transfer) : float3(0.f, 0.f, 0.f);
         weight = local_mask_weight(mask_kind, xy, encoded, p.mask_ends, p.mask_controls,
                                    p.mask_target, (flags & 32768u) != 0u);
-        if (weight == 0.f) return;
+        if (weight == 0.f) return false;
     }
     if (flags & 2u) rgb = multiply(p.white_balance, rgb);
     if (flags & 1024u) {
@@ -218,8 +210,22 @@ void correct_color(uint3 thread : SV_DispatchThreadID) {
         rgb += noise*strength;
     }
     if (mask_kind != 0u) {
-        float3 original = pixels[localIndex].rgb;
+        float3 original = pixel.rgb;
         rgb = original + (linear3(rgb, transfer) - original) * weight;
     }
-    pixels[localIndex] = float4(rgb,pixels[localIndex].a);
+    pixel.rgb = rgb;
+    return true;
+}
+
+[numthreads(256, 1, 1)]
+void correct_color(uint3 thread : SV_DispatchThreadID) {
+    uint localIndex = thread.x + thread.y * (65535u * 256u);
+    uint index = localIndex;
+#ifdef OPENROOM_VULKAN
+    // Bounded Vulkan tiles retain full-image coordinates for vignette and grain.
+    index += p.dimensions_flags.w;
+#endif
+    if (index >= p.dimensions_flags.x * p.dimensions_flags.y) return;
+    float4 pixel = pixels[localIndex];
+    if (correct_pixel(pixel, index)) pixels[localIndex] = pixel;
 }

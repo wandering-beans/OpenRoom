@@ -90,6 +90,8 @@ Windowsでは既定でDirect3D 11のコンピュートシェーダーを使い�
 
 RAWのデコード、rtengineのノイズ除去・シャープ処理、幾何変換、ローカルマスク、ファイルへの書き出しは引き続きCPUで処理します。特に書き出しは既存の16 bit精度を維持するため、GPUへ切り替えていません。
 
+一覧の読み込みでは、800万画素以上の8ビットRGB・RGBAのJPEG・PNGを長辺1600画素に縮小するときもGPUを使います。転送量が128 MiBを超える画像、縮小率が縦または横で64倍を超える画像、別の処理が同じGPUコンテキストを使用中の場合はCPUで縮小します。384画素のサムネイルは1600画素のプレビューから作ります。
+
 GPUを無効にして比較する場合は、PowerShellで`$env:OPENROOM_DISABLE_GPU = '1'`を設定してからアプリを起動します。設定を外すには`Remove-Item Env:OPENROOM_DISABLE_GPU`を実行し、アプリを再起動してください。
 
 実GPUがある環境では、次のテストでCPUとの画素差、透過度、原寸画像の処理、GPU無効時の動作を確認できます。速度は最適化ビルドで測り、GPUへの転送と読み戻しを含めます。CIではGPU実機テストを自動実行せず、HLSLのコンパイルとCPUへの切り替えを検証します。
@@ -97,6 +99,7 @@ GPUを無効にして比較する場合は、PowerShellで`$env:OPENROOM_DISABLE
 ```powershell
 . ./scripts/windows-dev.ps1
 cargo test --manifest-path crates/develop-core/Cargo.toml --locked --release --lib color::gpu::tests -- --include-ignored --nocapture --test-threads=1
+cargo test --manifest-path crates/develop-core/Cargo.toml --locked --release --lib thumbnail::tests -- --ignored --nocapture
 ```
 
 ## データと検証
