@@ -1,10 +1,10 @@
 {
-  "version": "0.7.28",
-  "notes": "RAW写真を切り替えたときに、デコード済みのプレビューを再利用します。100%表示では画面に見える範囲を先に描画し、写真全体を現像したときと色が一致するようにしました。\n\nWindowsとUbuntuでは、ベイヤー配列のRAW写真にAIノイズ除去をかけるとき、対応するGPUを優先します。GPUを使えない場合はCPUで処理します。\n\nフィルムシミュレーションの色と階調を調整しました。以前のバージョンで保存した写真には、従来の設定を適用します。",
+  "version": "0.7.29",
+  "notes": "現像画面の左側でフォルダーを切り替えられます。Qキーでスポット修復を開き、ゴミや傷をクリックするか、ブラシでなぞって消せます。\n\nWindowsでは、大きなJPEG・PNGのライブラリプレビューを縮小するときに、対応するGPUを使います。現像プレビューの色補正と表示用の画素変換もまとめて処理します。\n\n更新後に保存済みプレビューを再利用し、古いキャッシュを整理します。AIノイズ除去の比較では、拡大しても同じ位置を確認できます。",
   "platforms": {
     "linux-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/ubuntu-v0.7.28/OpenRoom-0.7.28-linux-x86_64.AppImage",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSRzY2b01jYmFXWitYL2pJTUVmeWdmVHVPWUZ6VlRjZWVxekF4MmZGV3AvN0RTcW1zWjFMYVM4SWozd0s5WmVJdjY5ZnhTc1VjcW1zTSthUHE1OTV0YXc0NXNrbk84SmdJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjE2MDc3CWZpbGU6T3BlblJvb20tMC43LjI4LWxpbnV4LXg4Nl82NC5BcHBJbWFnZQl2ZXJzaW9uOjAuNy4yOApGREVuT253N1VMUVREOGdoZkRnT1BPa0xGdEkvSFZPUWVnVGlSSUdpV2c3Z2hDckloSE4wNGhCSVZTeXE3Mm14bDFubEJLbGw1ZjBQNUVFVWVoSFFBUT09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/ubuntu-v0.7.29/OpenRoom-0.7.29-linux-x86_64.AppImage",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSRzY2b01jYmFXWi8wc3NER2lJZ0dxN3FvZE01dWV0M3R4U1ZNb2VHMnBFR3RoRjZ5M1BmRC9SbkFDTmF5ZFNnOExTVVBHNVJ5MUJCd2xoN05uTFlXQXBzcG9PcFhZa0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjkwMjU5CWZpbGU6T3BlblJvb20tMC43LjI5LWxpbnV4LXg4Nl82NC5BcHBJbWFnZQl2ZXJzaW9uOjAuNy4yOQp4MnEzemZzTVBnU051Sy9KWTVMMS85c3ZPSms5SkRLTi9vaGlXY2pRSXEvd1M4Wlcybms3ZDAwQmczSVFBNS9aVEpEK2loMXhaSzZabzlJOCtGRXlBQT09Cg=="
     }
   }
 }
