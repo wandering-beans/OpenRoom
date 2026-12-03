@@ -161,9 +161,6 @@ impl Exif {
           (ExifTag::OwnerName, Value::Ascii(data)) => self.owner_name = data.strings().get(0).map(trim),
           (ExifTag::SerialNumber, Value::Ascii(data)) => self.serial_number = data.strings().get(0).map(trim),
           (ExifTag::LensSerialNumber, Value::Ascii(data)) => self.lens_serial_number = data.strings().get(0).map(trim),
-          // Lens information from EXIF is used as-is. If the lens resolver is able to
-          // find a matching lens in the database, these values are overwritten later
-          // by extend_from_lens().
           (ExifTag::LensSpecification, Value::Rational(data)) => self.lens_spec = data.clone().try_into().ok(),
           (ExifTag::LensMake, Value::Ascii(data)) => self.lens_make = data.strings().get(0).map(trim).filter(|s| !s.is_empty()),
           (ExifTag::LensModel, Value::Ascii(data)) => self.lens_model = data.strings().get(0).map(trim).filter(|s| !s.is_empty()),
@@ -231,15 +228,11 @@ impl Exif {
     Ok(())
   }
 
-  /// Overwrite the lens information with the resolved lens description.
-  ///
-  /// This is only called when the lens resolver was able to find a matching
-  /// lens in the database. Otherwise the lens information parsed from the
-  /// source EXIF data (if any) is kept.
+  /// Fill missing EXIF fields without replacing the camera's exact lens model with a database alias.
   pub(crate) fn extend_from_lens(&mut self, lens: &LensDescription) {
     let lens_info: [Rational; 4] = [lens.focal_range[0], lens.focal_range[1], lens.aperture_range[0], lens.aperture_range[1]];
-    self.lens_spec = Some(lens_info);
-    self.lens_make = Some(lens.lens_make.clone());
-    self.lens_model = Some(lens.lens_model.clone());
+    self.lens_spec.get_or_insert(lens_info);
+    self.lens_make.get_or_insert_with(|| lens.lens_make.clone());
+    self.lens_model.get_or_insert_with(|| lens.lens_model.clone());
   }
 }

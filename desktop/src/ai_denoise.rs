@@ -264,17 +264,27 @@ pub fn run_worker(
     let start = Instant::now();
     let result = directory.join("result.dng");
     let cache = session.then(|| directory.join("inference.u16"));
-    let (tiles, provider) = bayer::denoise(source, &result, provider, crop, strength, cache.as_deref())?;
+    let reuse_before = session && directory.join("before.png").is_file();
+    // Both views need the same sensor bounds, orientation and lens correction at 1:1.
+    let reference_dir = if !crop && !reuse_before && strength != 0 {
+        Some(tempfile::tempdir_in(directory)?)
+    } else {
+        None
+    };
+    let reference = reference_dir.as_ref().map(|d| d.path().join("original.dng"));
+    let (tiles, provider) = bayer::denoise(
+        source, &result, provider, crop, strength, cache.as_deref(), reference.as_deref(),
+    )?;
     let denoise_ms = start.elapsed().as_millis() as u64;
     if !crop {
         let settings: Settings =
             serde_json::from_slice(&std::fs::read(directory.join("settings.json"))?)?;
         settings.validate()?;
         for (path, recipe, name) in [
-            (source, settings.clone(), "before.png"),
+            (reference.as_deref().unwrap_or(&result), settings.clone(), "before.png"),
             (result.as_path(), ai_settings(settings), "after.png"),
         ] {
-            if session && name == "before.png" && directory.join(name).is_file() {
+            if reuse_before && name == "before.png" {
                 continue;
             }
             let (frame, _) = develop::render_source_preview(path, 0, &recipe, None, &|| false)?;

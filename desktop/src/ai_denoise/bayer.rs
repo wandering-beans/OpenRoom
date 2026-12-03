@@ -7,7 +7,7 @@ use ort::{
 use rawler::{
     RawImage, RawImageData,
     cfa::{CFA, PlaneColor},
-    decoders::RawDecodeParams,
+    decoders::{RawDecodeParams, RawMetadata},
     dng::{
         CropMode, DNG_VERSION_V1_4, DngCompression, DngPhotometricConversion, writer::DngWriter,
     },
@@ -241,7 +241,14 @@ impl Mosaic {
         }
     }
 
-    fn blend_with_original(self, cfa: &CFA, colors: &PlaneColor, pixels: &mut [u16], strength: u8) {
+    fn blend_with_original(
+        self,
+        cfa: &CFA,
+        colors: &PlaneColor,
+        pixels: &mut [u16],
+        strength: u8,
+        mut reference: Option<&mut Vec<u16>>,
+    ) {
         let width = self.width.max(7);
         let height = self.height.max(7);
         // PPG needs a three-pixel border, including for miniature crops.
@@ -259,6 +266,7 @@ impl Mosaic {
         let input = PixF32::new_with(input, width, height);
         let baseline =
             PPGDemosaic::new().demosaic(&input, cfa, colors, Rect::new(Point::zero(), input.dim()));
+        drop(input);
         let amount = u32::from(strength);
         for (row, originals) in pixels
             .chunks_exact_mut(self.width * 3)
@@ -267,6 +275,9 @@ impl Mosaic {
             for (pixel, original) in row.chunks_exact_mut(3).zip(originals) {
                 for (channel, value) in pixel.iter_mut().zip(original) {
                     let base = (value.clamp(0., 1.) * 65535.).round() as u32;
+                    if let Some(reference) = reference.as_deref_mut() {
+                        reference.push(base as u16);
+                    }
                     *channel =
                         ((base * (100 - amount) + u32::from(*channel) * amount + 50) / 100) as u16;
                 }
@@ -358,6 +369,7 @@ pub(super) fn denoise(
     crop: bool,
     strength: u8,
     cache: Option<&Path>,
+    reference_dng: Option<&Path>,
 ) -> Result<(usize, String)> {
     ensure!(strength <= 100, "Invalid denoise strength");
     ensure!(
@@ -412,6 +424,7 @@ pub(super) fn denoise(
         area.d = Dim2::new(side, side);
     }
     let mosaic = Mosaic::from_raw(&raw, area)?;
+    raw.data = RawImageData::Integer(Vec::new());
     let (mut pixels, tiles, provider) = if strength == 0 {
         (
             vec![0; area.width() * area.height() * 3],
@@ -441,17 +454,19 @@ pub(super) fn denoise(
         }
         inference
     };
-    if strength < 100 {
+    let mut reference_pixels = reference_dng.map(|_| Vec::with_capacity(pixels.len()));
+    if strength < 100 || reference_pixels.is_some() {
         // Mix in camera-linear space before white balance, tone curves and display conversion.
         let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
             bail!("Expected a Bayer mosaic");
         };
         let cfa = config.cfa.shift(area.x(), area.y());
-        mosaic.blend_with_original(&cfa, &config.colors, &mut pixels, strength);
+        mosaic.blend_with_original(
+            &cfa, &config.colors, &mut pixels, strength, reference_pixels.as_mut(),
+        );
     } else {
         drop(mosaic);
     }
-    raw.data = RawImageData::Integer(pixels);
     raw.width = area.width();
     raw.height = area.height();
     raw.cpp = 3;
@@ -471,14 +486,6 @@ pub(super) fn denoise(
     raw.blacklevel = BlackLevel::zero(1, 1, 3);
     raw.whitelevel = WhiteLevel::new(vec![65535; 3]);
     raw.photometric = RawPhotometricInterpretation::LinearRaw;
-    let mut writer = BufWriter::new(File::create_new(destination)?);
-    let mut dng = DngWriter::new(&mut writer, DNG_VERSION_V1_4)?;
-    dng.load_base_tags(&raw)?;
-    dng.load_metadata(&metadata)?;
-    if !dng.root_ifd().contains(ExifTag::Orientation) {
-        dng.root_ifd_mut()
-            .add_tag(ExifTag::Orientation, raw.orientation.to_u16());
-    }
     // The development engine fits its tone curve to the camera's embedded JPEG.
     // Keep a small unrotated reference; the DNG orientation applies to every frame.
     let reference = if crop {
@@ -491,14 +498,37 @@ pub(super) fn denoise(
             .or_else(|| decoder.full_image(&input, &params).ok().flatten())
             .map(|image| image.thumbnail(1024, 1024))
     };
-    let mut frame = if let Some(reference) = &reference {
+    if let Some((path, original)) = reference_dng.zip(reference_pixels) {
+        raw.data = RawImageData::Integer(original);
+        write_linear_dng(path, &raw, &metadata, reference.as_ref())?;
+    }
+    raw.data = RawImageData::Integer(pixels);
+    write_linear_dng(destination, &raw, &metadata, reference.as_ref())?;
+    Ok((tiles, provider))
+}
+
+fn write_linear_dng(
+    destination: &Path,
+    raw: &RawImage,
+    metadata: &RawMetadata,
+    reference: Option<&image::DynamicImage>,
+) -> Result<()> {
+    let mut writer = BufWriter::new(File::create_new(destination)?);
+    let mut dng = DngWriter::new(&mut writer, DNG_VERSION_V1_4)?;
+    dng.load_base_tags(raw)?;
+    dng.load_metadata(metadata)?;
+    let orientation = metadata.exif.orientation
+        .filter(|value| (1..=8).contains(value))
+        .unwrap_or_else(|| raw.orientation.to_u16().max(1));
+    dng.root_ifd_mut().add_tag(ExifTag::Orientation, orientation);
+    let mut frame = if let Some(reference) = reference {
         dng.thumbnail(reference)?;
         dng.subframe(0)
     } else {
         dng.subframe_on_root(0)
     };
     frame.raw_image(
-        &raw,
+        raw,
         CropMode::Best,
         DngCompression::Lossless,
         DngPhotometricConversion::Original,
@@ -507,12 +537,12 @@ pub(super) fn denoise(
     frame.finalize()?;
     if let Some(reference) = reference {
         let mut preview = dng.subframe(1);
-        preview.preview(&reference, 0.92)?;
+        preview.preview(reference, 0.92)?;
         preview.finalize()?;
     }
     dng.close()?;
     writer.flush()?;
-    Ok((tiles, provider))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -544,7 +574,7 @@ mod tests {
             let cfa = CFA::new(pattern);
             for (width, height) in [(3, 2), (15, 9)] {
                 let values = [0.2, 0.4, 0.6];
-                for amount in [0, 50] {
+                for amount in [0, 50, 100] {
                     let samples = (0..width * height)
                         .map(|i| values[cfa.color_at(i / width, i % width)])
                         .collect();
@@ -555,7 +585,14 @@ mod tests {
                         red: [0, 0],
                     };
                     let mut output = vec![65535; width * height * 3];
-                    mosaic.blend_with_original(&cfa, &PlaneColor::default(), &mut output, amount);
+                    let mut reference = Vec::new();
+                    mosaic.blend_with_original(
+                        &cfa, &PlaneColor::default(), &mut output, amount, Some(&mut reference),
+                    );
+                    assert_eq!(reference.len(), output.len());
+                    for (sample, value) in reference.iter().zip(values.into_iter().cycle()) {
+                        assert!((f32::from(*sample) - value * 65535.).abs() <= 1.);
+                    }
                     for pixel in output.chunks_exact(3) {
                         for (value, channel) in pixel.iter().zip(values) {
                             let expected = channel + (1. - channel) * f32::from(amount) / 100.;
