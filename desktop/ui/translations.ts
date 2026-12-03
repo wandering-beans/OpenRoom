@@ -712,7 +712,7 @@ export const english = {
   "AIノイズ除去": "AI Denoise",
   "AIノイズ除去…": "AI Denoise…",
   "等倍比較": "Compare at 100%",
-  "処理前（現在の現像設定）": "Before (current settings)",
+  "AIノイズ除去前": "Before AI denoise",
   "AIノイズ除去後": "After AI denoise",
   "ノイズ除去の強さ": "Denoise strength",
   "原寸の比較画像を生成中…": "Preparing full-resolution previews…",

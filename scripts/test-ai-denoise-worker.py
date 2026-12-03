@@ -3,6 +3,7 @@
 import argparse
 from importlib import import_module
 from pathlib import Path
+import struct
 import sys
 import tempfile
 
@@ -46,6 +47,18 @@ def main():
                 difference = worker.float_cache_difference(root / 'cpu.tif', root / f'{mode}.tif')
                 assert difference <= (0 if selected == 'cpu' else 0.01), difference
                 print(f'Maximum absolute linear difference: {difference:.6f}')
+        # Exercise the full, rectangular comparison. At zero AI strength both views coincide.
+        for strength in (0, 100):
+            trial = root / str(strength)
+            trial.mkdir()
+            (trial / 'settings.json').write_text('{"version":1}')
+            worker.run(binary, '--ai-denoise', raw, trial, 'auto', str(strength))
+            before, after = [trial / name for name in ('before.png', 'after.png')]
+            for preview in (before, after):
+                assert struct.unpack('>II', preview.read_bytes()[16:24]) == (256, 128)
+            reference = worker.digest(root / '0' / 'before.png')
+            assert worker.digest(before) == reference
+            assert (worker.digest(after) == reference) == (strength == 0)
         assert worker.digest(raw) == original
 
 

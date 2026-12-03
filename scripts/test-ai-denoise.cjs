@@ -49,14 +49,24 @@ module.exports = async function testAiDenoise(page, url) {
   await run.click();
   await dialog.locator('.denoise-viewport img:visible').waitFor();
   assert.equal(await dialog.getByText(/等倍表示まで|ピークメモリ|スワップ増減|採用すると、元のRAW/).count(), 0);
-  const before = dialog.getByRole('button', {name:'処理前（現在の現像設定）'});
+  const before = dialog.getByRole('button', {name:'AIノイズ除去前'});
   const view = dialog.locator('.denoise-viewport');
   await view.evaluate(el => el.scrollTo(20, 40));
   const position = () => view.evaluate(el => [el.scrollLeft,el.scrollTop]);
+  const geometry = () => view.locator('img:visible').evaluate(image => {
+    const rect = image.getBoundingClientRect();
+    if (Math.abs(rect.width * devicePixelRatio - image.naturalWidth) > 1 ||
+        Math.abs(rect.height * devicePixelRatio - image.naturalHeight) > 1) {
+      throw new Error('Comparison image is not displayed at 1:1');
+    }
+    return [rect.x, rect.y, rect.width, rect.height];
+  });
   const initial = await position();
+  const afterGeometry = await geometry();
   await before.click();
   assert.equal(await before.getAttribute('aria-pressed'),'true');
   assert.deepEqual(await position(), initial);
+  assert.deepEqual(await geometry(), afterGeometry);
   await strength.fill('50');
   assert.equal(await save.isDisabled(), true);
   assert.equal(await dialog.locator('.denoise-viewport').count(), 0);
