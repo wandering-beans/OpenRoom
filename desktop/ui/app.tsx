@@ -471,6 +471,8 @@ async function setModule(name: Module) {
     }
   }
   sidebarVisible[develop.active ? 'develop' : 'library'] = !$('sidebar').hidden;
+  selectionTarget = 'photos';
+  ++selectionIntent;
   $('sidebar').hidden = !sidebarVisible[name];
   updatePanelButton('sidebar');
   ++viewEpoch; ++qualityEpoch;
@@ -952,7 +954,7 @@ async function selectAll() {
   selectingAll = true;
   const intent = selectionIntent, token = epoch;
   try {
-    if (selectionTarget === 'folders' && !develop.active && !$('sidebar').hidden) {
+    if (selectionTarget === 'folders' && !$('sidebar').hidden) {
       if (!roots.length || !await allowChange() || intent !== selectionIntent || token !== epoch) return;
       allFoldersSelected = true;
       aiIds = []; $('ai-selection').hidden = true;

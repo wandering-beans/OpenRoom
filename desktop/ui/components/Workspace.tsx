@@ -38,15 +38,6 @@ export function Workspace() {
               <p className="panel-note">カタログを切り替えると、編集を保存して再起動します。</p>
             </details>
           </details>
-          <fieldset id="develop-left-controls" className="develop-left"><div id="develop-left-panels"></div>
-            <details id="film-looks" className="panel film-looks" open><summary>フィルムルック</summary>
-              <button type="button" data-film-look="" aria-pressed="true">なし</button>
-              {Object.entries(filmLooks).map(([id, name]) =>
-                <button key={id} type="button" data-film-look={id} aria-pressed="false">{name}</button>)}
-              <div id="develop-film" hidden></div>
-              <p id="film-grain-override" className="panel-note" hidden>「効果」の粒子の適用量を0にすると、フィルムの粒を調整できます。</p>
-            </details></fieldset>
-          <details id="develop-history-panel" className="panel" open hidden><summary>ヒストリー</summary><details className="history-options"><summary>履歴の操作</summary><label>履歴クリック時<select id="history-action"><option value="restore">復元</option><option value="reference">比較基準に指定</option><option value="rename">名前変更</option></select></label><input id="history-name" maxLength={80} placeholder="新しい名前" aria-label="新しい名前" hidden /></details><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
           <details id="folder-panel" className="panel folder-panel" open>
             <summary className="panel-heading"><h2>フォルダー</h2><button id="add-small" className="small-icon" aria-label="フォルダを追加"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14" /></svg></button></summary>
             <div id="folder-content">
@@ -56,6 +47,15 @@ export function Workspace() {
             </div>
             <div id="folder-resize" className="panel-resize" role="separator" tabIndex={0} aria-label="フォルダーの高さ" aria-orientation="horizontal" aria-controls="folder-content" title="ドラッグまたは上下キーで高さを調整"></div>
           </details>
+          <fieldset id="develop-left-controls" className="develop-left"><div id="develop-left-panels"></div>
+            <details id="film-looks" className="panel film-looks" open><summary>フィルムルック</summary>
+              <button type="button" data-film-look="" aria-pressed="true">なし</button>
+              {Object.entries(filmLooks).map(([id, name]) =>
+                <button key={id} type="button" data-film-look={id} aria-pressed="false">{name}</button>)}
+              <div id="develop-film" hidden></div>
+              <p id="film-grain-override" className="panel-note" hidden>「効果」の粒子の適用量を0にすると、フィルムの粒を調整できます。</p>
+            </details></fieldset>
+          <details id="develop-history-panel" className="panel" open hidden><summary>ヒストリー</summary><details className="history-options"><summary>履歴の操作</summary><label>履歴クリック時<select id="history-action"><option value="restore">復元</option><option value="reference">比較基準に指定</option><option value="rename">名前変更</option></select></label><input id="history-name" maxLength={80} placeholder="新しい名前" aria-label="新しい名前" hidden /></details><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
         </div>
         <div className="import-actions"><button id="add">読み込み…</button></div>
       </aside>
@@ -116,7 +116,7 @@ export function Workspace() {
           </div><div id="develop-curves" className="develop-group" hidden></div></details>
           <details className="panel"><summary>カラーミキサー</summary><select id="develop-mixer-channel" aria-label="ミキサーの色"><option value="0">レッド</option><option value="1">オレンジ</option><option value="2">イエロー</option><option value="3">グリーン</option><option value="4">アクア</option><option value="5">ブルー</option><option value="6">パープル</option><option value="7">マゼンタ</option></select><div id="develop-mixer" className="develop-group"></div></details>
           <details id="color-grading-panel" className="panel"><summary>カラーグレーディング</summary><div id="develop-grading"></div></details>
-          <details className="panel"><summary>ディテール</summary><div id="develop-detail" className="develop-group"></div><button type="button" id="develop-ai-denoise" hidden>AIノイズ除去</button></details>
+          <details className="panel"><summary>ディテール</summary><div id="develop-detail" className="develop-group"></div><button type="button" id="develop-ai-denoise" aria-haspopup="dialog" hidden>AIノイズ除去…</button></details>
           <details id="lens-correction-panel" className="panel"><summary>レンズ補正</summary>
             <label className="develop-check"><input id="develop-lens-profile" type="checkbox" />レンズプロファイル補正</label>
             <select id="develop-lens-model" aria-label="撮影レンズ" hidden></select>

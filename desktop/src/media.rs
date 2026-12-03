@@ -39,6 +39,21 @@ impl Renderer {
             "portable-image-media-v4".into()
         }
     }
+    pub fn library_pixels(
+        &self, source: &Path, work_dir: &Path, cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<(image::RgbImage, Preview)> {
+        #[cfg(not(target_os = "macos"))]
+        if source.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
+            ["jpeg", "jpg", "png"].iter().any(|format| ext.eq_ignore_ascii_case(format))
+        ) {
+            anyhow::ensure!(!cancelled(), "プレビュー生成を中止しました。");
+            let (pixels, info) = portable_pixels(source, 1600)?;
+            return Ok((pixels.into_rgb8(), info));
+        }
+        let intermediate = work_dir.join("source.tif");
+        let info = self.render(source, &intermediate, 1600, cancelled)?;
+        Ok((advanced_explorer_media::preview::read_srgb(&intermediate)?, info))
+    }
     pub fn render(
         &self,
         source: &Path,
@@ -125,6 +140,13 @@ pub(super) fn confirmed_bad_input(source: &Path) -> bool {
 // Compiled and tested on macOS too, so the portable backend cannot silently rot.
 #[cfg(any(not(target_os = "macos"), test))]
 fn render_portable(source: &Path, destination: &Path, bound: u32) -> anyhow::Result<Preview> {
+    let (thumbnail, info) = portable_pixels(source, bound)?;
+    advanced_explorer_media::write_preview(destination, &thumbnail.into_rgba8())?;
+    Ok(info)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn portable_pixels(source: &Path, bound: u32) -> anyhow::Result<(image::DynamicImage, Preview)> {
     use image::ImageDecoder;
     anyhow::ensure!((1..=4096).contains(&bound), "Invalid size");
     let reader = image::ImageReader::open(source)?.with_guessed_format()?;
@@ -140,15 +162,23 @@ fn render_portable(source: &Path, destination: &Path, bound: u32) -> anyhow::Res
     let mut image = image::DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     let (width, height) = (image.width(), image.height());
-    let thumbnail = image.thumbnail(bound, bound);
-    advanced_explorer_media::write_preview(destination, &thumbnail.to_rgba8())?;
-    Ok(Preview {
+    #[cfg(target_os = "windows")]
+    let accelerated = advanced_explorer_develop::library_thumbnail(&image, bound)
+        .map(image::DynamicImage::ImageRgba8);
+    #[cfg(not(target_os = "windows"))]
+    let accelerated = None;
+    let thumbnail = accelerated.unwrap_or_else(|| {
+        let _stage = advanced_explorer_develop::timing::start("portable-thumbnail-cpu");
+        image.thumbnail(bound, bound)
+    });
+    let info = Preview {
         path: String::new(),
         width: width as usize,
         height: height as usize,
         render_width: thumbnail.width() as usize,
         render_height: thumbnail.height() as usize,
-    })
+    };
+    Ok((thumbnail, info))
 }
 
 pub(super) fn run_worker<T: serde::de::DeserializeOwned>(
@@ -271,6 +301,39 @@ mod tests {
         assert!(result.is_err());
         assert!(!partial.exists());
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn portable_library_matches_tiff_for_oriented_jpeg_and_transparent_png() {
+        use image::{DynamicImage, ExtendedColorType, ImageEncoder};
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = dir.path().join("portrait.JPG");
+        let png = dir.path().join("alpha.png");
+        let rgb = image::RgbImage::from_fn(1603, 801, |x, y| image::Rgb([x as u8, y as u8, (x ^ y) as u8]));
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&jpeg).unwrap());
+        // TIFF-format EXIF with Orientation = 6 (rotate 90 degrees clockwise).
+        encoder.set_exif_metadata(b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec()).unwrap();
+        encoder.write_image(&rgb, 1603, 801, ExtendedColorType::Rgb8).unwrap();
+        let rgba = image::ImageBuffer::from_fn(801, 1603, |x, y| {
+            image::Rgba([(x * 77) as u16, (y * 37) as u16, (x ^ y) as u16, (x * y) as u16])
+        });
+        DynamicImage::ImageRgba16(rgba).save(&png).unwrap();
+        for path in [jpeg, png] {
+            let reference = dir.path().join("reference.tif");
+            let info = render_portable(&path, &reference, 1600).unwrap();
+            #[cfg(target_os = "macos")]
+            let (pixels, direct) = {
+                let (image, info) = portable_pixels(&path, 1600).unwrap();
+                (image.into_rgb8(), info)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (pixels, direct) = Renderer::new(dir.path()).unwrap()
+                .library_pixels(&path, &dir.path().join("no-temp-directory"), &|| false).unwrap();
+            assert_eq!((direct.width, direct.height), (801, 1603));
+            assert_eq!((direct.render_width, direct.render_height), (info.render_width, info.render_height));
+            assert!(pixels == advanced_explorer_media::preview::read_srgb(&reference).unwrap());
+            std::fs::remove_file(reference).unwrap();
+        }
     }
 
     #[test]

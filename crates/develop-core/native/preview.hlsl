@@ -15,6 +15,7 @@ void pack_preview(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     if (index < count) {
         float4 v = pixels[index];
+        correct_pixel(v, index);
         uint4 q = uint4(preview_byte(v.r), preview_byte(v.g), preview_byte(v.b), preview_byte(v.a));
         preview[index] = q.r | (q.g << 8) | (q.b << 16) | (q.a << 24);
         if (q.a != 0) {
