@@ -1070,7 +1070,7 @@ fn exact_extension_filter_migration_and_annotation_limits() {
     drop(catalog);
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
-        "DROP INDEX item_extension_name; DROP TABLE saved_recipes; DROP TABLE photo_metadata; DROP INDEX items_flag_rating; DROP INDEX items_label; ALTER TABLE items DROP COLUMN flag; ALTER TABLE items DROP COLUMN label; PRAGMA user_version=1;",
+        "DROP INDEX item_extension_name; DROP TABLE saved_recipes; DROP TRIGGER invalidate_legacy_metadata; DROP TABLE photo_metadata; DROP INDEX items_flag_rating; DROP INDEX items_label; ALTER TABLE items DROP COLUMN flag; ALTER TABLE items DROP COLUMN label; PRAGMA user_version=1;",
     )
     .unwrap();
     drop(conn);

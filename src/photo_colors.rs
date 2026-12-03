@@ -1,7 +1,7 @@
 //! Small perceptual palettes derived from the rendered library thumbnail.
-use crate::Catalog;
+use crate::{Catalog, Query};
 use anyhow::Result;
-use rusqlite::{Connection, Transaction, TransactionBehavior, functions::FunctionFlags, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, functions::FunctionFlags, params, params_from_iter};
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -112,6 +112,26 @@ pub(crate) fn score_sql(rgb: [u8; 3]) -> String {
     )
 }
 
+// Both the ranking and its key roll back together if a read transaction fails.
+pub(crate) fn rank(tx: &Transaction<'_>, query: &Query, rgb: [u8; 3], generation: i64) -> Result<()> {
+    tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS color_rank(score INTEGER NOT NULL, photo_id INTEGER NOT NULL, PRIMARY KEY(score,photo_id)) WITHOUT ROWID;
+        CREATE TEMP TABLE IF NOT EXISTS color_rank_query(query TEXT NOT NULL, generation INTEGER NOT NULL);")?;
+    let key = serde_json::to_string(query)?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM temp.color_rank_query WHERE query=? AND generation=?)",
+        params![key, generation], |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    let mut scope = query.clone();
+    scope.photo_color = None;
+    let (condition, args) = crate::filter(&scope)?;
+    let score = score_sql(rgb);
+    tx.execute_batch("DELETE FROM temp.color_rank; DELETE FROM temp.color_rank_query;")?;
+    tx.execute(&format!("WITH scored AS MATERIALIZED (SELECT id, {score} AS score FROM items WHERE {condition})
+        INSERT INTO temp.color_rank SELECT score,id FROM scored WHERE score IS NOT NULL"), params_from_iter(args))?;
+    tx.execute("INSERT INTO temp.color_rank_query VALUES(?,?)", params![key, generation])?;
+    Ok(())
+}
+
 pub(crate) fn register(conn: &Connection) -> Result<()> {
     conn.create_scalar_function(
         "photo_color_score",
@@ -121,7 +141,7 @@ pub(crate) fn register(conn: &Connection) -> Result<()> {
             let target = ctx.get::<u32>(1)?.to_be_bytes();
             let result = ctx.get_raw(0).as_blob().ok().and_then(|palette| {
                 palette
-                    .chunks_exact(4)
+                    .as_chunks::<4>().0.iter()
                     .take(5)
                     .filter_map(|entry| {
                         let d = distance(entry, &target[1..]);
@@ -160,7 +180,6 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Query;
     #[test]
     fn palettes_rank_major_colors_and_ignore_accents() {
         let dir = tempfile::tempdir().unwrap();
@@ -203,10 +222,14 @@ mod tests {
         assert_eq!(catalog.count(&q).unwrap(), 3);
         let first = catalog.page(&q, 1, None).unwrap();
         assert_eq!(first.items[0].id, 1);
+        catalog.conn.create_scalar_function("photo_color_score", 2, FunctionFlags::SQLITE_UTF8,
+            |_| -> rusqlite::Result<i64> { Err(rusqlite::Error::InvalidQuery) }).unwrap();
         assert_eq!(
             catalog.page(&q, 1, first.next.as_ref()).unwrap().items[0].id,
             2
         );
+        assert_eq!(catalog.count(&q).unwrap(), 3, "page two and the count reuse the first ranking");
+        register(&catalog.conn).unwrap();
         assert_eq!(
             catalog
                 .count(&Query {
@@ -234,6 +257,16 @@ mod tests {
                 .unwrap(),
             0
         );
+        let unknown_camera = Query {
+            metadata: std::collections::BTreeMap::from([("camera".into(), vec![String::new()])]),
+            ..q.clone()
+        };
+        let unknown_page = catalog.page(&unknown_camera, 1, None).unwrap();
+        let item = catalog.metadata_candidates(&q, 1).unwrap().remove(0);
+        catalog.index_metadata(&item, &std::collections::BTreeMap::from([("カメラ".into(), "Camera".into())]), None).unwrap();
+        assert!(catalog.page(&unknown_camera, 1, unknown_page.next.as_ref()).is_err());
+        assert_eq!(catalog.count(&unknown_camera).unwrap(), 2);
+        assert!(catalog.page(&q, 1, first.next.as_ref()).is_ok());
         let stamp = catalog.preview_stamp(1).unwrap();
         catalog.save_develop_recipe(1, r#"{"version":1,"exposure":1}"#, 0).unwrap();
         assert_eq!(catalog.count(&q).unwrap(), 2);

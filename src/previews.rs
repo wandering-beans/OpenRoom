@@ -9,7 +9,29 @@ pub struct PreviewRecord {
     pub error: Option<String>,
 }
 
+pub struct RemovedPreview {
+    pub id: i64,
+    pub data: Option<String>,
+}
+
+// Modern storage stamps start with their owning item ID. Index only records that
+// can point into another item's namespace (or cannot be inspected at all).
+pub(crate) const FOREIGN_PREVIEW_OWNER: &str = "data IS NOT NULL AND CASE WHEN json_valid(data)
+    THEN CAST(coalesce(json_extract(data,'$.binding.storage_stamp'),stamp) AS INTEGER) NOT IN (0,item_id)
+    ELSE 1 END";
+
 impl Catalog {
+    pub fn removed_preview_data(&self) -> Result<Option<Vec<RemovedPreview>>> {
+        let full = self.conn.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pending_trash_cleanup)
+            OR EXISTS(SELECT 1 FROM library_previews WHERE {FOREIGN_PREVIEW_OWNER})"), [], |r| r.get::<_, bool>(0))?;
+        if full {
+            return Ok(None);
+        }
+        let mut query = self.conn.prepare("SELECT item_id,data FROM removed_previews")?;
+        let records = query.query_map([], |r| Ok(RemovedPreview { id: r.get(0)?, data: r.get(1)? }))?;
+        Ok(Some(records.collect::<rusqlite::Result<_>>()?))
+    }
+
     pub fn library_preview_records(&self) -> Result<Vec<PreviewRecord>> {
         Ok(self.conn.prepare("SELECT stamp,data,error FROM library_previews")?
             .query_map([], |row| Ok(PreviewRecord {
@@ -56,6 +78,10 @@ impl Catalog {
         Ok(())
     }
     pub fn refresh_preview_source(&self, id: i64) -> Result<bool> {
+        Ok(self.current_source(id)?.2)
+    }
+
+    pub(crate) fn current_source(&self, id: i64) -> Result<(std::path::PathBuf, crate::FileStamp, bool)> {
         let (root, path, missing, extension, stored) = self.conn.query_row(
             "SELECT r.path,i.path,i.missing,i.extension,i.size,i.modified,i.identity
              FROM items i JOIN roots r ON r.id=i.root_id WHERE i.id=?",
@@ -69,7 +95,7 @@ impl Catalog {
         let source = Self::resolve_source(&root, &path, missing, &extension)?;
         let current = crate::file_stamp(&source)?;
         if current == stored {
-            return Ok(false);
+            return Ok((source, current, false));
         }
         let tx = self.conn.unchecked_transaction()?;
         // A scan or relink may have replaced the catalog entry while the disk was being read.
@@ -82,7 +108,7 @@ impl Catalog {
             tx.execute("UPDATE state SET generation=generation+1", [])?;
         }
         tx.commit()?;
-        Ok(changed)
+        Ok((source, current, changed))
     }
 
     pub fn preview_stamp(&self, id: i64) -> Result<String> {

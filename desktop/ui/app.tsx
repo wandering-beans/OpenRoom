@@ -1102,7 +1102,7 @@ function photoJob(item: Photo) {
   return request;
 }
 function updateDevelopPrefetch() {
-  const offsets = develop.active ? [0, 1, -1, 2, -2, 3, -3] : [0, 1, -1];
+  const offsets = develop.active ? [0, 1, -1, 2, -2, 3, -3] : [0];
   const ids = items[selected] ? offsets.flatMap(offset => {
     const photo = items[selected + offset];
     return photo && !photo.missing ? [photo.id] : [];

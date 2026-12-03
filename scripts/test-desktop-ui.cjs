@@ -1281,7 +1281,7 @@ async function run() {
     assert.ok(await page.evaluate(() => !calls.some(call => call.command === 'develop_preview')),
       'library selection and zoom must never start development');
     await page.evaluate(() => {window.holdOriginalLoad = true;});
-    assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [1, 2], 'library preloads the selection and its immediate neighbor');
+    assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [1], 'library only preloads the selected photo for editing');
     const interactions = await page.evaluate(() => {
       const menu = id => document.querySelector(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles:true, cancelable:true }));
       return {panel:menu('#viewer'), input:menu('#search'),
@@ -1430,7 +1430,7 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('.film-tile.selected img')?.src.includes('384-r3'));
     assert.equal(await page.evaluate(() => calls.filter(call => call.command === 'preview' && !call.args.large && call.args.id !== 1).length), otherCount, 'saving one recipe must not reload unrelated thumbnails');
     await page.click('#module-library');
-    assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [1, 2], 'returning to Library releases more distant development inputs');
+    assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [1], 'returning to Library releases all neighboring development inputs');
     await page.click('#module-develop');
     await page.waitForFunction(() => document.querySelector('#develop-exposure-value').value === '2');
     await page.waitForFunction(() => document.querySelector('#full-image').alt === document.querySelector('#view-title').textContent);

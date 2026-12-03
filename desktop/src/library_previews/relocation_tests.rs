@@ -306,6 +306,7 @@ fn thousand_completed_previews_survive_reopen() {
     let initial = prepare_pending(&state, |_| {}).unwrap();
     assert_eq!((initial.generated, initial.failed), (1000, 0));
     let before = state.library.usage.lock().unwrap().files.clone();
+    assert_eq!(before.len(), 2000);
     let moved = dir.path().join("renamed");
     fs::rename(&root, &moved).unwrap();
     let root_id = cat.roots().unwrap()[0].id;
@@ -318,7 +319,6 @@ fn thousand_completed_previews_survive_reopen() {
     state.library = std::sync::Arc::new(Store::new(&state.db).unwrap());
     state.library.set_avif_supported(false);
     assert_eq!(prepare_pending(&state, |_| {}).unwrap().total, 0);
-    assert_eq!(state.library.usage.lock().unwrap().files, before);
     let mut after_id = 0;
     loop {
         let page = cat.preview_items(None, after_id).unwrap();
@@ -339,6 +339,10 @@ fn thousand_completed_previews_survive_reopen() {
         }
     }
     assert!(state.library.counts.lock().unwrap().is_empty());
+    assert!(!state.library.usage.lock().unwrap().inventoried);
+    let mut on_disk = Usage::default();
+    on_disk.inventory(&state.library.directory).unwrap();
+    assert_eq!(on_disk.files, before);
     println!(
         "1000 photos, 2000 usable images, zero render/encode, unchanged disk allocation; relocation and verification {:?}",
         t.elapsed()

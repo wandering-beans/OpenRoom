@@ -156,13 +156,36 @@ struct WorkCounts {
     encodes: usize,
 }
 
+#[derive(Default)]
 struct Usage {
+    inventoried: bool,
     files: HashMap<PathBuf, u64>,
     bytes: u64,
     reserved: u64,
 }
 
 impl Usage {
+    fn inventory(&mut self, directory: &Path) -> Result<()> {
+        if self.inventoried {
+            return Ok(());
+        }
+        let mut paths = Vec::new();
+        for folder in ["large", "thumbnails"] {
+            files(&directory.join(folder), &mut paths)?;
+        }
+        let mut sizes = HashMap::with_capacity(paths.len());
+        let mut total = 0;
+        for path in paths {
+            let bytes = allocated(&path)?;
+            sizes.insert(path, bytes);
+            total += bytes;
+        }
+        self.files = sizes;
+        self.bytes = total;
+        self.inventoried = true;
+        Ok(())
+    }
+
     fn record(&mut self, path: &Path) -> Result<()> {
         let bytes = allocated(path)?;
         self.bytes -= self.files.insert(path.to_owned(), bytes).unwrap_or(0);
@@ -370,27 +393,14 @@ impl Store {
                 .is_symlink(),
             "プレビュー保存先にシンボリックリンクは使えません。"
         );
-        let mut paths = Vec::new();
-        for folder in ["large", "thumbnails"] {
-            files(&directory.join(folder), &mut paths)?;
-        }
-        let mut usage = Usage {
-            files: HashMap::new(),
-            bytes: 0,
-            reserved: 0,
-        };
-        for path in paths {
-            let bytes = allocated(&path)?;
-            usage.bytes += bytes;
-            usage.files.insert(path, bytes);
-        }
         let encoder_available = advanced_explorer_media::preview::avif_available();
         let working = directory.join("working");
-        if working.exists() {
-            ensure!(
-                !std::fs::symlink_metadata(&working)?.file_type().is_symlink(),
-                "作業領域にシンボリックリンクは使えません。"
-            );
+        for folder in ["large", "thumbnails", "working"] {
+            match std::fs::symlink_metadata(directory.join(folder)) {
+                Ok(meta) => ensure!(meta.is_dir(), "プレビュー保存先には通常のフォルダーが必要です。"),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(err) => return Err(err.into()),
+            }
         }
         let session = cache_lock(&directory, ".workspace.lock")?;
         let exclusive = match session.try_lock() {
@@ -408,7 +418,7 @@ impl Store {
             batch: Default::default(),
             batch_generation: Default::default(),
             batch_cancel: Default::default(),
-            usage: Mutex::new(usage),
+            usage: Mutex::default(),
             queue: Default::default(),
             workspace: Default::default(),
             shared_outputs: Default::default(),
@@ -424,7 +434,7 @@ impl Store {
         if exclusive != Some(false) {
             if db.is_file() {
                 let catalog = Catalog::open(db)?;
-                if let Err(err) = store.finish_trash_cleanup(&catalog, &working) {
+                if let Err(err) = store.finish_trash_cleanup(&catalog, &working, true) {
                     eprintln!("Pending trash preview cleanup: {err:#}");
                 }
             }
@@ -612,7 +622,24 @@ impl Store {
         *self.protected.lock().unwrap() = Some(PathBuf::from(&preview.path));
     }
 
-    fn remove(usage: &mut Usage, path: &Path) -> Result<()> {
+    fn check_cache_path(&self, path: &Path) -> Result<()> {
+        let mut current = self.directory.clone();
+        ensure!(std::fs::symlink_metadata(&current)?.is_dir(), "Invalid preview directory");
+        for component in path.strip_prefix(&self.directory)?.components() {
+            ensure!(matches!(component, std::path::Component::Normal(_)), "Invalid preview path");
+            current.push(component);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) => ensure!(if current == path { meta.is_file() } else { meta.is_dir() },
+                    "プレビュー保存先に通常ファイル以外の項目があります。"),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&self, usage: &mut Usage, path: &Path) -> Result<()> {
+        self.check_cache_path(path)?;
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -643,7 +670,7 @@ impl Store {
             }
             // Older releases publish without the lock. Leave their newest files alone.
             if std::fs::metadata(&path)?.modified()?.elapsed().unwrap_or_default().as_secs() >= 60
-                && let Err(error) = Self::remove(usage, &path)
+                && let Err(error) = self.remove(usage, &path)
             {
                 eprintln!("Could not remove unreferenced preview: {error:#}");
             }
@@ -654,6 +681,7 @@ impl Store {
     fn reserve(&self, state: &AppState, usage: &mut Usage, bytes: u64, evict: bool) -> Result<std::fs::File> {
         let limit = IMAGE_LIMIT.min(TOTAL_LIMIT.saturating_sub(database_bytes(&state.db)?));
         let lock = cache_lock(&self.directory, ".publication.lock")?;
+        usage.inventory(&self.directory)?;
         if usage.bytes + bytes > limit && usage.reserved == 0 && lock.try_lock().is_ok() {
             self.reclaim_orphans(&Catalog::open(&state.db)?, usage)?;
             lock.unlock()?;
@@ -679,7 +707,7 @@ impl Store {
                 if self.protected.lock().unwrap().as_ref() == Some(&path) {
                     continue;
                 }
-                Self::remove(usage, &path)?;
+                self.remove(usage, &path)?;
                 if usage.bytes + bytes <= limit {
                     break;
                 }
@@ -775,7 +803,7 @@ impl Store {
                 None,
             )?;
         }
-        Self::remove(
+        self.remove(
             &mut usage,
             &self.path(
                 images.disk_stamp(&record.stamp),
@@ -794,7 +822,8 @@ impl Store {
         let _workspace = self.workspace.write().unwrap();
         let mut usage = self.usage.lock().unwrap();
         Catalog::open(&state.db)?.remove_catalog_items(selection, |catalog| {
-            self.clean_removed_previews(&state.cache, catalog, &mut usage)
+            let full = !matches!(selection, advanced_explorer::removal::Removal::Photos { .. });
+            self.clean_removed_previews(&state.cache, catalog, &mut usage, full)
         })
     }
 
@@ -807,7 +836,7 @@ impl Store {
         let _workspace = self.workspace.write().unwrap();
         let catalog = Catalog::open(&state.db)?;
         let result = catalog.trash_photos(plan, recycle);
-        let cleanup = self.finish_trash_cleanup(&catalog, &state.cache);
+        let cleanup = self.finish_trash_cleanup(&catalog, &state.cache, false);
         let mut report = result?;
         if let Err(error) = cleanup {
             report.errors.push(error.to_string());
@@ -815,9 +844,9 @@ impl Store {
         Ok(report)
     }
 
-    fn finish_trash_cleanup(&self, catalog: &Catalog, cache: &Path) -> Result<()> {
+    fn finish_trash_cleanup(&self, catalog: &Catalog, cache: &Path, recovering: bool) -> Result<()> {
         catalog.finish_trash_cleanup(|catalog| {
-            self.clean_removed_previews(cache, catalog, &mut self.usage.lock().unwrap())
+            self.clean_removed_previews(cache, catalog, &mut self.usage.lock().unwrap(), recovering)
         }).map_err(|err| anyhow::anyhow!("プレビューを削除できませんでした。次回このカタログを開くときに再試行します。{err:#}"))
     }
 
@@ -844,25 +873,53 @@ impl Store {
         Ok(retained)
     }
 
+    fn removed_image_paths(&self, catalog: &Catalog) -> Result<Option<Vec<PathBuf>>> {
+        let Some(records) = catalog.removed_preview_data()? else { return Ok(None) };
+        let mut paths = Vec::new();
+        for record in records {
+            let Some(data) = record.data else { continue };
+            let Ok(images) = serde_json::from_str::<Images>(&data) else { return Ok(None) };
+            let Some(binding) = &images.binding else { return Ok(None) };
+            if images.version != VERSION || !["avif", "jpg"].contains(&images.extension.as_str())
+                || !binding.storage_stamp.starts_with(&format!("{}:", record.id)) {
+                return Ok(None);
+            }
+            for bound in [384, 1600] {
+                paths.push(self.path(&binding.storage_stamp, &images.extension, bound, &images.render_version));
+            }
+        }
+        Ok(Some(paths))
+    }
+
     fn clean_removed_previews(
         &self,
         cache: &Path,
         catalog: &Catalog,
         usage: &mut Usage,
+        full: bool,
     ) -> Result<()> {
-        ensure!(!std::fs::symlink_metadata(&self.directory)?.file_type().is_symlink(),
-            "プレビュー保存先にシンボリックリンクは使えません。");
-        let retained = self.referenced_images(catalog)?;
-        let mut paths = Vec::new();
-        for folder in ["thumbnails", "large"] {
-            files(&self.directory.join(folder), &mut paths)?;
-        }
+        ensure!(std::fs::symlink_metadata(&self.directory)?.is_dir(), "Invalid preview directory");
+        let targeted = if full { None } else { self.removed_image_paths(catalog)? };
+        let mut paths = if let Some(paths) = targeted {
+            paths
+        } else {
+            let retained = self.referenced_images(catalog)?;
+            let mut paths = Vec::new();
+            for folder in ["thumbnails", "large"] {
+                files(&self.directory.join(folder), &mut paths)?;
+            }
+            paths.retain(|path| !retained.contains(path));
+            paths
+        };
         // Shared outputs have no photo index. Private job directories and renderers may still be in use.
         paths.extend(working_files(cache)?.into_iter().filter(|path| {
             !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("renderer-"))
         }));
-        for path in paths.into_iter().filter(|path| !retained.contains(path)) {
-            Self::remove(usage, &path)?;
+        for path in &paths {
+            self.check_cache_path(path)?;
+        }
+        for path in paths {
+            self.remove(usage, &path)?;
         }
         self.early.lock().unwrap().clear();
         self.last_develop.lock().unwrap().take();
@@ -1266,13 +1323,8 @@ impl Store {
                 );
                 let mut usage = self.usage.lock().unwrap();
                 let target = self.path(images.disk_stamp(&stamp), extension, bound, &render_version);
+                self.check_cache_path(&target)?;
                 std::fs::create_dir_all(target.parent().unwrap())?;
-                ensure!(
-                    !std::fs::symlink_metadata(target.parent().unwrap())?
-                        .file_type()
-                        .is_symlink(),
-                    "プレビュー保存先にシンボリックリンクは使えません。"
-                );
                 let _publish = advanced_explorer_develop::timing::start("publish");
                 let file = temporary.path().join(format!("{bound}.{extension}"));
                 std::fs::write(&file, bytes)?;
@@ -1348,7 +1400,7 @@ impl Store {
                     || images.render_version != render_version)
             {
                 for bound in [384, 1600] {
-                    if let Err(error) = Self::remove(
+                    if let Err(error) = self.remove(
                         &mut usage,
                         &self.path(images.disk_stamp(&old.stamp), &images.extension, bound, &images.render_version),
                     ) {
@@ -1371,7 +1423,7 @@ impl Store {
                     std::fs::rename(backup, &path)?;
                     usage.record(&path)?;
                 } else {
-                    Self::remove(&mut usage, &path)?;
+                    self.remove(&mut usage, &path)?;
                 }
             }
         }
@@ -1687,6 +1739,7 @@ mod tests {
             thumbs: Arc::new(tokio::sync::Semaphore::new(3)),
             previews: Arc::new(tokio::sync::Semaphore::new(1)),
             preview_version: Arc::new(AtomicUsize::new(0)),
+            color_reader: Default::default(),
             metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             metadata_version: Arc::new(AtomicUsize::new(0)),
         };
@@ -1834,7 +1887,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_removal_cleans_orphans_and_working_files_but_keeps_other_previews() {
+    fn photo_removal_only_touches_owned_previews_and_folder_removal_picks_up_orphans() {
         let (_dir, state, root) = fixture();
         prepare_import(&state, None, |_| {}).unwrap();
         let mut catalog = Catalog::open(&state.db).unwrap();
@@ -1860,12 +1913,12 @@ mod tests {
         std::fs::rename(&root, &offline).unwrap();
         assert_eq!(state.library.remove_catalog_items(&state, &advanced_explorer::removal::Removal::Photos { ids: vec![ids[0]] }).unwrap(), 1);
         assert!(catalog.detail(ids[0]).is_err());
-        assert!(!orphan.exists() && !working.exists());
+        assert!(orphan.exists() && !working.exists());
         let mut paths = Vec::new();
         for folder in ["thumbnails", "large"] {
             files(&state.library.directory.join(folder), &mut paths).unwrap();
         }
-        assert_eq!(paths.len(), 2);
+        assert_eq!(paths.len(), 3);
         assert_eq!(std::fs::read(candidate).unwrap(), b"trial for another photo");
         state.renderer.render(&offline.join("portrait.jpg"), &offline.with_extension("png"), 384, &|| false).unwrap();
         for (path, bytes) in retained {
@@ -1882,6 +1935,50 @@ mod tests {
         }
         assert!(paths.is_empty());
         assert_eq!(state.library.usage.lock().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn deleting_one_owner_preserves_a_shared_pair_until_the_last_reference_is_removed() {
+        use advanced_explorer::removal::Removal;
+        let (_dir, state, _) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let ids = catalog.preview_items(None, 0).unwrap();
+        state.library.generate_explicit(&state, ids[0]).unwrap();
+        let record = catalog.library_preview(ids[0]).unwrap().unwrap();
+        catalog.save_library_preview(ids[1], &catalog.preview_stamp(ids[1]).unwrap(), record.data.as_deref(), None).unwrap();
+        let paths = [384, 1600].map(|bound| state.library.lookup(&catalog, ids[0], bound).unwrap().unwrap().path);
+        state.library.remove_catalog_items(&state, &Removal::Photos { ids: vec![ids[0]] }).unwrap();
+        assert!(paths.iter().all(|p| Path::new(p).is_file()));
+        state.library.remove_catalog_items(&state, &Removal::Photos { ids: vec![ids[1]] }).unwrap();
+        assert!(paths.iter().all(|p| !Path::new(p).exists()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_preview_shard_preserves_both_images_and_allows_a_clean_retry() {
+        use advanced_explorer::removal::Removal;
+        let (dir, state, _) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        state.library.generate_explicit(&state, id).unwrap();
+        let paths = [384, 1600].map(|bound| PathBuf::from(state.library.lookup(&catalog, id, bound).unwrap().unwrap().path));
+        let shard = paths[1].parent().unwrap();
+        let moved = dir.path().join("moved-shard");
+        std::fs::rename(shard, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, shard).unwrap();
+        let mut usage = Usage::default();
+        assert!(usage.inventory(&state.library.directory).is_err());
+        assert!(!usage.inventoried && usage.files.is_empty());
+        let selection = Removal::Photos { ids: vec![id] };
+        assert!(state.library.remove_catalog_items(&state, &selection).is_err());
+        assert!(paths.iter().all(|path| path.is_file()));
+        assert!(catalog.library_preview(id).unwrap().is_some());
+        std::fs::remove_file(shard).unwrap();
+        std::fs::rename(moved, shard).unwrap();
+        usage.inventory(&state.library.directory).unwrap();
+        assert!(paths.iter().all(|path| usage.files.contains_key(path)));
+        assert_eq!(state.library.remove_catalog_items(&state, &selection).unwrap(), 1);
+        assert!(paths.iter().all(|path| !path.exists()));
     }
 
     #[test]
@@ -2481,7 +2578,11 @@ mod tests {
     fn large_development_outputs_ignore_stored_preview_budget() {
         let (_dir, state, _) = fixture();
         // A full stored-preview budget must not prevent editing an already imported photo.
-        state.library.usage.lock().unwrap().bytes = IMAGE_LIMIT;
+        {
+            let mut usage = state.library.usage.lock().unwrap();
+            usage.inventory(&state.library.directory).unwrap();
+            usage.bytes = IMAGE_LIMIT;
+        }
         let base = state.cache.join("photo.develop-v6-0.tif");
         let output = state.cache.join("develop-new.png");
         state.library.with_work_space(&state, || {
@@ -2981,7 +3082,9 @@ mod tests {
             .unwrap();
         std::fs::write(&small, b"keep thumbnail").unwrap();
         state.library = Arc::new(Store::new(&state.db).unwrap());
+        assert!(!state.library.usage.lock().unwrap().inventoried);
         let report = prepare(&state, None, |_| {}).unwrap();
+        assert!(state.library.usage.lock().unwrap().inventoried);
         assert!(report.paused && report.generated == 0);
         assert!(large.exists() && small.exists());
         let id = Catalog::open(&state.db)

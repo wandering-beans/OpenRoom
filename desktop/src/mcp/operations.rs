@@ -212,31 +212,32 @@ impl Operations {
     }
     fn execute_blocking(&self, name: &str, args: Value) -> Result<Value> {
         ensure!(!self.stop.is_cancelled(), "MCP server is stopped");
+        if name == "search_photos" {
+            let input: Search = serde_json::from_value(args)?;
+            ensure!((1..=200).contains(&input.limit), "limit must be 1..200");
+            let page = self.state.with_search_catalog(&input.query, |catalog| {
+                catalog.page(&input.query, input.limit, input.cursor.as_ref())
+            })?;
+            return Ok(serde_json::to_value(page)?);
+        }
+        if name == "count_photos" {
+            let input: QueryInput = serde_json::from_value(args)?;
+            let count = self.state.with_search_catalog(&input.query, |catalog| catalog.count(&input.query))?;
+            return Ok(json!({"count":count}));
+        }
         let mut catalog = Catalog::open(&self.state.db)?;
         match name {
             "list_roots" => Ok(json!({"roots":catalog.roots()?})),
             "list_folders" => Ok(json!({"folders":catalog.folders()?})),
-            "search_photos" => {
-                let input: Search = serde_json::from_value(args)?;
-                ensure!((1..=200).contains(&input.limit), "limit must be 1..200");
-                Ok(serde_json::to_value(catalog.page(
-                    &input.query,
-                    input.limit,
-                    input.cursor.as_ref(),
-                )?)?)
-            }
-            "count_photos" => {
-                let input: QueryInput = serde_json::from_value(args)?;
-                Ok(json!({"count":catalog.count(&input.query)?}))
-            }
             "get_photo" => {
                 let input: Photo = serde_json::from_value(args)?;
                 Ok(serde_json::to_value(catalog.detail(input.id)?)?)
             }
             "get_metadata" => {
                 let input: Photo = serde_json::from_value(args)?;
-                let source = catalog.source_path(input.id)?;
-                let fields = crate::media::read_metadata(&source, &|| self.stop.is_cancelled())?;
+                let fields = catalog.photo_metadata(input.id, |source| {
+                    crate::media::read_metadata(source, &|| self.stop.is_cancelled())
+                })?;
                 Ok(json!({"id":input.id,"metadata":fields}))
             }
             "get_metadata_facets" => {
@@ -474,8 +475,8 @@ impl Operations {
                                 if cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled() {
                                     break;
                                 }
-                                let result = catalog.source_path(item.id).and_then(|source| {
-                                    crate::media::read_metadata(&source, &|| {
+                                let result = catalog.photo_metadata(item.id, |source| {
+                                    crate::media::read_metadata(source, &|| {
                                         cancel.load(Ordering::SeqCst)
                                             || operations.stop.is_cancelled()
                                     })
@@ -483,17 +484,10 @@ impl Operations {
                                 if cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled() {
                                     break;
                                 }
-                                match result {
-                                    Ok(fields) => catalog.index_metadata(&item, &fields, None)?,
-                                    Err(error) => {
-                                        let message = format!("{}: {error:#}", item.id);
-                                        catalog.index_metadata(
-                                            &item,
-                                            &Default::default(),
-                                            Some(&message),
-                                        )?;
-                                        errors.push(message);
-                                    }
+                                if let Err(error) = result {
+                                    let message = format!("{}: {error:#}", item.id);
+                                    catalog.index_metadata(&item, &Default::default(), Some(&message))?;
+                                    errors.push(message);
                                 }
                                 after = item.id;
                                 processed += 1;

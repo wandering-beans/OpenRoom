@@ -226,7 +226,10 @@ impl Catalog {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // Identify the format before any journal-mode change or migration.
         let application_id: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let (version, indexed_previews): (i64, bool) = conn.query_row(
+            "SELECT user_version, EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='foreign_preview_owner') FROM pragma_user_version",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         ensure!(
             application_id == 0 || application_id == CATALOG_APPLICATION_ID,
             "This is not an OpenRoom catalog"
@@ -336,6 +339,10 @@ PRAGMA user_version=9; COMMIT;")?;
         }
         if version < 10 {
             photo_colors::migrate(conn)?;
+        }
+        // These derived indices are additive; older v10 apps can still open this catalog.
+        if version < 10 || !indexed_previews {
+            library::migrate(conn)?;
         }
         photo_colors::register(conn)?;
         Ok(catalog)
@@ -839,7 +846,26 @@ PRAGMA user_version=9; COMMIT;")?;
             },
         )?)
     }
+    fn query_generation(&self, q: &Query) -> Result<i64> {
+        let mut sql = String::from("SELECT generation");
+        if q.photo_color.is_some() {
+            sql.push_str(" + (SELECT generation FROM color_index_state WHERE id=1)");
+        }
+        if q.metadata.values().any(|values| !values.is_empty()) {
+            sql.push_str(" + (SELECT generation FROM metadata_index_state WHERE id=1)");
+        }
+        sql.push_str(" FROM state WHERE id=1");
+        Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
+    }
     pub fn count(&self, q: &Query) -> Result<i64> {
+        // A one-off selection check must not displace the paginated color search.
+        if let Some(rgb) = q.photo_color && q.ids.is_empty() {
+            let tx = self.conn.unchecked_transaction()?;
+            photo_colors::rank(&tx, q, rgb, self.query_generation(q)?)?;
+            let count = tx.query_row("SELECT count(*) FROM temp.color_rank", [], |r| r.get(0))?;
+            tx.commit()?;
+            return Ok(count);
+        }
         let (sql, args) = filter(q)?;
         Ok(self.conn.query_row(
             &format!("SELECT count(*) FROM items WHERE {sql}"),
@@ -899,24 +925,22 @@ PRAGMA user_version=9; COMMIT;")?;
     ) -> Result<(Page, Vec<i64>)> {
         ensure!((1..=500).contains(&limit), "page size must be 1..500");
         let tx = self.conn.unchecked_transaction()?;
-        let color_score = q.photo_color.map(photo_colors::score_sql);
-        let generation_sql = if color_score.is_some() {
-            "SELECT state.generation + color_index_state.generation FROM state, color_index_state WHERE state.id=1"
+        let generation = self.query_generation(q)?;
+        if let Some(c) = cursor {
+            ensure!(c.generation == generation && c.query == *q, "stale or incompatible cursor; restart pagination");
+        }
+        let (source, col, tie, mut sql, mut args) = if let Some(rgb) = q.photo_color {
+            photo_colors::rank(&tx, q, rgb, generation)?;
+            ("temp.color_rank ranked CROSS JOIN items ON items.id=ranked.photo_id", "ranked.score", "ranked.photo_id", "1".into(), Vec::new())
         } else {
-            "SELECT generation FROM state WHERE id=1"
+            let (condition, args) = filter(q)?;
+            ("items", q.sort.column(), "id", condition, args)
         };
-        let generation: i64 = tx.query_row(generation_sql, [], |r| r.get(0))?;
-        let (mut sql, mut args) = filter(q)?;
-        let col = color_score.as_deref().unwrap_or(q.sort.column());
-        let descending = color_score.is_none() && q.descending;
+        let descending = q.photo_color.is_none() && q.descending;
         let direction = if descending { "DESC" } else { "ASC" };
         if let Some(c) = cursor {
-            ensure!(
-                c.generation == generation && c.query == *q,
-                "stale or incompatible cursor; restart pagination"
-            );
             let key = match q.sort {
-                _ if color_score.is_some() => {
+                _ if q.photo_color.is_some() => {
                     Value::Integer(c.key.as_i64().context("invalid color cursor")?)
                 }
                 Sort::Name => Value::Text(
@@ -935,7 +959,7 @@ PRAGMA user_version=9; COMMIT;")?;
                 ),
             };
             sql.push_str(&format!(
-                " AND ({col},id) {} (?,?)",
+                " AND ({col},{tie}) {} (?,?)",
                 if descending { "<" } else { ">" }
             ));
             args.push(key);
@@ -948,7 +972,7 @@ PRAGMA user_version=9; COMMIT;")?;
             ""
         };
         let statement = format!(
-            "SELECT {COLUMNS}, {col} AS sort_key{recipe} FROM items WHERE {sql} ORDER BY sort_key {direction},id {direction} LIMIT ?"
+            "SELECT {COLUMNS}, {col} AS sort_key{recipe} FROM {source} WHERE {sql} ORDER BY sort_key {direction},{tie} {direction} LIMIT ?"
         );
         let mut color_key = None;
         let mut items = Vec::new();
@@ -970,7 +994,7 @@ PRAGMA user_version=9; COMMIT;")?;
                     }
                 }
                 items.push(item);
-                if items.len() == limit && color_score.is_some() {
+                if items.len() == limit && q.photo_color.is_some() {
                     color_key = Some(row.get::<_, i64>("sort_key")?);
                 }
             }
@@ -1152,7 +1176,7 @@ fn filter(q: &Query) -> Result<(String, Vec<Value>)> {
         // Facets include unindexed or stale photos in the empty ("unknown") bucket.
         let unknown = i32::from(values.iter().any(String::is_empty));
         conditions.push(format!(
-            "coalesce((SELECT ({}) FROM photo_metadata m WHERE m.item_id=items.id AND m.source_size=items.size AND m.source_modified=items.modified),{unknown})",
+            "coalesce((SELECT ({}) FROM photo_metadata m WHERE m.item_id=items.id AND m.source_size=items.size AND m.source_modified=items.modified AND (m.source_identity IS NULL OR m.source_identity=items.identity)),{unknown})",
             clauses.join(" OR ")
         ));
     }
@@ -1213,7 +1237,9 @@ fn file_record(root: &Root, p: &Path, extension: String) -> Result<FileRecord> {
     Ok(FileRecord { path, name, extension, size, modified, identity })
 }
 
-fn file_stamp(p: &Path) -> Result<(i64, i64, String)> {
+type FileStamp = (i64, i64, String);
+
+fn file_stamp(p: &Path) -> Result<FileStamp> {
     let m = std::fs::metadata(p)?;
     let modified = unix_nanos(m.modified()?).clamp(i64::MIN.into(), i64::MAX.into()) as i64;
     #[cfg(unix)]
@@ -1363,7 +1389,7 @@ mod development_tests {
         let legacy = Connection::open(&database).unwrap();
         legacy
             .execute_batch(
-                "DROP TABLE develop_history; DROP TABLE saved_recipes; DROP TABLE photo_metadata; DROP INDEX items_flag_rating; DROP INDEX items_label; ALTER TABLE items DROP COLUMN flag; ALTER TABLE items DROP COLUMN label; PRAGMA application_id=0; PRAGMA user_version=3;",
+                "DROP TABLE develop_history; DROP TABLE saved_recipes; DROP TRIGGER invalidate_legacy_metadata; DROP TABLE photo_metadata; DROP INDEX items_flag_rating; DROP INDEX items_label; ALTER TABLE items DROP COLUMN flag; ALTER TABLE items DROP COLUMN label; PRAGMA application_id=0; PRAGMA user_version=3;",
             )
             .unwrap();
         drop(legacy);

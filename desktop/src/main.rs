@@ -59,6 +59,7 @@ struct AppState {
     thumbs: Arc<tokio::sync::Semaphore>,
     previews: Arc<tokio::sync::Semaphore>,
     preview_version: Arc<AtomicUsize>,
+    color_reader: Arc<std::sync::Mutex<Option<Catalog>>>,
     metadata_jobs: Arc<tokio::sync::Semaphore>,
     metadata_version: Arc<AtomicUsize>,
 }
@@ -86,8 +87,8 @@ async fn search(
     query: Query,
     cursor: Option<Cursor>,
 ) -> Reply<library::LibraryPage> {
-    let db = state.db.clone();
-    work(move || library::photo_page(&Catalog::open(db)?, &query, cursor.as_ref())).await
+    let state = (*state).clone();
+    work(move || state.with_search_catalog(&query, |catalog| library::photo_page(catalog, &query, cursor.as_ref()))).await
 }
 #[tauri::command]
 async fn index_photo_colors(
@@ -100,8 +101,8 @@ async fn index_photo_colors(
 }
 #[tauri::command]
 async fn count(state: State<'_, AppState>, query: Query) -> Reply<i64> {
-    let db = state.db.clone();
-    work(move || Catalog::open(db)?.count(&query)).await
+    let state = (*state).clone();
+    work(move || state.with_search_catalog(&query, |catalog| catalog.count(&query))).await
 }
 #[tauri::command]
 async fn detail(state: State<'_, AppState>, id: i64) -> Reply<Detail> {
@@ -170,23 +171,6 @@ async fn photo_metadata(
 ) -> Reply<advanced_explorer_media::metadata::PhotoMetadata> {
     let version = state.metadata_version.fetch_add(1, Ordering::SeqCst) + 1;
     let generation = state.metadata_version.clone();
-    let (db, cache, renderer) = (
-        state.db.clone(),
-        state.cache.clone(),
-        state.renderer.clone(),
-    );
-    let request = work(move || prepare_render(db, cache, renderer, id, 384)).await?;
-    let metadata_path = request.metadata.with_extension("photo.json");
-    let path = metadata_path.clone();
-    if let Some(value) = work(move || {
-        Ok(std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok()))
-    })
-    .await?
-    {
-        return Ok(value);
-    }
     let _permit = state
         .metadata_jobs
         .clone()
@@ -197,10 +181,7 @@ async fn photo_metadata(
     work(move || {
         let cancelled = || generation.load(Ordering::SeqCst) != version;
         anyhow::ensure!(!cancelled(), "選択対象が変更されました。");
-        Catalog::open(db)?.detail(id)?;
-        let result = media::read_metadata(&request.source, &cancelled)?;
-        std::fs::write(metadata_path, serde_json::to_vec(&result)?)?;
-        Ok(result)
+        Catalog::open(db)?.photo_metadata(id, |source| media::read_metadata(source, &cancelled))
     })
     .await
 }
@@ -302,6 +283,7 @@ fn source(catalog: &Catalog, id: i64) -> anyhow::Result<PathBuf> {
 struct RenderRequest {
     source: PathBuf,
     image: PathBuf,
+    #[cfg(test)]
     metadata: PathBuf,
     #[cfg(test)]
     size: u32,
@@ -335,6 +317,7 @@ fn prepare_render(
     Ok(RenderRequest {
         source: path,
         image: cache.join(format!("{key}.png")),
+        #[cfg(test)]
         metadata: cache.join(format!("{key}.json")),
         #[cfg(test)]
         size,
@@ -595,6 +578,7 @@ fn initialize_workspace(app: &tauri::AppHandle, data: PathBuf) -> anyhow::Result
         thumbs: Arc::new(tokio::sync::Semaphore::new(3)),
         previews: Arc::new(tokio::sync::Semaphore::new(1)),
         preview_version: Arc::new(AtomicUsize::new(0)),
+        color_reader: Default::default(),
         metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
         metadata_version: Arc::new(AtomicUsize::new(0)),
     });
@@ -1038,6 +1022,7 @@ mod display_regressions {
             thumbs: Arc::new(tokio::sync::Semaphore::new(0)),
             previews: Arc::new(tokio::sync::Semaphore::new(1)),
             preview_version: Arc::new(AtomicUsize::new(0)),
+            color_reader: Default::default(),
             metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             metadata_version: Arc::new(AtomicUsize::new(0)),
         });

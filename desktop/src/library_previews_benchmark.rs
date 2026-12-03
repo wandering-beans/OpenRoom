@@ -22,6 +22,7 @@ fn state(directory: &Path) -> AppState {
         thumbs: Arc::new(tokio::sync::Semaphore::new(3)),
         previews: Arc::new(tokio::sync::Semaphore::new(1)),
         preview_version: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        color_reader: Default::default(),
         metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
         metadata_version: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     }
@@ -34,12 +35,15 @@ fn reopen_completed_catalog_without_rendering_or_cache_growth() {
     let original = PathBuf::from(std::env::var_os("AE_BENCH_DB").unwrap());
     copy(&original, &dir.path().join("catalog.db")).unwrap();
     let snapshot = |store: &Store| {
-        let mut files = std::collections::BTreeMap::new();
-        for path in store.usage.lock().unwrap().files.keys() {
-            let data = std::fs::read(path).unwrap();
-            files.insert(path.clone(), (data.len(), crc32fast::hash(&data)));
+        assert!(!store.usage.lock().unwrap().inventoried, "viewing stored images triggered a quota inventory");
+        let mut paths = Vec::new();
+        for folder in ["large", "thumbnails"] {
+            files(&store.directory.join(folder), &mut paths).unwrap();
         }
-        files
+        paths.into_iter().map(|path| {
+            let data = std::fs::read(&path).unwrap();
+            (path, (data.len(), crc32fast::hash(&data)))
+        }).collect::<std::collections::BTreeMap<_, _>>()
     };
     let before = snapshot(&state(dir.path()).library);
     assert!(!before.is_empty());
@@ -70,6 +74,38 @@ fn reopen_completed_catalog_without_rendering_or_cache_growth() {
         let bytes: usize = before.values().map(|(bytes, _)| *bytes).sum();
         println!("Reopen {run}: {viewed} photos, {} files, {bytes} bytes, zero renders", before.len());
     }
+}
+
+#[test]
+#[ignore = "measures a disposable copy of an AE_BENCH_DB catalog with complete preview pairs"]
+fn remove_individual_photos_without_inventorying_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = PathBuf::from(std::env::var_os("AE_BENCH_DB").unwrap());
+    copy(&original, &dir.path().join("catalog.db")).unwrap();
+    let state = state(dir.path());
+    let catalog = Catalog::open(&state.db).unwrap();
+    let ids = catalog.preview_items(None, 0).unwrap();
+    assert!(ids.len() > 6);
+    let pair = |id| {
+        let record = catalog.library_preview(id).unwrap().unwrap();
+        let images: Images = serde_json::from_str(record.data.as_deref().unwrap()).unwrap();
+        [384, 1600].map(|bound| state.library.path(images.disk_stamp(&record.stamp), &images.extension, bound, &images.render_version))
+    };
+    let retained = pair(ids[6]);
+    for &id in &ids[..6] {
+        let paths = pair(id);
+        assert!(paths.iter().all(|p| p.is_file()));
+        let started = Instant::now();
+        let selection = advanced_explorer::removal::Removal::Photos { ids: vec![id] };
+        assert_eq!(state.library.remove_catalog_items(&state, &selection).unwrap(), 1);
+        println!("remove {id}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.);
+        assert!(paths.iter().all(|p| !p.exists()) && retained.iter().all(|p| p.is_file()));
+        assert!(!state.library.usage.lock().unwrap().inventoried);
+    }
+    let mut usage = state.library.usage.lock().unwrap();
+    let started = Instant::now();
+    usage.inventory(&state.library.directory).unwrap();
+    println!("first quota inventory: {} files, {:.2} ms", usage.files.len(), started.elapsed().as_secs_f64() * 1000.);
 }
 
 #[test]

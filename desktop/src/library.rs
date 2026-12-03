@@ -15,6 +15,20 @@ pub struct LibraryPage {
     adjusted_ids: Vec<i64>,
 }
 
+impl AppState {
+    // The one active color ranking is private to this catalog's SQLite connection.
+    pub(crate) fn with_search_catalog<T>(&self, query: &Query, read: impl FnOnce(&Catalog) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        if query.photo_color.is_none() {
+            return read(&Catalog::open(&self.db)?);
+        }
+        let mut reader = self.color_reader.lock().unwrap();
+        if reader.is_none() {
+            *reader = Some(Catalog::open(&self.db)?);
+        }
+        read(reader.as_ref().unwrap())
+    }
+}
+
 pub fn photo_page(
     catalog: &Catalog,
     query: &Query,
@@ -187,20 +201,15 @@ pub async fn index_metadata_batch(
             if cancelled.load(Ordering::SeqCst) {
                 break;
             }
-            let result =
-                (|| -> anyhow::Result<advanced_explorer_media::metadata::PhotoMetadata> {
-                    let source = catalog.source_path(item.id)?;
-                    media::read_metadata(&source, &|| cancelled.load(Ordering::SeqCst))
-                })();
+            let result = catalog.photo_metadata(item.id, |source| {
+                media::read_metadata(source, &|| cancelled.load(Ordering::SeqCst))
+            });
             if cancelled.load(Ordering::SeqCst) {
                 break;
             }
-            match result {
-                Ok(fields) => catalog.index_metadata(&item, &fields, None)?,
-                Err(error) => {
-                    failed += 1;
-                    catalog.index_metadata(&item, &Default::default(), Some(&error.to_string()))?;
-                }
+            if let Err(error) = result {
+                failed += 1;
+                catalog.index_metadata(&item, &Default::default(), Some(&error.to_string()))?;
             }
             after = item.id;
             processed += 1;

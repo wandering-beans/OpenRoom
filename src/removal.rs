@@ -26,6 +26,12 @@ pub struct TrashReport {
     pub errors: Vec<String>,
 }
 
+fn remember_preview(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    tx.prepare_cached("INSERT INTO removed_previews(item_id,data)
+        SELECT i.id,p.data FROM items i LEFT JOIN library_previews p ON p.item_id=i.id WHERE i.id=?")?.execute([id])?;
+    Ok(())
+}
+
 pub(super) fn remove_root(tx: &Transaction<'_>, id: i64) -> Result<usize> {
     let count = tx.execute("DELETE FROM items WHERE root_id=?", [id])?;
     ensure!(
@@ -152,9 +158,6 @@ impl Catalog {
         mut recycle: impl FnMut(&Path) -> Result<()>,
     ) -> Result<TrashReport> {
         use anyhow::Context;
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS pending_trash_cleanup(id INTEGER PRIMARY KEY CHECK(id=1))",
-        )?;
         let mut report = TrashReport::default();
         for &id in &plan.ids {
             // Commit each successful move before starting another irreversible catalog change.
@@ -175,13 +178,12 @@ impl Catalog {
                     continue;
                 }
             };
+            remember_preview(&tx, id)?;
             ensure!(
                 tx.execute("DELETE FROM items WHERE id=?", [id])? == 1,
                 "Photo not found"
             );
             tx.execute("UPDATE state SET generation=generation+1", [])?;
-            // Commit the cleanup request with the row deletion so an interrupted sweep is retried.
-            tx.execute("INSERT OR IGNORE INTO pending_trash_cleanup VALUES(1)", [])?;
             let moved = recycle(&path).and_then(|()| {
                 ensure!(!path.try_exists()?, "The original is still on disk");
                 Ok(())
@@ -201,15 +203,12 @@ impl Catalog {
     }
 
     pub fn finish_trash_cleanup(&self, cleanup: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
-        let exists: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pending_trash_cleanup')",
-            [],
-            |r| r.get(0),
-        )?;
-        if exists {
+        const PENDING: &str = "SELECT EXISTS(SELECT 1 FROM removed_previews) OR EXISTS(SELECT 1 FROM pending_trash_cleanup)";
+        if self.conn.query_row(PENDING, [], |r| r.get::<_, bool>(0))? {
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-            if tx.execute("DELETE FROM pending_trash_cleanup WHERE id=1", [])? != 0 {
+            if tx.query_row(PENDING, [], |r| r.get::<_, bool>(0))? {
                 cleanup(self)?;
+                tx.execute_batch("DELETE FROM removed_previews; DELETE FROM pending_trash_cleanup;")?;
             }
             tx.commit()?;
         }
@@ -243,6 +242,7 @@ impl Catalog {
                     .copied()
                     .collect::<std::collections::HashSet<_>>();
                 for id in &ids {
+                    remember_preview(&tx, *id)?;
                     ensure!(
                         tx.execute("DELETE FROM items WHERE id=?", [id])? == 1,
                         "Photo not found"
@@ -275,6 +275,7 @@ impl Catalog {
         };
         // A failed cache cleanup must not discard edits or history.
         cleanup(self)?;
+        tx.execute_batch("DELETE FROM removed_previews; DELETE FROM pending_trash_cleanup;")?;
         tx.execute("UPDATE state SET generation=generation+1", [])?;
         tx.commit()?;
         Ok(count)
@@ -286,6 +287,22 @@ mod tests {
     use super::*;
     use crate::{Annotation, Query, library::MetadataCandidate};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn legacy_trash_marker_retries_full_cleanup_until_it_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open(dir.path().join("catalog.db")).unwrap();
+        catalog.conn.execute("INSERT INTO pending_trash_cleanup VALUES(1)", []).unwrap();
+        assert!(catalog.finish_trash_cleanup(|_| anyhow::bail!("interrupted")).is_err());
+        let mut ran = false;
+        catalog.finish_trash_cleanup(|c| {
+            assert!(c.removed_preview_data()?.is_none());
+            ran = true;
+            Ok(())
+        }).unwrap();
+        assert!(ran);
+        catalog.finish_trash_cleanup(|_| panic!("repeated completed cleanup")).unwrap();
+    }
 
     #[test]
     fn disk_removal_targets_only_registered_unchanged_files_in_the_selected_subtree() {
@@ -441,6 +458,7 @@ mod tests {
                         id: item.id,
                         size: item.size,
                         modified: item.modified,
+                        identity: crate::file_stamp(&catalog.source_path(item.id).unwrap()).unwrap().2,
                     },
                     &Default::default(),
                     None,

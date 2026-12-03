@@ -1,9 +1,44 @@
 //! Catalog indices for Lightroom-style attribute and metadata filtering.
 use crate::{Catalog, Query, filter};
 use anyhow::{Result, ensure};
-use rusqlite::{params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
+
+pub(crate) fn migrate(conn: &Connection) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('photo_metadata') WHERE name='source_identity')", [], |r| r.get::<_, bool>(0))? {
+        tx.execute_batch("ALTER TABLE photo_metadata ADD COLUMN source_identity TEXT")?;
+    }
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS metadata_index_state(id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL);
+        INSERT OR IGNORE INTO metadata_index_state VALUES(1,0);
+        CREATE TRIGGER IF NOT EXISTS invalidate_legacy_metadata AFTER UPDATE OF identity ON items WHEN OLD.identity!=NEW.identity BEGIN
+            DELETE FROM photo_metadata WHERE item_id=NEW.id AND source_identity IS NOT NEW.identity;
+        END;
+        CREATE TRIGGER IF NOT EXISTS metadata_index_insert AFTER INSERT ON photo_metadata BEGIN
+            UPDATE metadata_index_state SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS metadata_index_update AFTER UPDATE ON photo_metadata
+            WHEN (OLD.fields,OLD.error,OLD.source_size,OLD.source_modified,OLD.source_identity) IS NOT
+                 (NEW.fields,NEW.error,NEW.source_size,NEW.source_modified,NEW.source_identity) BEGIN
+            UPDATE metadata_index_state SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS metadata_index_delete AFTER DELETE ON photo_metadata BEGIN
+            UPDATE metadata_index_state SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS color_index_insert AFTER INSERT ON library_previews WHEN NEW.palette IS NOT NULL BEGIN
+            UPDATE color_index_state SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS color_index_delete AFTER DELETE ON library_previews WHEN OLD.palette IS NOT NULL BEGIN
+            UPDATE color_index_state SET generation=generation+1 WHERE id=1;
+        END;
+        CREATE TABLE IF NOT EXISTS removed_previews(item_id INTEGER PRIMARY KEY, data TEXT);
+        CREATE TABLE IF NOT EXISTS pending_trash_cleanup(id INTEGER PRIMARY KEY CHECK(id=1));")?;
+    tx.execute_batch(&format!("CREATE INDEX IF NOT EXISTS foreign_preview_owner ON library_previews(item_id)
+        WHERE {}", crate::previews::FOREIGN_PREVIEW_OWNER))?;
+    tx.commit()?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Facet {
@@ -15,6 +50,7 @@ pub struct MetadataCandidate {
     pub id: i64,
     pub size: i64,
     pub modified: i64,
+    pub identity: String,
 }
 impl Catalog {
     pub fn set_attributes(
@@ -64,8 +100,28 @@ impl Catalog {
         };
         let (condition, mut args) = filter(&scope)?;
         args.push(after.into());
-        Ok(self.conn.prepare(&format!("SELECT id,size,modified FROM items WHERE {condition} AND id>? AND NOT EXISTS(SELECT 1 FROM photo_metadata m WHERE m.item_id=items.id AND m.source_size=items.size AND m.source_modified=items.modified AND m.error IS NULL) ORDER BY id LIMIT {limit}"))?
-            .query_map(params_from_iter(args), |r| Ok(MetadataCandidate{id:r.get(0)?,size:r.get(1)?,modified:r.get(2)?}))?.collect::<rusqlite::Result<_>>()?)
+        Ok(self.conn.prepare(&format!("SELECT id,size,modified,identity FROM items WHERE {condition} AND id>? AND NOT EXISTS(SELECT 1 FROM photo_metadata m WHERE m.item_id=items.id AND m.source_size=items.size AND m.source_modified=items.modified AND m.source_identity=items.identity AND m.error IS NULL) ORDER BY id LIMIT {limit}"))?
+            .query_map(params_from_iter(args), |r| Ok(MetadataCandidate{id:r.get(0)?,size:r.get(1)?,modified:r.get(2)?,identity:r.get(3)?}))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Reuse only metadata bound to the original currently at the registered location.
+    pub fn photo_metadata(&self, id: i64, read: impl FnOnce(&Path) -> Result<BTreeMap<String, String>>) -> Result<BTreeMap<String, String>> {
+        let (path, stamp, _) = self.current_source(id)?;
+        let (size, modified, identity) = &stamp;
+        // Some network volumes expose only a path or an empty file identifier.
+        if !identity.starts_with("path:") && identity.split(':').nth(1) != Some("0")
+            && let Some(json) = self.conn.query_row(
+            "SELECT fields FROM photo_metadata WHERE item_id=? AND source_size=? AND source_modified=? AND source_identity=? AND error IS NULL",
+            params![id, size, modified, identity], |row| row.get::<_, String>(0),
+        ).optional()? && let Ok(fields) = serde_json::from_str(&json) {
+            return Ok(fields);
+        }
+        let fields = read(&path)?;
+        ensure!(self.source_path(id)? == path && crate::file_stamp(&path)? == stamp,
+            "撮影情報の読み込み中に原本が変更されました。");
+        let (size, modified, identity) = stamp;
+        self.index_metadata(&MetadataCandidate { id, size, modified, identity }, &fields, None)?;
+        Ok(fields)
     }
     pub fn index_metadata(
         &self,
@@ -79,8 +135,12 @@ impl Catalog {
             .take(10)
             .collect::<String>()
             .replace(':', "-");
-        self.conn.execute("INSERT INTO photo_metadata(item_id,source_size,source_modified,date,camera,lens,iso,aperture,focal,fields,error) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET source_size=excluded.source_size,source_modified=excluded.source_modified,date=excluded.date,camera=excluded.camera,lens=excluded.lens,iso=excluded.iso,aperture=excluded.aperture,focal=excluded.focal,fields=excluded.fields,error=excluded.error",
-            params![item.id,item.size,item.modified,date,field("カメラ"),field("レンズ"),field("ISO"),field("絞り"),field("焦点距離"),serde_json::to_string(fields)?,error])?;
+        self.conn.execute("INSERT INTO photo_metadata(item_id,source_size,source_modified,source_identity,date,camera,lens,iso,aperture,focal,fields,error)
+            SELECT id,size,modified,identity,?5,?6,?7,?8,?9,?10,?11,?12 FROM items WHERE id=?1 AND size=?2 AND modified=?3 AND identity=?4 AND missing=0
+            ON CONFLICT(item_id) DO UPDATE SET source_size=excluded.source_size,source_modified=excluded.source_modified,source_identity=excluded.source_identity,
+                date=excluded.date,camera=excluded.camera,lens=excluded.lens,iso=excluded.iso,aperture=excluded.aperture,focal=excluded.focal,fields=excluded.fields,error=excluded.error
+            WHERE excluded.error IS NULL OR photo_metadata.error IS NOT NULL OR (source_size,source_modified,source_identity) IS NOT (excluded.source_size,excluded.source_modified,excluded.source_identity)",
+            params![item.id,item.size,item.modified,item.identity,date,field("カメラ"),field("レンズ"),field("ISO"),field("絞り"),field("焦点距離"),serde_json::to_string(fields)?,error])?;
         Ok(())
     }
     pub fn metadata_facets(&self, query: &Query, field: &str) -> Result<Vec<Facet>> {
@@ -111,7 +171,7 @@ impl Catalog {
             field.to_string()
         } else {
             format!(
-                "coalesce((SELECT {field} FROM photo_metadata m WHERE m.item_id=items.id AND m.source_size=items.size AND m.source_modified=items.modified),'')"
+                "coalesce((SELECT {field} FROM photo_metadata m WHERE m.item_id=items.id AND m.source_size=items.size AND m.source_modified=items.modified AND (m.source_identity IS NULL OR m.source_identity=items.identity)),'')"
             )
         };
         Ok(self.conn.prepare(&format!("SELECT {expression} AS value,count(*) FROM items WHERE {condition} GROUP BY value ORDER BY value"))?
@@ -122,6 +182,33 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metadata_reopens_without_reading_raw_and_rechecks_legacy_or_replaced_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("catalog.db");
+        let path = dir.path().join("photo.jpg");
+        std::fs::write(&path, b"old").unwrap();
+        let mut catalog = Catalog::open(&db).unwrap();
+        catalog.add_root(dir.path()).unwrap();
+        catalog.scan(&std::sync::atomic::AtomicBool::new(false), |_| {}).unwrap();
+        let id = catalog.metadata_candidates(&Query::default(), 1).unwrap()[0].id;
+        let read = |p: &Path| Ok(BTreeMap::from([("カメラ".into(), std::fs::read_to_string(p)?)]));
+        assert_eq!(catalog.photo_metadata(id, read).unwrap()["カメラ"], "old");
+        drop(catalog);
+        let catalog = Catalog::open(&db).unwrap();
+        let cached = || catalog.photo_metadata(id, |_| panic!("reopened the RAW metadata worker")).unwrap();
+        assert_eq!(cached()["カメラ"], "old");
+        catalog.conn.execute("UPDATE photo_metadata SET source_identity=NULL, fields='{}'", []).unwrap();
+        assert_eq!(catalog.photo_metadata(id, read).unwrap()["カメラ"], "old");
+        assert_eq!(cached()["カメラ"], "old");
+        let time = path.metadata().unwrap().modified().unwrap();
+        std::fs::rename(&path, dir.path().join("old-file")).unwrap();
+        std::fs::write(&path, b"new").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        assert_eq!(catalog.photo_metadata(id, read).unwrap()["カメラ"], "new");
+        assert_eq!(cached()["カメラ"], "new");
+    }
+
     #[test]
     fn metadata_index_scopes_sources_without_excluding_unindexed_photos() {
         let dir = tempfile::tempdir().unwrap();

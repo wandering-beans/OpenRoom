@@ -1480,6 +1480,7 @@ mod tests {
             thumbs: Arc::new(tokio::sync::Semaphore::new(1)),
             previews: Arc::new(tokio::sync::Semaphore::new(1)),
             preview_version: Arc::new(AtomicUsize::new(0)),
+            color_reader: Default::default(),
             metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             metadata_version: Arc::new(AtomicUsize::new(0)),
         });
