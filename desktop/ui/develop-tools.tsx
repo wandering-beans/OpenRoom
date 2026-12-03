@@ -79,13 +79,15 @@ export function createDevelopTools({
   const maskPalette = $<HTMLFieldSetElement>('mask-palette');
   const layersView = createView($('mask-layers'));
   const toolbar = $('develop-toolstrip');
-  createView(toolbar).render((['', 'crop', 'brush'] as const).map((tool, index) => <button key={tool} data-tool={tool} title={[t('補正'), t('切り抜きと角度補正'), t('マスク')][index]} aria-label={[t('補正'), t('切り抜きと角度補正'), t('マスク')][index]} onClick={() => {
+  createView(toolbar).render((['', 'crop', 'brush'] as const).map((tool, index) => <button key={tool} data-tool={tool} aria-pressed={tool === ''} title={[t('補正'), t('切り抜きと角度補正'), t('マスク')][index]} aria-label={[t('補正'), t('切り抜きと角度補正'), t('マスク')][index]} onClick={() => {
     const selected = get().settings?.masks[maskIndex]?.shapes[partIndex];
     setMode(tool === 'brush' && selected && ['linear','radial'].includes(selected.kind) ? selected.kind : tool);
     if (tool === 'brush') $('develop-panel').querySelector('.develop-scroll')!.scrollTop = 0;
     else if (tool) sections[0].scrollIntoView({block:'nearest'});
   }}><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
-    {tool === '' ? <><path d="M3 6h18M3 12h18M3 18h18" /><circle cx="8" cy="6" r="2" /><circle cx="16" cy="12" r="2" /><circle cx="9" cy="18" r="2" /></> : tool === 'crop' ? <path d="M7 3v14h14M3 7h14v14M4 20 20 4" /> : <><circle cx="12" cy="12" r="8" strokeDasharray="2 2" /><circle cx="12" cy="12" r="5" opacity=".4" /></>}
+    {tool === '' ? <><path d="M2 5h4m4 0h12M2 12h12m4 0h4M2 19h6m4 0h10" /><circle cx="8" cy="5" r="2" /><circle cx="16" cy="12" r="2" /><circle cx="10" cy="19" r="2" /></>
+      : tool === 'crop' ? <><path d="M6 2v16h16M2 6h16v16" /><path d="m9 15 13-13" opacity=".65" /></>
+      : <><circle cx="12" cy="12" r="9.5" strokeDasharray="1.3 2.6" /><circle cx="12" cy="12" r="6.4" /><path d="m6.5 15 8.5-8.5m-5 11 7.5-7.5" opacity=".65" /></>}
   </svg></button>));
   const groups: Record<string, SettingKey[]> = {
     basic: [

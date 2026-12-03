@@ -70,5 +70,30 @@ module.exports = async function testSelectAll(page, url) {
   await page.keyboard.press('Meta+a');
   await page.waitForFunction(() => document.querySelector('#selection-count').textContent.includes('800枚選択'));
   assert.equal(await page.locator('#roots .folder-row.active').count(), 1, 'Develop selects photos even when a folder was the last library target');
+
+  await page.fill('#folder-search', '選定');
+  const childFolder = '[data-folder="20261019撮影/選定"] > .folder-label';
+  assert.equal(await page.locator(childFolder).isVisible(), true);
+  assert.equal(await page.locator(otherFolder).count(), 0);
+  await page.locator(childFolder).click({button:'right'});
+  assert.equal(await page.locator('#catalog-relink').isVisible(), true);
+  await page.keyboard.press('Escape');
+  await choose(childFolder, '400');
+  await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-1-'));
+  await page.fill('#folder-search', '');
+  await page.evaluate(() => { window.failDevelopSave = true; });
+  await page.fill('#develop-exposure-value', '0.5');
+  await page.click(otherFolder);
+  await page.waitForFunction(() => document.querySelector('[data-folder="20261019撮影/選定"] .folder-label').getAttribute('aria-pressed') === 'true'
+    && calls.some(c => c.command === 'save_develop' && c.args.settings.exposure === .5));
+  assert.equal(await page.textContent('#view-title'), 'photo-0000.jpg', 'a failed save must keep the edited photo open');
+  await page.evaluate(() => { window.failDevelopSave = false; });
+  await choose(otherFolder, '800');
+  await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-1201-'));
+  assert.equal(await page.evaluate(async () => (await __TAURI__.core.invoke('get_develop', {id:1})).settings.exposure), .5);
+  await page.keyboard.press('Meta+a');
+  await page.waitForFunction(() => document.querySelector('#title').textContent === 'すべてのフォルダー'
+    && document.querySelector('#result-count').textContent === '2,000枚の写真');
+  assert.equal(await page.locator('#roots .folder-row:not(.active)').count(), 0);
   console.log('Select all: folder/photo scope, all pages, stale cursor, export count, input/modal guards, failure and navigation cancellation passed.');
 };

@@ -697,6 +697,7 @@ export const english = {
   "輝度ノイズ低減": "Luminance Noise Reduction",
   "輝度域マスク": "Luminance Range Mask",
   "AIノイズ除去": "AI Denoise",
+  "AIノイズ除去…": "AI Denoise…",
   "等倍比較": "Compare at 100%",
   "処理前（現在の現像設定）": "Before (current settings)",
   "AIノイズ除去後": "After AI denoise",
