@@ -4,7 +4,7 @@
 
 Mac版では、`AppIcon.icon`からXcodeの`actool`でコンパイルした`Assets.car`も同梱します。`CFBundleIconName`を`AppIcon`に設定し、macOS 27で従来形式のアイコンに付いていた白い外枠を解消しています。`icon.icns`は従来のmacOS向けに残します。
 
-`AppIcon.icon/Assets/OpenRoom.png`は`icon.png`と同じ画像です。パッケージ側で不透明な黒背景を指定し、反射、影、透過の装飾を無効にしています。文字と分光の画像自体は変更していません。
+`AppIcon.icon/Assets/OpenRoom.png`は、31Aの「OR」を黒背景に載せたMac用の素材です。Icon Composer側では反射、影、透過の装飾を無効にしています。
 
 ## 再生成
 

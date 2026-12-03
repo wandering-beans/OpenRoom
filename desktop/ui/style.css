@@ -16,13 +16,12 @@ body { margin: 0; height: 100vh; display: flex; flex-direction: column; overflow
 #app-shell { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .startup-screen { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; background: #000; color: #fafafa; }
 .startup-identity { display: flex; flex-direction: column; align-items: center; padding-bottom: 4vh; }
-.startup-identity img { width: clamp(144px, 30vmin, 280px); height: auto; }
-.startup-identity h1 { margin: 18px 0 0; font-size: clamp(30px, 4.6vmin, 46px); font-weight: 500; line-height: 1.1; letter-spacing: -.04em; }
-.startup-identity p { margin: 16px 0 0; color: #b2b5bc; font-size: 12px; letter-spacing: .13em; }
+.startup-identity h1 { margin: 0; }
+.startup-identity img { display: block; width: min(85vw, 440px); height: auto; }
 .startup-status { position: absolute; bottom: 9%; text-align: center; color: #b2b5bc; font-size: 12px; }
 .startup-screen:has(#catalog-setup:not([hidden])) { display: flex; flex-direction: column; justify-content: center; gap: 24px; padding: 24px; overflow: auto; }
 .startup-screen:has(#catalog-setup:not([hidden])) .startup-identity { padding-bottom: 0; }
-.startup-screen:has(#catalog-setup:not([hidden])) .startup-identity img { width: 128px; }
+.startup-screen:has(#catalog-setup:not([hidden])) .startup-identity img { width: min(85vw, 300px); }
 .catalog-setup { text-align: center; max-width: 90%; }
 .catalog-setup h2 { font-size: 18px; }
 .catalog-setup button { margin: 4px; padding: 8px 16px; }
