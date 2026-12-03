@@ -37,7 +37,7 @@ fn concurrent_then_relink(sample: Option<PathBuf>) {
     state.library.set_avif_supported(false);
     let gate = Barrier::new(3);
     std::thread::scope(|scope| {
-        for priority in 0..3 {
+        for priority in [PreviewPriority::Import, PreviewPriority::Background, PreviewPriority::Interactive(None)] {
             let gate = &gate;
             let state = &state;
             scope.spawn(move || {

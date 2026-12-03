@@ -9,12 +9,36 @@ import type { Settings, SettingsPatch, SettingKey, Mask, Shape, Point, Crop, Edi
 interface ToolOptions { invoke: Invoke; get(): { settings: Settings | null; defaults: Settings | null }; edit: Edit; interact(change: (settings: Settings) => void): void; finishGesture(): void; refresh(): void; error: ErrorHandler; selectedIds(): number[]; selectionChanged(): void; save(): Promise<boolean>; busy(value?: boolean): boolean; rendering(): boolean; status(text: string): void; saved(id: number): void }
 import { gradientHandles, editGradient, type GradientHandle } from './gradient-geometry';
 interface GradientEdit { original: Shape; index: number; handle: GradientHandle }
-interface Drag { gradient?: GradientEdit; start: Point; end: Point; original?: Crop; crop?: Crop; anchor?: Point; direction?: Point; ratio?: number; handle?: string; shape?: Shape; pan?: { bounds: DOMRect; offset: Point } }
+interface Drag { overlay?: ReturnType<typeof liveBrush>; gradient?: GradientEdit; start: Point; end: Point; original?: Crop; crop?: Crop; anchor?: Point; direction?: Point; ratio?: number; handle?: string; shape?: Shape; pan?: { bounds: DOMRect; offset: Point } }
 import { element as $, context2d } from './dom';
 import { t } from './i18n';
 import { estimateStraighteningAngle } from "./straighten";
-import { maskCoverage } from "./mask-preview";
+import { brushOverlay, maskCoverage } from "./mask-preview";
 // Interaction tools share the same recipe edits and undo/save path as the sliders.
+
+function liveBrush(mask: Mask | undefined, stroke: Shape, width: number, height: number) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = context2d(canvas);
+  const image = context.createImageData(width, height);
+  let left = width, top = height, right = 0, bottom = 0;
+  const append = brushOverlay(mask, stroke, width, height, (slot, coverage) => {
+    const x = slot % width, y = Math.floor(slot / width);
+    left = Math.min(left, x); top = Math.min(top, y);
+    right = Math.max(right, x + 1); bottom = Math.max(bottom, y + 1);
+    const i = slot * 4;
+    image.data[i] = 255;
+    image.data[i + 1] = 65;
+    image.data[i + 2] = 40;
+    image.data[i + 3] = Math.round(Math.round(coverage * 255) * .45);
+  });
+  return {mask, canvas, draw: append && (() => {
+    append();
+    if (right > left) context.putImageData(image, 0, 0, left, top, right - left, bottom - top);
+    left = width; top = height; right = 0; bottom = 0;
+  })};
+}
 
 const copy = <T,>(value: T) => structuredClone(value);
 const clamp = (value: number) => Math.max(0, Math.min(1, value));
@@ -297,9 +321,22 @@ export function createDevelopTools({
       }
       if (masking && $('mask-overlay').checked && shapes.length) {
         const scale = Math.min(1, 320 / Math.max(rect.width, rect.height));
-        const preview = maskImage({shapes, invert: mask?.invert ?? false},
-          Math.max(1, Math.round(rect.width * scale)), Math.max(1, Math.round(rect.height * scale)), true);
-        if (preview) shape('image', { 'data-mask-overlay': '', href: preview, x: 0, y: 0, width: 1, height: 1, preserveAspectRatio: 'none', 'pointer-events': 'none' });
+        const w = Math.max(1, Math.round(rect.width * scale)), h = Math.max(1, Math.round(rect.height * scale));
+        if (drag?.shape?.kind === 'brush') {
+          let live = drag.overlay;
+          if (!live || live.mask !== mask || live.canvas.width !== w || live.canvas.height !== h)
+            drag.overlay = live = liveBrush(mask, drag.shape, w, h);
+          if (live.draw) {
+            live.draw();
+            const canvas = live.canvas;
+            overlay.push(<foreignObject key="live-brush" data-mask-overlay="" width={w} height={h}
+              transform={`scale(${1 / w} ${1 / h})`} pointerEvents="none"
+              ref={node => { if (node && canvas.parentNode !== node) node.replaceChildren(canvas); }} />);
+          }
+        } else {
+          const preview = maskImage({shapes, invert: mask?.invert ?? false}, w, h, true);
+          if (preview) shape('image', { 'data-mask-overlay': '', href: preview, x: 0, y: 0, width: 1, height: 1, preserveAspectRatio: 'none', 'pointer-events': 'none' });
+        }
       }
       for (const s of shapes) {
         if (masking && !$('mask-overlay').checked && !drag) continue;

@@ -88,6 +88,7 @@ pub async fn preview_ai_denoise(
     denoise: State<'_, DenoiseState>,
     id: i64,
     token: String,
+    previous_token: Option<String>,
     strength: Option<u8>,
     settings: Settings,
 ) -> Reply<Comparison> {
@@ -98,11 +99,14 @@ pub async fn preview_ai_denoise(
     let state = (*state).clone();
     let denoise = (*denoise).clone();
     let cancelled = Arc::new(AtomicBool::new(false));
-    *denoise.trial.lock().unwrap() = Some(Trial {
-        token: token.clone(),
-        cancelled: cancelled.clone(),
-        candidate: None,
-    });
+    let previous = {
+        let mut trial = denoise.trial.lock().unwrap();
+        let previous = trial.as_mut()
+            .filter(|t| Some(&t.token) == previous_token.as_ref())
+            .and_then(|t| t.candidate.take());
+        *trial = Some(Trial { token: token.clone(), cancelled: cancelled.clone(), candidate: None });
+        previous
+    };
     work(move || {
         let _worker = denoise.worker.lock().unwrap();
         let obsolete = || cancelled.load(Ordering::Acquire);
@@ -118,10 +122,18 @@ pub async fn preview_ai_denoise(
                 .prefix("ai-denoise-")
                 .tempdir_in(&state.cache)?;
             let path = directory.path();
+            if let Some(prior) = previous.filter(|prior| prior.id == id && prior.key == request.image) {
+                // Transfer only reusable files; each result gets a fresh URL in the WebView.
+                let reuse = |name: &str| std::fs::rename(prior.directory.path().join(name), path.join(name));
+                let _ = reuse("inference.u16");
+                if prior.settings == settings {
+                    let _ = reuse("before.png");
+                }
+            }
             std::fs::write(path.join("settings.json"), settings.catalog_recipe()?)?;
             let mut command = std::process::Command::new(media::worker_executable()?);
             command
-                .arg("--ai-denoise")
+                .arg("--ai-denoise-session")
                 .arg(&request.source)
                 .arg(path)
                 .arg("auto")
@@ -146,7 +158,7 @@ pub async fn preview_ai_denoise(
                 id,
                 key: request.image,
                 directory,
-                settings: ai_settings(settings),
+                settings,
             });
             Ok(comparison)
         })
@@ -195,7 +207,7 @@ pub async fn accept_ai_denoise(
                 id,
                 &request.source,
                 &candidate.directory.path().join("result.dng"),
-                &candidate.settings.catalog_recipe()?,
+                &ai_settings(candidate.settings.clone()).catalog_recipe()?,
             )?;
             guard.take();
             Ok(copy)
@@ -211,6 +223,7 @@ pub fn run_worker(
     provider: &str,
     crop: bool,
     strength: u8,
+    session: bool,
 ) -> Result<()> {
     use std::time::Instant;
     #[cfg(target_os = "macos")]
@@ -250,7 +263,8 @@ pub fn run_worker(
     let swap = swap_used();
     let start = Instant::now();
     let result = directory.join("result.dng");
-    let (tiles, provider) = bayer::denoise(source, &result, provider, crop, strength)?;
+    let cache = session.then(|| directory.join("inference.u16"));
+    let (tiles, provider) = bayer::denoise(source, &result, provider, crop, strength, cache.as_deref())?;
     let denoise_ms = start.elapsed().as_millis() as u64;
     if !crop {
         let settings: Settings =
@@ -260,6 +274,9 @@ pub fn run_worker(
             (source, settings.clone(), "before.png"),
             (result.as_path(), ai_settings(settings), "after.png"),
         ] {
+            if session && name == "before.png" && directory.join(name).is_file() {
+                continue;
+            }
             let (frame, _) = develop::render_source_preview(path, 0, &recipe, None, &|| false)?;
             advanced_explorer_media::write_preview(&directory.join(name), &frame.image)?;
         }

@@ -202,7 +202,7 @@ impl Catalog {
         &self,
         root_id: Option<i64>,
         version: &str,
-        _render_version: &str,
+        failure_decoder: &str,
     ) -> Result<Vec<i64>> {
         let raw_extensions = serde_json::to_string(crate::RAW_EXTENSIONS)?;
         Ok(self.conn.prepare(
@@ -218,8 +218,7 @@ impl Catalog {
                 WHERE i.missing=0 AND (?1 IS NULL OR i.root_id=?1)
             )
             SELECT id FROM recorded WHERE
-                error IS NOT NULL
-                OR json_extract(stamp,'$[0]') IS NOT root_path
+                json_extract(stamp,'$[0]') IS NOT root_path
                 OR json_extract(stamp,'$[1]') IS NOT path
                 OR json_extract(stamp,'$[2]') IS NOT size
                 OR json_extract(stamp,'$[3]') IS NOT modified
@@ -228,16 +227,18 @@ impl Catalog {
                     SELECT 1 FROM develop_preview_updates u
                     WHERE u.item_id=recorded.id AND u.revision=recorded.revision AND u.ready=0
                 ))
-                OR json_extract(data,'$.version') IS NOT ?2
-                OR COALESCE(json_extract(data,'$.extension'),'') NOT IN ('avif','jpg')
-                OR COALESCE(json_extract(data,'$.large_bytes'),0)<=0
-                OR COALESCE(json_extract(data,'$.thumbnail_bytes'),0)<=0
-                OR (extension IN (SELECT value FROM json_each(?3))
-                    AND COALESCE(json_extract(data,'$.raw_developed'),0)=0
-                    AND COALESCE(json_extract(data,'$.camera_fallback'),0)=0
-                )
+                OR (instr(error, ?4 || char(10)) IS NOT 1 AND (
+                    error IS NOT NULL
+                    OR json_extract(data,'$.version') IS NOT ?2
+                    OR COALESCE(json_extract(data,'$.extension'),'') NOT IN ('avif','jpg')
+                    OR COALESCE(json_extract(data,'$.large_bytes'),0)<=0
+                    OR COALESCE(json_extract(data,'$.thumbnail_bytes'),0)<=0
+                    OR (extension IN (SELECT value FROM json_each(?3))
+                        AND COALESCE(json_extract(data,'$.raw_developed'),0)=0
+                        AND COALESCE(json_extract(data,'$.camera_fallback'),0)=0)
+                ))
             ORDER BY id"
-        )?.query_map(params![root_id,version,raw_extensions], |row| row.get(0))?
+        )?.query_map(params![root_id,version,raw_extensions,failure_decoder], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 }

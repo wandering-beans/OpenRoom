@@ -22,7 +22,7 @@ use rawler::{
 };
 use std::{
     fs::File,
-    io::{BufWriter, Write},
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -337,12 +337,27 @@ impl Mosaic {
     }
 }
 
+// This file belongs to one dialog and is shared only between trials of the same source.
+fn cached_inference(path: &Path, samples: usize) -> Option<Vec<u16>> {
+    let mut file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() != (samples * 2) as u64 { return None; }
+    let mut pixels = Vec::with_capacity(samples);
+    let mut bytes = [0u8; 64 * 1024];
+    while pixels.len() < samples {
+        let count = ((samples - pixels.len()) * 2).min(bytes.len());
+        file.read_exact(&mut bytes[..count]).ok()?;
+        pixels.extend(bytes[..count].chunks_exact(2).map(|v| u16::from_ne_bytes([v[0], v[1]])));
+    }
+    Some(pixels)
+}
+
 pub(super) fn denoise(
     source: &Path,
     destination: &Path,
     provider: &str,
     crop: bool,
     strength: u8,
+    cache: Option<&Path>,
 ) -> Result<(usize, String)> {
     ensure!(strength <= 100, "Invalid denoise strength");
     ensure!(
@@ -403,6 +418,8 @@ pub(super) fn denoise(
             0,
             "none".to_owned(),
         )
+    } else if let Some(pixels) = cache.and_then(|p| cached_inference(p, area.width() * area.height() * 3)) {
+        (pixels, 0, "cached".into())
     } else {
         let model = load_runtime()?;
         #[cfg(target_os = "linux")]
@@ -411,10 +428,18 @@ pub(super) fn denoise(
         } else {
             provider
         };
-        infer_with_provider(provider, |ep| {
+        let inference = infer_with_provider(provider, |ep| {
             let (pixels, tiles) = mosaic.infer(&mut session(ep, &model)?)?;
             Ok((pixels, tiles, ep.to_owned()))
-        })?
+        })?;
+        if let Some(path) = cache && let Ok(mut file) = File::create_new(path) {
+            use image::EncodableLayout;
+            if file.write_all(inference.0.as_slice().as_bytes()).is_err() {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        inference
     };
     if strength < 100 {
         // Mix in camera-linear space before white balance, tone curves and display conversion.

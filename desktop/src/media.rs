@@ -93,6 +93,35 @@ impl Renderer {
     }
 }
 
+// Only suppress retries for an empty original or damage confirmed by an independent decoder.
+pub(super) fn confirmed_bad_input(source: &Path) -> bool {
+    use image::{ImageError, ImageFormat, ImageReader};
+    use std::io::{Cursor, Read};
+    let Ok(file) = std::fs::File::open(source) else { return false };
+    let Ok(metadata) = file.metadata() else { return false };
+    if !metadata.is_file() { return false; }
+    if metadata.len() == 0 { return true; }
+    let limit = 64 * 1024 * 1024;
+    if metadata.len() > limit || !matches!(ImageFormat::from_path(source),
+        Ok(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Tiff)) {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.take(limit + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 != metadata.len() {
+        return false;
+    }
+    let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else { return false };
+    match reader.format() {
+        None => true,
+        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::Tiff) => match reader.decode() {
+            Err(ImageError::Decoding(_)) => true,
+            Err(ImageError::IoError(error)) => error.kind() == std::io::ErrorKind::UnexpectedEof,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 // Compiled and tested on macOS too, so the portable backend cannot silently rot.
 #[cfg(any(not(target_os = "macos"), test))]
 fn render_portable(source: &Path, destination: &Path, bound: u32) -> anyhow::Result<Preview> {

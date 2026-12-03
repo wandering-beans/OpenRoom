@@ -59,6 +59,10 @@ pub const LOCAL_KEYS: &[&str] = &[
     "noise_color",
 ];
 impl Mask {
+    pub(crate) fn affects_pixels(&self) -> bool {
+        self.enabled && self.amount > 0. && self.adjustments.values().any(|value| *value != 0.)
+    }
+
     pub fn settings(&self) -> Result<Settings> {
         let mut value = serde_json::to_value(Settings::default())?;
         for (key, amount) in &self.adjustments {
@@ -362,6 +366,22 @@ pub(crate) fn transform(settings: &Settings) -> ColorTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_effective_masks_prevent_independent_tiles() {
+        let mut settings = Settings::default();
+        settings.masks.push(Mask {
+            name: "Brush".into(), enabled: true, invert: false, amount: 1.,
+            shapes: vec![], adjustments: Default::default(),
+        });
+        assert!(settings.can_render_region());
+        settings.masks[0].adjustments.insert("exposure".into(), 0.);
+        assert!(settings.can_render_region());
+        settings.masks[0].adjustments.insert("exposure".into(), 1.);
+        assert!(!settings.can_render_region());
+        settings.masks[0].amount = 0.;
+        assert!(settings.can_render_region());
+    }
 
     #[test]
     fn combined_weights_match_scalar_selection_with_crop_color_and_inversion() {

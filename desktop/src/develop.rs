@@ -1143,7 +1143,7 @@ pub fn run_worker() -> bool {
         return true;
     }
     #[cfg(ai_denoise)]
-    if flag == "--ai-denoise" {
+    if matches!(flag, "--ai-denoise" | "--ai-denoise-session") {
         let result = (|| -> Result<()> {
             let crop = args.last().is_some_and(|arg| arg == "--crop");
             let positional = &args[..args.len() - usize::from(crop)];
@@ -1151,7 +1151,7 @@ pub fn run_worker() -> bool {
             let strength = positional.get(4).map(|arg| arg.to_str().context("Invalid denoise strength")?.parse::<u8>().context("Invalid denoise strength")).transpose()?.unwrap_or(100);
             let provider = args[3].to_str().context("Invalid provider")?;
             ensure!(matches!(provider, "auto" | "cpu" | crate::ai_denoise::GPU_PROVIDER), "Invalid provider");
-            crate::ai_denoise::run_worker(Path::new(&args[1]), Path::new(&args[2]), provider, crop, strength)
+            crate::ai_denoise::run_worker(Path::new(&args[1]), Path::new(&args[2]), provider, crop, strength, flag == "--ai-denoise-session" && !crop)
         })();
         if let Err(error) = result { eprintln!("{error:#}"); std::process::exit(1); }
         return true;

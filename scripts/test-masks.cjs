@@ -32,10 +32,19 @@ module.exports = async function testMasks(page, url) {
     await page.mouse.move(box.x + box.width * start[0], box.y + box.height * start[1]);
     await page.mouse.down();
     await page.mouse.move(box.x + box.width * end[0], box.y + box.height * end[1], {steps:8});
+    let livePixels;
+    if (kind === 'brush') {
+      const live = page.locator('[data-mask-overlay] canvas');
+      const bounds = await live.boundingBox();
+      assert.ok(Math.abs(bounds.width-box.width) < 1 && Math.abs(bounds.height-box.height) < 1);
+      livePixels = await live.evaluate(canvas => canvas.toDataURL());
+    }
     await page.mouse.up();
     await page.waitForFunction(count => document.querySelectorAll('.mask-layer').length === count, count);
     assert.equal(await page.inputValue('#local-exposure-value'), '0', 'new layers must be neutral');
     assert.equal(await page.locator('[data-mask-overlay]').count(), 1);
+    if (livePixels) assert.equal(await page.locator('[data-mask-overlay]').getAttribute('href'), livePixels,
+      'live brush pixels must match the committed mask');
   }
   async function adjust(key, value) {
     await page.fill(`#local-${key}-value`, String(value));

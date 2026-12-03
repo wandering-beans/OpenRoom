@@ -723,9 +723,7 @@ fn process_with<T>(
         Cow::Owned(working) => Cow::Owned(working.pixels),
     };
     let mut pixels = spatial(pixels, &info, settings, cancelled)?;
-    for mask in settings.masks.iter().filter(|mask| {
-        mask.enabled && mask.amount > 0. && mask.adjustments.values().any(|value| *value != 0.)
-    }) {
+    for mask in settings.masks.iter().filter(|mask| mask.affects_pixels()) {
         ensure!(!cancelled(), "現像対象が変更されました。");
         let pixels = pixels.to_mut();
         let local = mask.settings()?;

@@ -77,13 +77,13 @@ function Denoise({ invoke, photo, settings, dialog, close }: {
     return () => dialog.removeEventListener('cancel', cancel);
   }, [dialog, phase]);
   async function run() {
-    discard();
+    const previousToken = active.current ?? undefined;
     const token = crypto.randomUUID();
     active.current = token;
     const started = performance.now();
     setPhase('running'); setResult(null); setMessage('');
     try {
-      const preview = await invoke('preview_ai_denoise', {id: photo.id, token, settings, strength});
+      const preview = await invoke('preview_ai_denoise', {id: photo.id, token, previousToken, settings, strength});
       if (token !== active.current) return;
       const images = await Promise.all([preview.before, preview.after].map(async path => {
         const image = new Image();
@@ -113,7 +113,7 @@ function Denoise({ invoke, photo, settings, dialog, close }: {
       {t('ノイズ除去の強さ')}
       <input type="range" min="0" max="100" step="1" value={strength} disabled={phase !== 'idle'}
         aria-valuetext={strength + '%'} onChange={event => {
-          setStrength(event.currentTarget.valueAsNumber); discard(); setResult(null); setMessage('');
+          setStrength(event.currentTarget.valueAsNumber); setResult(null); setMessage('');
         }} />
       <span aria-hidden="true">{strength}%</span>
     </label>

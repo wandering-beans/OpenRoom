@@ -1286,14 +1286,14 @@ async function setViewMode(mode: ViewMode, changeAllowed = false) {
   }
   draw();
 }
-async function largeJob(item: Photo, bound: number, retry = false) {
+async function largeJob(item: Photo, bound: number, retry = false, viewVersion?: number) {
   const token = epoch;
   const key = `${itemKey(item)}:${bound}`;
   if (retry) {
     largePreviews.delete(key);
     await invoke('invalidate_library_preview', { id: item.id, bound });
   }
-  const result = await invoke('preview', { id: item.id, large: true, bound });
+  const result = await invoke('preview', { id: item.id, large: true, bound, viewVersion });
   if (token === epoch && !result.inline_image) remember(largePreviews, key, result, 32);
   return result;
 }
@@ -1319,16 +1319,16 @@ async function displayPhoto() {
     thumbnail(item, false, showThumbnail).then(showThumbnail).catch(() => {});
   }
   try {
-    await invoke('cancel_preview');
+    const viewVersion = await invoke('cancel_preview');
     if (token !== viewEpoch) return;
-    await showLarge(item, 1600, token);
+    await showLarge(item, 1600, token, viewVersion);
   } catch (error) {
     if (token === viewEpoch) { $('view-message').textContent = String(error); $('view-message').hidden = false; }
   }
 }
-async function showLarge(item: Photo, bound: number, token = viewEpoch, retried = false) {
+async function showLarge(item: Photo, bound: number, token: number, viewVersion: number, retried = false) {
   const quality = ++qualityEpoch;
-  const result = await largeJob(item, bound);
+  const result = await largeJob(item, bound, false, viewVersion);
   if (token !== viewEpoch || quality !== qualityEpoch) return;
   currentPreview = { ...result, bound };
   const image = $('full-image');
@@ -1339,7 +1339,7 @@ async function showLarge(item: Photo, bound: number, token = viewEpoch, retried 
     $('view-message').textContent = t("表示画像を読み込めません。写真を選び直してください。");
     $('view-message').hidden = false;
     if (!retried) invoke('invalidate_library_preview',{id:item.id,bound}).then(() => {
-      if (token === viewEpoch) return showLarge(item,bound,token,true);
+      if (token === viewEpoch) return showLarge(item,bound,token,viewVersion,true);
     }).catch(showError);
   };
   setPreviewImage(result, itemKey(item));

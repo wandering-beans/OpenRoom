@@ -161,8 +161,8 @@ async fn save_catalog_copy(
     .await
 }
 #[tauri::command]
-fn cancel_preview(state: State<'_, AppState>) {
-    state.preview_version.fetch_add(1, Ordering::SeqCst);
+fn cancel_preview(state: State<'_, AppState>) -> usize {
+    state.preview_version.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
 }
 #[tauri::command]
 async fn photo_metadata(
@@ -386,15 +386,14 @@ async fn preview(
     large: bool,
     bound: Option<u32>,
     camera_first: Option<bool>,
+    view_version: Option<usize>,
 ) -> Reply<serde_json::Value> {
     let size = if large { bound.unwrap_or(1600) } else { 384 };
     if ![384, 1600].contains(&size) {
         return Err("Invalid preview size".into());
     }
-    let version = large.then(|| {
-        state.preview_version.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
-    });
-    let request = preview_inner(&state, id, large, bound);
+    let version = large.then(|| view_version.unwrap_or_else(|| state.preview_version.load(Ordering::SeqCst)));
+    let request = preview_inner(&state, id, large, bound, view_version);
     tokio::pin!(request);
     let notification = state.library.subscribe(id, size);
     let mut camera_first = !large && camera_first == Some(true);
@@ -464,6 +463,7 @@ async fn preview_inner(
     id: i64,
     large: bool,
     bound: Option<u32>,
+    view_version: Option<usize>,
 ) -> Reply<Preview> {
     let size = if large { bound.unwrap_or(1600) } else { 384 };
     if ![384, 1600].contains(&size) {
@@ -471,8 +471,9 @@ async fn preview_inner(
     }
     let copied = state.clone();
     let hit = work(move || copied.library.lookup(&Catalog::open(&copied.db)?, id, size)).await?;
+    let current_view = || view_version.is_none_or(|v| state.preview_version.load(Ordering::SeqCst) == v);
     if let Some(hit) = hit {
-        if large {
+        if large && current_view() {
             state.library.protect(&hit);
         }
         return Ok(hit);
@@ -483,6 +484,8 @@ async fn preview_inner(
         state.thumbs.clone()
     };
     let permit = permits.acquire_owned().await.map_err(|e| e.to_string())?;
+    // Drop stale waiters before opening the catalog or scheduling a decoder thread.
+    if !current_view() { return Err("表示対象が変更されました。".into()); }
     let copied = state.clone();
     let result = work(move || {
         let _permit = permit;
@@ -490,14 +493,14 @@ async fn preview_inner(
         if let Some(hit) = copied.library.lookup(&catalog, id, size)? {
             return Ok(hit);
         }
-        copied.library.generate_visible(&copied, id, large)?;
+        copied.library.generate_visible(&copied, id, large, view_version)?;
         copied
             .library
             .lookup(&catalog, id, size)?
             .ok_or_else(|| anyhow::anyhow!("プレビューを準備できませんでした。"))
     })
     .await?;
-    if large {
+    if large && current_view() {
         state.library.protect(&result);
     }
     Ok(result)
@@ -1034,7 +1037,7 @@ mod display_regressions {
         let (send, receive) = std::sync::mpsc::channel();
         let copied = state.clone();
         std::thread::spawn(move || {
-            let result = tauri::async_runtime::block_on(preview_inner(&copied, id, false, None));
+            let result = tauri::async_runtime::block_on(preview_inner(&copied, id, false, None, None));
             let _ = send.send(result);
         });
         let result = receive.recv_timeout(Duration::from_secs(2));
@@ -1048,7 +1051,7 @@ mod display_regressions {
         );
         std::fs::remove_file(path).unwrap();
         assert_eq!(
-            tauri::async_runtime::block_on(preview_inner(&state, id, false, None))
+            tauri::async_runtime::block_on(preview_inner(&state, id, false, None, None))
                 .unwrap()
                 .path,
             warm.path
@@ -1056,17 +1059,17 @@ mod display_regressions {
         let mut timings = Vec::new();
         for _ in 0..32 {
             let start = std::time::Instant::now();
-            tauri::async_runtime::block_on(preview_inner(&state, id, true, Some(1600))).unwrap();
+            tauri::async_runtime::block_on(preview_inner(&state, id, true, Some(1600), None)).unwrap();
             timings.push(start.elapsed().as_secs_f64() * 1000.);
         }
         timings.sort_by(f64::total_cmp);
         println!("offline stored library preview p95={:.3}ms", timings[30]);
         assert!(timings[30] < 150., "cached backend reply exceeds 150ms");
         assert!(
-            tauri::async_runtime::block_on(preview_inner(&state, id, true, Some(4096))).is_err()
+            tauri::async_runtime::block_on(preview_inner(&state, id, true, Some(4096), None)).is_err()
         );
         assert!(
-            tauri::async_runtime::block_on(preview_inner(&state, id, true, Some(999999))).is_err()
+            tauri::async_runtime::block_on(preview_inner(&state, id, true, Some(999999), None)).is_err()
         );
     }
     #[cfg(unix)]

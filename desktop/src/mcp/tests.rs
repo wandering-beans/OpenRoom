@@ -290,8 +290,8 @@ async fn scan_prepares_library_images_and_comparison_loads_both_cold_photos() {
     let (_directory, operations, ids) = fixture();
     operations.state.library.set_avif_supported(false);
     let (first, second) = tokio::join!(
-        crate::preview_inner(&operations.state, ids[0], true, Some(1600)),
-        crate::preview_inner(&operations.state, ids[1], true, Some(1600)),
+        crate::preview_inner(&operations.state, ids[0], true, Some(1600), None),
+        crate::preview_inner(&operations.state, ids[1], true, Some(1600), None),
     );
     assert_ne!(first.unwrap().path, second.unwrap().path);
     let catalog = Catalog::open(&operations.state.db).unwrap();

@@ -455,7 +455,8 @@ async function run() {
               return;
             }
             if (command === 'set_develop_prefetch') return;
-            if (command === 'arm_close_guard' || command === 'close_window' || command === 'cancel_preview' || command === 'cancel_develop_preview' || command === 'reveal' || command === 'reveal_catalog') return;
+            if (command === 'cancel_preview') return window.calls.length;
+            if (command === 'arm_close_guard' || command === 'close_window' || command === 'cancel_develop_preview' || command === 'reveal' || command === 'reveal_catalog') return;
             throw Error('Unexpected command ' + command);
           },
         },

@@ -60,7 +60,7 @@ fn reopen_completed_catalog_without_rendering_or_cache_growth() {
                 let thumbnail = state.library.early_preview(&catalog, id, false).unwrap().unwrap();
                 let path = Path::new(thumbnail["path"].as_str().unwrap());
                 advanced_explorer_media::preview::read_thumbnail(path).unwrap();
-                let large = tauri::async_runtime::block_on(crate::preview_inner(&state, id, true, Some(1600))).unwrap();
+                let large = tauri::async_runtime::block_on(crate::preview_inner(&state, id, true, Some(1600), None)).unwrap();
                 let display = dir.path().join("display.png");
                 let info = advanced_explorer_media::render(Path::new(&large.path), &display, 1600).unwrap();
                 assert_eq!((info.render_width, info.render_height), (large.render_width, large.render_height));
@@ -211,4 +211,52 @@ fn nas_pipeline() {
     )
     .unwrap();
     println!("{result}");
+}
+
+#[cfg(ai_denoise)]
+#[test]
+#[ignore = "requires AE_PREVIEW_PHOTO (Bayer RAW) and matching AE_TEST_EXECUTABLE with model"]
+fn denoise_strength_reuses_inference_and_discards_private_files() {
+    use crate::ai_denoise::*;
+    use tauri::Manager;
+    let (_dir, state, root) = super::tests::fixture();
+    let source = root.join("strength.NEF");
+    std::fs::copy(std::env::var_os("AE_PREVIEW_PHOTO").unwrap(), &source).unwrap();
+    let mut catalog = Catalog::open(&state.db).unwrap();
+    catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+    let id = catalog.page(&advanced_explorer::Query {text:"strength.NEF".into(), ..Default::default()}, 1, None).unwrap().items[0].id;
+    let app = tauri::test::mock_builder().manage(state).manage(DenoiseState::default())
+        .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
+    let preview = |strength, token: String, previous| {
+        let started = Instant::now();
+        let result = tauri::async_runtime::block_on(preview_ai_denoise(
+            app.state(), app.state(), id, token, previous, Some(strength), Default::default(),
+        )).unwrap();
+        let json = serde_json::to_value(result).unwrap();
+        println!("strength={strength} seconds={:.2} metrics={}", started.elapsed().as_secs_f64(), json["metrics"]);
+        json
+    };
+    let first_token = "a".repeat(36);
+    let next_token = "b".repeat(36);
+    let first = preview(60, first_token.clone(), None);
+    assert!(first["metrics"]["tiles"].as_u64().unwrap() > 0);
+    let path = |frame: &serde_json::Value, name: &str| PathBuf::from(frame[name].as_str().unwrap());
+    let before = std::fs::read(path(&first, "before")).unwrap();
+    let first_after = crc32fast::hash(&std::fs::read(path(&first, "after")).unwrap());
+    let second = preview(80, next_token.clone(), Some(first_token));
+    assert_eq!(second["metrics"]["tiles"], 0);
+    assert_eq!(second["metrics"]["provider"], "cached");
+    assert!(!path(&first, "before").exists());
+    assert!(std::fs::read(path(&second, "before")).unwrap() == before);
+    let after = std::fs::read(path(&second, "after")).unwrap();
+    assert_ne!(crc32fast::hash(&after), first_after);
+    // A fresh 80% trial is the reference for the exact comparison pixels.
+    let fresh_token = "c".repeat(36);
+    let fresh = preview(80, fresh_token.clone(), None);
+    assert!(fresh["metrics"]["tiles"].as_u64().unwrap() > 0);
+    assert!(std::fs::read(path(&fresh, "after")).unwrap() == after);
+    assert!(tauri::async_runtime::block_on(accept_ai_denoise(app.state(), app.state(), id, next_token)).is_err());
+    let saved = tauri::async_runtime::block_on(accept_ai_denoise(app.state(), app.state(), id, fresh_token)).unwrap();
+    assert!(catalog.source_path(saved).unwrap().is_file());
+    assert!(!path(&fresh, "after").parent().unwrap().exists());
 }

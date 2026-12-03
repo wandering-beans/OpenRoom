@@ -38,11 +38,11 @@ export interface McpStatus {
 export interface DenoisePreview {
   before: string;
   after: string;
-  metrics: { provider: 'none' | 'cpu' | 'coreml' | 'directml' | 'webgpu'; tiles: number; denoise_ms: number; peak_rss_bytes: number | null; swap_delta_bytes: number | null };
+  metrics: { provider: 'none' | 'cached' | 'cpu' | 'coreml' | 'directml' | 'webgpu'; tiles: number; denoise_ms: number; peak_rss_bytes: number | null; swap_delta_bytes: number | null };
 }
 
 export interface Commands {
-  preview_ai_denoise: { args: { id: number; token: string; strength: number; settings: Settings }; result: DenoisePreview };
+  preview_ai_denoise: { args: { id: number; token: string; previousToken?: string; strength: number; settings: Settings }; result: DenoisePreview };
   accept_ai_denoise: { args: { id: number; token: string }; result: number };
   discard_ai_denoise: { args: { token: string }; result: void };
   start_workspace: { args: undefined; result: boolean };
@@ -75,8 +75,8 @@ export interface Commands {
   cancel_scan: { args: undefined; result: void };
   prepare_library_previews: { args: { avifSupported: boolean; pendingOnly: boolean; rootId: number | null }; result: PreviewProgress };
   set_preview_photo: { args: { id: number | null }; result: void };
-  preview: { args: { id: number; large: boolean; bound?: number; cameraFirst?: boolean }; result: Preview };
-  cancel_preview: { args: undefined; result: void };
+  preview: { args: { id: number; large: boolean; bound?: number; cameraFirst?: boolean; viewVersion?: number }; result: Preview };
+  cancel_preview: { args: undefined; result: number };
   refresh_library_preview: { args: { id: number }; result: void };
   invalidate_library_preview: { args: { id: number; bound: number }; result: void };
   photo_metadata: { args: { id: number }; result: PhotoMetadata };

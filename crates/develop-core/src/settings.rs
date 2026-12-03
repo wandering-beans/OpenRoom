@@ -157,7 +157,7 @@ impl Settings {
         self.crop == [0., 0., 1., 1.] && self.quarter_turns == 0 && !self.flip_h && !self.flip_v
             && !self.has_geometry_transform() && !self.constrain_crop
             && self.texture == 0. && self.clarity == 0. && self.vignette == 0. && self.grain == 0.
-            && self.film_look.is_none() && self.masks.iter().all(|mask| !mask.enabled)
+            && self.film_look.is_none() && !self.masks.iter().any(|mask| mask.affects_pixels())
     }
 
     /// Version 1 defaults are part of the on-disk format; changing them requires a new version.

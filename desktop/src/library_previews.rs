@@ -194,6 +194,12 @@ impl Usage {
     }
 }
 
+enum PreviewPriority {
+    Import,
+    Background,
+    Interactive(Option<usize>),
+}
+
 pub struct Store {
     #[cfg(test)]
     counts: Mutex<HashMap<i64, WorkCounts>>,
@@ -978,11 +984,11 @@ impl Store {
         cancelled: &(dyn Fn() -> bool + Sync),
         evict: bool,
     ) -> Result<bool> {
-        self.generate_inner(state, &Catalog::open(&state.db)?, id, cancelled, evict, true, 1)
+        self.generate_inner(state, &Catalog::open(&state.db)?, id, cancelled, evict, true, PreviewPriority::Background)
     }
 
     pub fn generate_explicit(&self, state: &AppState, id: i64) -> Result<bool> {
-        self.generate_inner(state, &Catalog::open(&state.db)?, id, &|| false, true, false, 2)
+        self.generate_inner(state, &Catalog::open(&state.db)?, id, &|| false, true, false, PreviewPriority::Interactive(None))
     }
 
     pub fn refresh_viewed(
@@ -995,10 +1001,10 @@ impl Store {
         if cancelled() || (!catalog.refresh_preview_source(id)? && !self.outdated_development(&catalog, id)?) {
             return Ok(false);
         }
-        self.generate_inner(state, &catalog, id, cancelled, true, true, 1)
+        self.generate_inner(state, &catalog, id, cancelled, true, true, PreviewPriority::Background)
     }
 
-    pub fn generate_visible(&self, state: &AppState, id: i64, large: bool) -> Result<bool> {
+    pub fn generate_visible(&self, state: &AppState, id: i64, large: bool, view_version: Option<usize>) -> Result<bool> {
         self.generate_inner(
             state,
             &Catalog::open(&state.db)?,
@@ -1006,7 +1012,7 @@ impl Store {
             &|| false,
             true,
             true,
-            if large { 2 } else { 1 },
+            if large { PreviewPriority::Interactive(view_version) } else { PreviewPriority::Background },
         )
     }
 
@@ -1059,7 +1065,7 @@ impl Store {
         cancelled: &(dyn Fn() -> bool + Sync),
         evict: bool,
         defer_edits: bool,
-        priority: u8,
+        priority: PreviewPriority,
     ) -> Result<bool> {
         #[cfg(test)]
         { self.counts.lock().unwrap().entry(id).or_default().requests += 1; }
@@ -1101,9 +1107,14 @@ impl Store {
             catalog.refresh_preview_source(id)?;
         }
         let wait = advanced_explorer_develop::timing::start("queue");
-        let job = self
-            .queue
-            .enter(id, priority, cancelled, &|| self.updates.rendering())?;
+        let (rank, view_version) = match priority {
+            PreviewPriority::Import => (0, None),
+            PreviewPriority::Background => (1, None),
+            PreviewPriority::Interactive(version) => (2, version),
+        };
+        // Once admitted the job may also be supplying an import or thumbnail consumer.
+        let obsolete = || cancelled() || view_version.is_some_and(|v| state.preview_version.load(Ordering::SeqCst) != v);
+        let job = self.queue.enter(id, rank, &obsolete, &|| self.updates.rendering())?;
         drop(wait);
         let wait = advanced_explorer_develop::timing::start("workspace-lock");
         let _workspace = self.workspace.read().unwrap();
@@ -1164,6 +1175,7 @@ impl Store {
         let _reservation = Reservation { store: self, id };
         let temporary = tempfile::Builder::new().prefix("import-").tempdir_in(&state.cache)?;
         let mut written = Vec::new();
+        let mut invalid_source = false;
         let result = (|| -> Result<()> {
             let request = if stored.is_none() {
                 Some(crate::prepare_render(
@@ -1183,14 +1195,16 @@ impl Store {
             #[cfg(test)]
             if request.is_some() { self.counts.lock().unwrap().entry(id).or_default().renders += 1; }
             let (json, _) = catalog.develop_recipe(id)?;
-            let render_source = || -> Result<_> {
+            let mut render_source = || -> Result<_> {
                 let intermediate = temporary.path().join("source.tif");
                 let info = state.renderer.render(
                     &request.as_ref().unwrap().source,
                     &intermediate,
                     1600,
                     cancelled,
-                )?;
+                ).inspect_err(|_| {
+                    invalid_source = !cancelled() && crate::media::confirmed_bad_input(&request.as_ref().unwrap().source);
+                })?;
                 Ok((
                     advanced_explorer_media::preview::read_srgb(&intermediate)?,
                     info,
@@ -1238,7 +1252,10 @@ impl Store {
                         raw_developed = false;
                         render_source()?
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        invalid_source = !cancelled() && crate::media::confirmed_bad_input(&request.as_ref().unwrap().source);
+                        return Err(error);
+                    }
                 }
             } else {
                 render_source()?
@@ -1415,8 +1432,12 @@ impl Store {
             let mut usage = self.usage.lock().unwrap();
             if old.as_ref().is_none_or(|record| record.stamp == stamp && (record.data.is_none() || !cancelled())) {
                 let retained = old.as_ref().and_then(|record| record.data.as_deref());
-                let _ =
-                    catalog.save_library_preview(id, &stamp, retained, Some(&error.to_string()));
+                let message = if invalid_source && !cancelled() {
+                    format!("{}\n{error}", failure_decoder(state))
+                } else {
+                    error.to_string()
+                };
+                let _ = catalog.save_library_preview(id, &stamp, retained, Some(&message));
             }
             for (path, backup) in written {
                 if let Some(backup) = backup {
@@ -1453,12 +1474,16 @@ pub fn prepare(
     prepare_batch(state, root, false, None, progress)
 }
 
+fn failure_decoder(state: &AppState) -> String {
+    format!("invalid-image/{}/{}/{}", env!("CARGO_PKG_VERSION"), state.renderer.cache_key(), advanced_explorer_develop::RENDER_VERSION)
+}
+
 pub fn prepare_pending(
     state: &AppState,
     progress: impl Fn(&Progress),
 ) -> Result<Progress> {
     let catalog = Catalog::open(&state.db)?;
-    let ids = catalog.pending_library_preview_items(None, VERSION, advanced_explorer_develop::RENDER_VERSION)?;
+    let ids = catalog.pending_library_preview_items(None, VERSION, &failure_decoder(state))?;
     prepare_batch(state, None, false, Some(ids), progress)
 }
 
@@ -1576,7 +1601,7 @@ fn prepare_batch(
                             }
                             state
                                 .library
-                                .generate_inner(state, &catalog, id, &cancelled, false, true, 0)
+                                .generate_inner(state, &catalog, id, &cancelled, false, true, PreviewPriority::Import)
                                 .map(Some)
                         })();
                         if send.send((id, result)).is_err() {
@@ -1709,6 +1734,45 @@ mod tests {
             assert!(clear_work_space(dir.path()).is_err());
             assert_eq!(std::fs::read(&base).unwrap(), b"active prefetch");
         }
+    }
+
+    #[test]
+    fn abandoned_loupe_request_skips_generation_but_an_independent_reader_can_generate() {
+        let (_dir, state, _) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        tauri::async_runtime::block_on(async {
+            let permit = state.previews.acquire().await.unwrap();
+            let waiting = crate::preview_inner(&state, id, true, Some(1600), Some(0));
+            tokio::pin!(waiting);
+            tokio::select! {
+                _ = &mut waiting => panic!("the decoder slot is occupied"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            state.preview_version.fetch_add(1, Ordering::SeqCst);
+            drop(permit);
+            assert!(waiting.await.is_err());
+            assert!(catalog.library_preview(id).unwrap().is_none());
+            crate::preview_inner(&state, id, true, Some(1600), None).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn unchanged_corrupt_jpeg_is_skipped_only_by_automatic_startup() {
+        let (_dir, state, root) = fixture();
+        let mut catalog = Catalog::open(&state.db).unwrap();
+        let path = root.join("broken.jpg");
+        std::fs::write(&path, b"damaged jpg").unwrap();
+        catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        let id = catalog.page(&advanced_explorer::Query {text: "broken.jpg".into(), ..Default::default()}, 1, None).unwrap().items[0].id;
+        assert_eq!(prepare_pending(&state, |_| {}).unwrap().failed, 1);
+        assert_eq!(prepare_pending(&state, |_| {}).unwrap().total, 0);
+        assert!(catalog.pending_library_preview_items(None, VERSION, "different decoder").unwrap().contains(&id));
+        assert!(state.library.generate_explicit(&state, id).is_err());
+        std::fs::copy(root.join("portrait.jpg"), path).unwrap();
+        catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        let repaired = prepare_pending(&state, |_| {}).unwrap();
+        assert_eq!((repaired.total, repaired.generated, repaired.failed), (1, 1, 0));
     }
 
     pub(super) fn fixture() -> (tempfile::TempDir, AppState, PathBuf) {
@@ -2296,7 +2360,7 @@ mod tests {
             state.library.generate_inner(&state, &catalog, id, &|| {
                 assert!(!state.library.has_early_image(id), "no viewer requested an inline PNG");
                 false
-            }, true, false, 2).unwrap();
+            }, true, false, PreviewPriority::Interactive(None)).unwrap();
             assert!(thumb_ready.as_mut().enable());
             assert!(!other_ready.as_mut().enable());
             assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_some());
@@ -2347,7 +2411,7 @@ mod tests {
             },
             false,
             true,
-            2,
+            PreviewPriority::Interactive(None),
         );
         assert!(result.is_err());
         let early = early

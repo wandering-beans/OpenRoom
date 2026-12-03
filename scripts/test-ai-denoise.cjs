@@ -66,7 +66,7 @@ module.exports = async function testAiDenoise(page, url) {
   await save.click();
   await dialog.waitFor({state:'hidden'});
   const calls = await page.evaluate(() => denoiseCalls);
-  assert.deepEqual(calls.map(call => call.name), ['preview_ai_denoise','discard_ai_denoise','preview_ai_denoise','discard_ai_denoise','preview_ai_denoise','accept_ai_denoise']);
+  assert.deepEqual(calls.map(call => call.name), ['preview_ai_denoise','discard_ai_denoise','preview_ai_denoise','preview_ai_denoise','accept_ai_denoise']);
   assert.equal(calls[0].token, calls[1].token);
   assert.notEqual(calls[0].token, calls[2].token);
   for (const trial of calls.filter(call => call.name === 'preview_ai_denoise')) {
@@ -74,11 +74,11 @@ module.exports = async function testAiDenoise(page, url) {
     assert.equal(trial.settings.film_look, 'tri-x-400-v3');
     assert.equal(trial.settings.film_grain, 65);
   }
-  assert.equal(calls[2].token, calls[3].token);
+  assert.equal(calls[2].token, calls[3].previousToken);
   assert.equal(calls[2].strength, 100);
-  assert.equal(calls[4].strength, 50);
-  assert.notEqual(calls[4].token, calls[2].token);
-  assert.equal(calls[4].token, calls[5].token);
-  assert.equal(calls[4].id, calls[5].id);
+  assert.equal(calls[3].strength, 50);
+  assert.notEqual(calls[3].token, calls[2].token);
+  assert.equal(calls[3].token, calls[4].token);
+  assert.equal(calls[3].id, calls[4].id);
   assert.equal(await originalSaves(), savesBeforeTrial);
 };
