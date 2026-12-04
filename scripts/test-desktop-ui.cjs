@@ -355,7 +355,8 @@ async function run() {
             }
             if (command === 'preview') {
               if (!args.large && window.thumbnailGate) await window.thumbnailGate;
-              if (location.search.includes('cameraThumbnail') && !args.large && args.id === 1) {
+              if (location.search.includes('cameraThumbnail') && !args.large
+                  && args.id === Number(new URLSearchParams(location.search).get('cameraThumbnail') || 1)) {
                 if (args.cameraFirst) return {path:'', inline_image:window.__TAURI__.core.convertFileSrc('camera-image'),
                   width:384,height:256,render_width:384,render_height:256};
                 await new Promise(resolve => { window.releaseFinalThumbnail = resolve; });
@@ -498,6 +499,40 @@ async function run() {
       await require('./test-language-ui.cjs')(page, `http://127.0.0.1:${server.address().port}`);
       assert.deepEqual(failures, []); return;
     }
+    await page.goto(`http://127.0.0.1:${server.address().port}?cameraThumbnail=2`);
+    await page.waitForFunction(() => document.querySelector('#full-image')?.src.includes('preview-1-1600'));
+    await page.click('#grid-view');
+    const cameraTile = page.locator('.tile[title="photo-0001.jpeg"]');
+    await page.waitForFunction(() => document.querySelector('.tile[title="photo-0001.jpeg"] img')?.src.endsWith('camera-image'));
+    await page.evaluate(() => {
+      window.holdLargePreview = true;
+      const viewer = document.querySelector('#viewer');
+      const first = new MutationObserver(() => {
+        if (!viewer.hidden) {
+          const image = document.querySelector('#full-image');
+          window.firstLoupeImage = image.hidden ? '' : image.src;
+          first.disconnect();
+        }
+      });
+      first.observe(viewer, {attributes:true, attributeFilter:['hidden']});
+    });
+    await cameraTile.dblclick();
+    await page.waitForFunction(() => window.releaseLargePreview);
+    assert.ok((await page.evaluate(() => window.firstLoupeImage)).endsWith('camera-image'),
+      'double-click opens with the tile already on screen while both stored previews are pending');
+    await page.evaluate(() => { window.holdLargePreview = false; window.releaseLargePreview(); window.releaseFinalThumbnail(); });
+    await page.waitForFunction(() => document.querySelector('#full-image').src.includes('preview-2-1600'));
+    assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'preview' && c.args.large && c.args.id === 2).length), 1);
+    await page.click('#grid-view');
+    await page.waitForFunction(() => !document.querySelector('#annotation-memo').disabled);
+    await page.locator('#annotation-memo').evaluate(input => {
+      input.value = 'keep this memo'; input.dispatchEvent(new Event('input', {bubbles:true}));
+    });
+    await cameraTile.dblclick();
+    await page.click('#discard-dialog button[value="cancel"]');
+    assert.ok(await page.locator('#viewport').isVisible());
+    assert.equal(await page.inputValue('#annotation-memo'), 'keep this memo');
+    if (process.argv.includes('--grid-open')) { assert.deepEqual(failures, []); return; }
     await page.goto(`http://127.0.0.1:${server.address().port}?cameraThumbnail`);
     const selectedThumb = page.locator('.film-tile.active-photo img');
     await page.waitForFunction(() => document.querySelector('.film-tile.active-photo img')?.src.endsWith('camera-image'));

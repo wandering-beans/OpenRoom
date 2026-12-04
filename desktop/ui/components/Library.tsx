@@ -23,7 +23,7 @@ interface TileProps {
   photo: Photo; index: number; film: boolean; visible(): boolean; selected: boolean; active: boolean; adjusted: boolean; style?: CSSProperties;
   source(path: string): string; load: ThumbnailLoader; sizeLabel: string;
   select(event?: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }): Promise<boolean>;
-  menu(event: MouseEvent | KeyboardEvent): void; open(): Promise<void>;
+  menu(event: MouseEvent | KeyboardEvent): void; open(preview: Preview | null): Promise<void>;
 }
 export function PhotoTile({ photo, index, film, visible, selected, active, adjusted, style, source, load, sizeLabel, select, menu, open }: TileProps) {
   const flagLabel = photo.flag === -1 ? t('除外') : photo.flag === 1 ? t('採用') : '';
@@ -32,6 +32,7 @@ export function PhotoTile({ photo, index, film, visible, selected, active, adjus
   const [loaded, setLoaded] = useState(false);
   const [failure, setFailure] = useState('');
   const [attempt, setAttempt] = useState(0);
+  const clickSelection = useRef<Promise<boolean> | null>(null);
   const inViewport = useRef(visible);
   inViewport.current = visible;
   const thumb = useRef<HTMLDivElement>(null), image = useRef<HTMLImageElement>(null), badge = useRef<SVGSVGElement>(null);
@@ -61,7 +62,12 @@ export function PhotoTile({ photo, index, film, visible, selected, active, adjus
   }, [photo.id, photo.modified, photo.size, attempt, load]);
   return <button className={`${film ? 'film-tile' : 'tile'}${selected ? ' selected' : ''}${active ? ' active-photo' : ''}${photo.flag === -1 ? ' rejected' : ''}`}
     aria-label={[`${film ? t('フィルム ') : ''}${photo.name}`, sizeLabel, flagLabel, ratingLabel, adjusted ? t('調整済み') : ''].filter(Boolean).join('、')} aria-pressed={selected} aria-haspopup="menu" title={photo.name} data-label={photo.label || ''} style={style}
-    onClick={event => { void select(event); }} onContextMenu={menu} onDoubleClick={() => { void open(); }}
+    onClick={event => { if (event.detail < 2) clickSelection.current = select(event); }} onContextMenu={menu}
+    onDoubleClick={async () => {
+      const selection = clickSelection.current ?? select();
+      clickSelection.current = null;
+      if (await selection) await open(preview);
+    }}
     onKeyDown={event => { if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.stopPropagation(); menu(event); } }}>
     <span className="tile-heading">
       {flagLabel && <svg className={`photo-flag ${photo.flag === -1 ? 'flag-rejected' : 'flag-picked'}`} viewBox="0 0 24 24" role="img" aria-label={flagLabel}>

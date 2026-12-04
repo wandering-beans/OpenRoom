@@ -803,11 +803,17 @@ const loadThumbnail: ThumbnailLoader = (item, complete, failed, alive, visible, 
 function photoTile(index: number, film: boolean, style: CSSProperties) {
   const item = items[index];
   const range = film ? filmTiles : gridTiles;
-  const tile = <PhotoTile key={itemKey(item)} photo={item} index={index} film={film} selected={selectedPhotos.has(item.id)} active={selected === index}
+  const key = itemKey(item);
+  const tile = <PhotoTile key={key} photo={item} index={index} film={film} selected={selectedPhotos.has(item.id)} active={selected === index}
     adjusted={adjustedPhotos.has(item.id)} visible={() => index >= range.visibleStart && index < range.visibleEnd}
     style={film ? style : undefined} source={convertFileSrc} load={loadThumbnail} sizeLabel={bytes(item.size)}
     select={event => selectPhoto(index, event)} menu={event => { photoMenu(index, event).catch(showError); }}
-    open={async () => { if (await selectPhoto(index)) await setViewMode('loupe'); }} />;
+    open={async preview => {
+      if (items[index] !== item) return;
+      if ((selected !== index || (!review.active && selectedPhotos.size > 1)) && !await selectPhoto(index)) return;
+      if (viewMode === 'loupe' || !await allowChange() || items[selected] !== item) return;
+      await setViewMode('loupe', true, key === itemKey(item) ? preview : null);
+    }} />;
   if (film) return tile;
   return <div key={item.id} className="grid-cell" style={style}>
     {tile}
@@ -1061,6 +1067,7 @@ async function selectPhoto(index: number, event: { reviewFocus?: boolean; metaKe
   }
   if (index === selected && !event.shiftKey) {
     if (!await develop.allowChange()) return false;
+    if (selectedPhotos.size === 1 && selectedPhotos.has(items[index].id)) return true;
     selectedPhotos.clear();
     selectedPhotos.add(items[index].id);
     updateSelectionCount();
@@ -1258,7 +1265,7 @@ function updateNavigation() {
   $('film-previous').disabled = index < 0 || previous < 0;
   $('film-next').disabled = index < 0 || (next >= items.length && !hasMore);
 }
-async function setViewMode(mode: ViewMode, changeAllowed = false) {
+async function setViewMode(mode: ViewMode, changeAllowed = false, tilePreview: Preview | null = null) {
   if (develop.active && mode !== 'loupe') { await setModule('library'); if (develop.active) return; }
   if (!changeAllowed && !await allowChange()) return;
   if (mode === 'compare' || mode === 'survey') {
@@ -1275,7 +1282,8 @@ async function setViewMode(mode: ViewMode, changeAllowed = false) {
   $('viewer').hidden = mode !== 'loupe';
   $('grid-tools').hidden = mode !== 'grid';
   $('loupe-tools').hidden = mode !== 'loupe' && mode !== 'compare';
-  review.show(['compare', 'survey'].includes(mode) ? mode : '', items.filter(item => selectedPhotos.has(item.id)), items[selected]?.id);
+  if (mode === 'compare' || mode === 'survey') review.show(mode, items.filter(item => selectedPhotos.has(item.id)), items[selected]?.id);
+  else if (review.active) review.show('', [], null);
   updateSelectionCount();
   for (const id of ['grid', 'loupe', 'compare', 'survey']) {
     $(id + '-view').classList.toggle('active', mode === id);
@@ -1284,7 +1292,7 @@ async function setViewMode(mode: ViewMode, changeAllowed = false) {
   toggleFilters(mode === 'grid');
   updateNavigation();
   ++viewEpoch;
-  if (mode === 'loupe' && !develop.active) displayPhoto();
+  if (mode === 'loupe' && !develop.active) displayPhoto(tilePreview);
   else invoke('cancel_preview').catch(showError);
   if (mode === 'grid' && selected >= 0) {
     const columns = Math.max(1, Math.floor(viewport.clientWidth / Number($('tile-size').value)));
@@ -1304,14 +1312,14 @@ async function largeJob(item: Photo, bound: number, retry = false, viewVersion?:
   if (token === epoch && !result.inline_image) remember(largePreviews, key, result, 32);
   return result;
 }
-async function displayPhoto() {
+async function displayPhoto(tilePreview: Preview | null = null) {
   if (develop.active) return;
   const item = items[selected];
   if (!item || viewMode !== 'loupe') return;
   const token = ++viewEpoch;
   const image = $('full-image');
   currentPreview = null;
-  const warm=largePreviews.get(`${itemKey(item)}:1600`) || readyThumbnails.get(itemKey(item));
+  const warm = largePreviews.get(`${itemKey(item)}:1600`) ?? readyThumbnails.get(itemKey(item)) ?? tilePreview;
   if(warm) setPreviewImage(warm, itemKey(item));
   else {image.removeAttribute('src');image.hidden=true;}
   image.alt = item.name;

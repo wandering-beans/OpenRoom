@@ -874,6 +874,8 @@ export function createDevelop({
     },
     async allowChange() {
       if (exporting || leaving) return false;
+      // Leaving Develop already saved its recipe. Library navigation has no edit to flush.
+      if (!active) return saveTask ?? true;
       leaving = true; buttons();
       try { return await save(); }
       finally { leaving = false; buttons(); }
