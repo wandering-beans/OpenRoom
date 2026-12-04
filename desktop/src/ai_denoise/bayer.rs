@@ -80,6 +80,22 @@ fn load_runtime() -> Result<PathBuf> {
     Ok(model)
 }
 
+#[cfg(target_os = "macos")]
+fn coreml_cache(model: &Path) -> Result<(PathBuf, File)> {
+    use sha2::{Digest, Sha256};
+    // A weight change can preserve the ONNX graph and filename.
+    let mut digest = Sha256::new();
+    std::io::copy(&mut File::open(model)?, &mut digest)?;
+    let directory = std::env::home_dir().context("Missing user cache directory")?
+        .join("Library/Caches/local.advanced-explorer.desktop/coreml")
+        .join(format!("{:x}", digest.finalize()));
+    std::fs::create_dir_all(&directory)?;
+    let lock = File::options().create(true).truncate(false).read(true).write(true)
+        .open(directory.join(".compile.lock"))?;
+    lock.lock()?;
+    Ok((directory, lock))
+}
+
 fn session(provider: &str, model: &Path) -> Result<Session> {
     let options = Session::builder()?
         .with_intra_threads(4)?
@@ -98,9 +114,14 @@ fn session(provider: &str, model: &Path) -> Result<Session> {
                 .with_compute_units(ComputeUnits::CPUAndGPU)
                 .with_low_precision_accumulation_on_gpu(false)
                 .with_static_input_shapes(true);
-            options
-                .with_config_entry("session.disable_cpu_ep_fallback", "1")?
+            let cache = coreml_cache(model).ok();
+            let ep = match &cache {
+                Some((directory, _lock)) => ep.with_model_cache_dir(directory.to_string_lossy()),
+                None => ep,
+            };
+            return Ok(options.with_config_entry("session.disable_cpu_ep_fallback", "1")?
                 .with_execution_providers([ep.build().error_on_failure()])?
+                .commit_from_file(model)?);
         }
         #[cfg(target_os = "windows")]
         GPU_PROVIDER => return directml_session(options, model),

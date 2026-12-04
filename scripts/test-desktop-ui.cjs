@@ -1309,7 +1309,7 @@ async function run() {
     assert.ok(await page.evaluate(() => !calls.some(call => call.command === 'develop_preview')),
       'library selection and zoom must never start development');
     await page.evaluate(() => {window.holdOriginalLoad = true;});
-    assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [1], 'library only preloads the selected photo for editing');
+    assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [], 'browsing must not decode an original for Develop');
     const interactions = await page.evaluate(() => {
       const menu = id => document.querySelector(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles:true, cancelable:true }));
       return {panel:menu('#viewer'), input:menu('#search'),
@@ -1338,11 +1338,11 @@ async function run() {
     closeTo(developedFocus.x, placeholderFocus.x, 'placeholder replacement preserves panned horizontal focus', .003);
     closeTo(developedFocus.y, placeholderFocus.y, 'placeholder replacement preserves panned vertical focus', .003);
     await page.locator('#navigator-fit').evaluate(button => button.click());
-    assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [1, 2, 3, 4], 'at the beginning, prefetch only the three available successors');
-    for (const [number, ids] of [[4, [4,5,3,6,2,7,1]], [8, [8,9,7,10,6,11,5]], [1, [1,2,3,4]]]) {
+    assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [1], 'prepare only the active editor');
+    for (const number of [4, 8, 1]) {
       await page.locator('.film-tile').filter({has:page.locator('.film-number', {hasText:new RegExp(`^${number}$`)})}).click();
       await page.waitForFunction(number => calls.filter(c => c.command === 'set_develop_prefetch').at(-1)?.args.ids[0] === number, number);
-      assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), ids, 'navigation replaces the window with nearest neighbors first');
+      assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [number], 'navigation must not decode unopened neighbors');
     }
     await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-1-0-1600'));
     assert.equal(await page.locator('#develop-panel').isVisible(), true);
@@ -1458,7 +1458,7 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('.film-tile.selected img')?.src.includes('384-r3'));
     assert.equal(await page.evaluate(() => calls.filter(call => call.command === 'preview' && !call.args.large && call.args.id !== 1).length), otherCount, 'saving one recipe must not reload unrelated thumbnails');
     await page.click('#module-library');
-    assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [1], 'returning to Library releases all neighboring development inputs');
+    assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'set_develop_prefetch').at(-1).args.ids), [], 'returning to Library releases development inputs');
     await page.click('#module-develop');
     await page.waitForFunction(() => document.querySelector('#develop-exposure-value').value === '2');
     await page.waitForFunction(() => document.querySelector('#full-image').alt === document.querySelector('#view-title').textContent);

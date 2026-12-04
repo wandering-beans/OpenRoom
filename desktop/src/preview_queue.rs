@@ -24,23 +24,34 @@ pub struct Job<'a> {
     queue: &'a Queue,
     id: i64,
 }
-#[cfg(target_os = "windows")]
-fn default_capacity() -> usize {
-    if std::thread::available_parallelism().map_or(1, usize::from) >= 16 && raw_cache_headroom() { 4 } else { 2 }
+#[cfg(any(windows, test))]
+fn memory_capacity(total: u64, available: u64) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    // One large RAW decoder can retain around a GiB before encoding and editor buffers.
+    if available < 4 * GIB { 1 }
+    else if total >= 30 * GIB && available >= 8 * GIB { 4 }
+    else { 2 }
 }
 
-#[cfg(target_os = "windows")]
-pub(crate) fn raw_cache_headroom() -> bool {
+#[cfg(windows)]
+fn current_memory_capacity() -> usize {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut memory = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
-    // Four RAW workers peaked near 4 GiB in the Windows benchmark. Keep room for the editor and OS.
-    unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok()
-        && memory.ullTotalPhys >= 30 * 1024u64.pow(3)
-        && memory.ullAvailPhys >= 8 * 1024u64.pow(3)
+    if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_err() { return 1; }
+    memory_capacity(memory.ullTotalPhys, memory.ullAvailPhys)
 }
+
+#[cfg(windows)]
+fn default_capacity() -> usize {
+    let cpu_limit = if std::thread::available_parallelism().map_or(1, usize::from) >= 16 { 4 } else { 2 };
+    cpu_limit.min(current_memory_capacity())
+}
+
+#[cfg(windows)]
+pub(crate) fn raw_cache_headroom() -> bool { current_memory_capacity() == 4 }
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn raw_cache_headroom() -> bool { false }
@@ -64,13 +75,16 @@ impl Queue {
     fn new(capacity: usize, initial_capacity: usize) -> Self {
         Self {
             capacity,
-            initial_capacity,
+            initial_capacity: initial_capacity.min(capacity),
             pending: Mutex::default(),
             changed: Condvar::new(),
         }
     }
     pub(crate) fn capacity(&self) -> usize {
-        self.capacity
+        #[cfg(windows)]
+        { self.capacity.min(current_memory_capacity()) }
+        #[cfg(not(windows))]
+        { self.capacity }
     }
     pub fn enter(
         &self,
@@ -144,6 +158,14 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
+    #[test]
+    fn memory_budget_reduces_simultaneous_decoders() {
+        let gib = 1024u64.pow(3);
+        assert_eq!(memory_capacity(32 * gib, 3 * gib), 1);
+        assert_eq!(memory_capacity(16 * gib, 7 * gib), 2);
+        assert_eq!(memory_capacity(32 * gib, 8 * gib), 4);
+        assert_eq!(Queue::new(1, 2).initial_capacity, 1);
+    }
     #[test]
     fn encoding_allows_another_photo_but_keeps_its_own_slot_exclusive() {
         let queue = Queue::new(4, 2);

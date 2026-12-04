@@ -123,6 +123,9 @@ impl Entry {
         resident: &Mutex<Option<Resident>>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
+        if resident.lock().unwrap().as_ref().is_some_and(|entry| entry.key == request.base) {
+            return Ok(());
+        }
         let base = engine::read_base(
             &self.directory.path().join("base.tif"),
             self.frame.base.clone(),
@@ -154,6 +157,9 @@ pub async fn set_develop_prefetch(
     develop: State<'_, DevelopState>,
     ids: Vec<i64>,
 ) -> Reply<()> {
+    if ids.is_empty() {
+        develop.resident.lock().unwrap().take();
+    }
     start((*state).clone(), develop.prefetch.clone(), ids)
 }
 
@@ -164,9 +170,11 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
     {
         return Err("Invalid development prefetch selection".into());
     }
+    state.library.updates.editor.store(ids.first().copied().unwrap_or(0), Ordering::SeqCst);
     let Some(version) = prefetch.replace(ids.clone()) else {
         return Ok(());
     };
+    if ids.is_empty() { return Ok(()); }
     tauri::async_runtime::spawn(async move {
         let _job = prefetch.job.lock().await;
         let selected = ids.first().copied();

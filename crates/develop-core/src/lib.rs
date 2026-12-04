@@ -940,11 +940,42 @@ fn finish_preview(
         ensure!(!cancelled(), "現像対象が変更されました。");
         return Ok(frame);
     }
+    #[cfg(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal"), all(target_os = "linux", feature = "vulkan")))]
+    let use_cpu = !transform.gpu_supported(&pixels);
+    #[cfg(not(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal"), all(target_os = "linux", feature = "vulkan"))))]
+    let use_cpu = true;
+    if use_cpu && settings.film_look.is_none() && !settings.constrain_crop {
+        // Write display bytes directly. The editable float source can stay borrowed.
+        let (width, height) = pixels.dimensions();
+        let stride = width as usize * 4;
+        let mut image = RgbaImage::new(width, height);
+        let bins = image.as_mut().par_chunks_mut(stride).enumerate().with_min_len(8)
+            .try_fold(empty_histogram, |mut bins, (y, row)| -> Result<_> {
+                ensure!(!cancelled(), "現像対象が変更されました。");
+                let input = &pixels.as_raw()[y * stride..(y + 1) * stride];
+                let ny = (y as f32 + 0.5) / height as f32;
+                for (x, (src, dst)) in input.chunks_exact(4).zip(row.chunks_exact_mut(4)).enumerate() {
+                    let rgb = transform.apply([src[0], src[1], src[2]], settings, (x as f32 + 0.5) / width as f32, ny);
+                    dst[..3].copy_from_slice(&rgb.map(preview_byte));
+                    dst[3] = preview_byte(src[3]);
+                    if dst[3] != 0 {
+                        for channel in 0..3 { bins[channel][dst[channel] as usize] += 1; }
+                    }
+                }
+                Ok(bins)
+            }).try_reduce(empty_histogram, |left, right| Ok(merge_histograms(left, right)))?;
+        return Ok((image, bins));
+    }
     let processed = finish_color(pixels.into_owned(), transform, settings, info, true, cancelled)?;
     let _stage = timing::start("preview-quantize-histogram");
     let image = preview_pixels(&processed);
     let bins = histogram(&image);
     Ok((image, bins))
+}
+// Match image's float conversion, including its treatment of NaN and rounding.
+fn preview_byte(value: f32) -> u8 {
+    let value = if value < 1. { value.max(0.) } else { 1. };
+    (value * 255.).round() as u8
 }
 fn preview_pixels(processed: &Rgba32FImage) -> RgbaImage {
     let mut image = RgbaImage::new(processed.width(), processed.height());
@@ -954,9 +985,7 @@ fn preview_pixels(processed: &Rgba32FImage) -> RgbaImage {
         .zip(processed.as_raw().par_chunks(4096))
         .for_each(|(output, input)| {
             for (output, value) in output.iter_mut().zip(input) {
-                // Match image's float conversion, including its treatment of NaN and rounding.
-                let value = if *value < 1. { value.max(0.) } else { 1. };
-                *output = (value * 255.).round() as u8;
+                *output = preview_byte(*value);
             }
         });
     image
@@ -1380,6 +1409,10 @@ mod regressions {
             let borrowed = process(false, Cow::Borrowed(&working), &settings, &|| false).unwrap();
             let owned = process(false, Cow::Owned(working.clone()), &settings, &|| false).unwrap();
             assert_eq!(owned, borrowed);
+            let reference = preview_pixels(&owned);
+            let frame = render(&working, &settings, &|| false).unwrap();
+            assert_eq!(frame.info.histogram, histogram(&reference));
+            assert_eq!(frame.image, reference);
             assert_eq!(working.pixels, original);
         }
     }

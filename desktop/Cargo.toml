@@ -36,6 +36,7 @@ rand = "0.9"
 subtle = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+sha2 = "0.10"
 libc = "0.2"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSError", "NSString"] }
 keyring = { version = "3.6.3", features = ["apple-native"] }

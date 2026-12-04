@@ -4,7 +4,7 @@ import type { FolderSelection } from '../backend';
 import type { Photo, Preview, Root, PhotoMetadata } from '../models';
 
 export interface ThumbnailLoader {
-  (photo: Photo, complete: (preview: Preview) => void, failed: (error: unknown) => void, alive: () => boolean, visible: () => boolean, repair: boolean): void;
+  (photo: Photo, complete: (preview: Preview) => void, failed: (error: unknown) => void, alive: () => boolean, visible: () => boolean, repair: boolean): void | (() => void);
 }
 export function PhotoRotationButtons({ grid, disabled, rotate }: {
   grid?: boolean; disabled?: boolean; rotate?(turns: number): void;
@@ -51,13 +51,13 @@ export function PhotoTile({ photo, index, film, visible, selected, active, adjus
   }, [adjusted, loaded, preview?.path]);
   useEffect(() => {
     let mounted = true;
-    load(photo, result => { if (mounted) { setPreview(result); setFailure(''); } }, error => {
+    const dequeue = load(photo, result => { if (mounted) { setPreview(result); setFailure(''); } }, error => {
       if (!mounted) return;
       setPreview(previous => previous?.inline_image ? null : previous);
       setFailure(String(error));
       if (!attempt) setAttempt(1);
     }, () => mounted, () => inViewport.current, attempt > 0);
-    return () => { mounted = false; };
+    return () => { mounted = false; dequeue?.(); };
   }, [photo.id, photo.modified, photo.size, attempt, load]);
   return <button className={`${film ? 'film-tile' : 'tile'}${selected ? ' selected' : ''}${active ? ' active-photo' : ''}${photo.flag === -1 ? ' rejected' : ''}`}
     aria-label={[`${film ? t('フィルム ') : ''}${photo.name}`, sizeLabel, flagLabel, ratingLabel, adjusted ? t('調整済み') : ''].filter(Boolean).join('、')} aria-pressed={selected} aria-haspopup="menu" title={photo.name} data-label={photo.label || ''} style={style}

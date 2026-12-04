@@ -344,12 +344,7 @@ fn cached(request: &Request) -> Option<DevelopedPreview> {
     if !engine::raw_profile_is_current(&result.base) {
         return None;
     }
-    for path in [
-        &request.image,
-        &request.metadata,
-        &request.base,
-        &request.base_info,
-    ] {
+    for path in [&request.image, &request.base] {
         let _ = std::fs::File::open(path).and_then(|file| file.set_modified(SystemTime::now()));
     }
     Some(result)
@@ -947,7 +942,7 @@ pub fn library_pixels(
     let gain = request.camera_match().and_then(|matched| matched.gain);
     #[cfg(desktop_rtengine)]
     if let Some(result) = crate::rtengine_worker::library(&request.source, settings, gain, cancelled,
-        &|| state.library.updates.active.load(Ordering::SeqCst) == id) {
+        &|| state.library.updates.editor.load(Ordering::SeqCst) == id) {
         return result;
     }
     let temporary = tempfile::tempdir_in(&state.cache)?;

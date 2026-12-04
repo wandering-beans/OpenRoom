@@ -514,7 +514,8 @@ impl Store {
 
     pub fn lookup(&self, catalog: &Catalog, id: i64, bound: u32) -> Result<Option<Preview>> {
         let preview = self.lookup_stored(catalog, id, bound)?;
-        if let Some(preview) = &preview {
+        // Only large previews participate in age-based eviction.
+        if bound == 1600 && let Some(preview) = &preview {
             let _ = std::fs::File::open(&preview.path)
                 .and_then(|file| file.set_modified(SystemTime::now()));
         }
@@ -534,13 +535,14 @@ impl Store {
         let Some(record) = catalog.library_preview(id)? else {
             return Ok(None);
         };
-        if record.stamp != catalog.preview_stamp(id)? {
+        let current_stamp = catalog.preview_stamp(id)?;
+        if record.stamp != current_stamp {
             if revision.is_some() || catalog.preview_update(id)?.is_none() {
                 return Ok(None);
             }
             let mut old: Vec<serde_json::Value> = serde_json::from_str(&record.stamp)?;
             let mut current: Vec<serde_json::Value> =
-                serde_json::from_str(&catalog.preview_stamp(id)?)?;
+                serde_json::from_str(&current_stamp)?;
             old.pop();
             current.pop();
             if old != current {
@@ -696,10 +698,11 @@ impl Store {
         // advisory locks can still store images and never undertake exclusive reclamation.
         share(&lock)?;
         if usage.bytes + bytes > limit && evict {
+            let large_dir = self.directory.join("large");
             let mut candidates: Vec<_> = usage
                 .files
                 .keys()
-                .filter(|path| path.starts_with(self.directory.join("large")))
+                .filter(|path| path.starts_with(&large_dir))
                 .filter_map(|path| {
                     std::fs::metadata(path)
                         .and_then(|m| m.modified())
@@ -858,24 +861,23 @@ impl Store {
 
     fn referenced_images(&self, catalog: &Catalog) -> Result<std::collections::HashSet<PathBuf>> {
         let mut retained = std::collections::HashSet::new();
-        for record in catalog.library_preview_records()? {
-            if let Some(data) = record.data {
-                let images: Images = serde_json::from_str(&data)?;
-                ensure!(
-                    (images.version == VERSION || images.version.is_empty())
-                        && ["avif", "jpg"].contains(&images.extension.as_str()),
-                    "Invalid preview format"
-                );
-                for bound in [384, 1600] {
-                    retained.insert(self.path(
-                        images.disk_stamp(&record.stamp),
-                        &images.extension,
-                        bound,
-                        &images.render_version,
-                    ));
-                }
+        catalog.visit_stored_previews(|stamp, data| {
+            let images: Images = serde_json::from_str(data)?;
+            ensure!(
+                (images.version == VERSION || images.version.is_empty())
+                    && ["avif", "jpg"].contains(&images.extension.as_str()),
+                "Invalid preview format"
+            );
+            for bound in [384, 1600] {
+                retained.insert(self.path(
+                    images.disk_stamp(stamp),
+                    &images.extension,
+                    bound,
+                    &images.render_version,
+                ));
             }
-        }
+            Ok(())
+        })?;
         Ok(retained)
     }
 

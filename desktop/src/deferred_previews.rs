@@ -9,6 +9,7 @@ use tauri::{Emitter, State};
 
 pub struct Updates {
     pub active: AtomicI64,
+    pub editor: AtomicI64,
     pub generation: AtomicUsize,
     last_input: Mutex<Instant>,
     running: Mutex<bool>,
@@ -19,6 +20,7 @@ impl Default for Updates {
     fn default() -> Self {
         Self {
             active: AtomicI64::new(0),
+            editor: AtomicI64::new(0),
             generation: AtomicUsize::new(0),
             last_input: Mutex::new(Instant::now()),
             running: Mutex::new(false),
@@ -76,7 +78,7 @@ pub async fn set_preview_photo(
         if state.library.updates.active.swap(id, Ordering::SeqCst) == id { return Ok(()); }
         state.library.updates.interrupt();
         catalog.release_preview_updates(id)?;
-        if *running { return Ok(()); }
+        if *running || catalog.pending_preview_updates()?.is_empty() { return Ok(()); }
         *running = true;
         drop(running);
         std::thread::spawn(move || {
@@ -103,8 +105,8 @@ fn drain_pending(state: &AppState, updated: impl Fn(i64)) -> anyhow::Result<Opti
     let mut after = 0;
     let mut failure = None;
     let mut selection = state.library.updates.active.load(Ordering::SeqCst);
+    let catalog = Catalog::open(&state.db)?;
     loop {
-        let catalog = Catalog::open(&state.db)?;
         let mut running = state.library.updates.running.lock().unwrap();
         let active = state.library.updates.active.load(Ordering::SeqCst);
         if selection != active {

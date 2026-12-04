@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -72,8 +72,30 @@ struct Worker {
 struct Workers {
     current: Option<Worker>,
     previous: Option<Worker>,
+    idle_since: Option<Instant>,
 }
 impl Workers {
+    // One sleeper per occupied slot. Requests hold the same lock through the whole render.
+    fn used(&mut self, slot: &'static Mutex<Self>) {
+        const KEEP_WARM: Duration = Duration::from_secs(60);
+        if self.current.is_none() && self.previous.is_none() { return; }
+        if self.idle_since.replace(Instant::now()).is_some() { return; }
+        let sleeper = std::thread::Builder::new().spawn(move || {
+            let mut wait = KEEP_WARM;
+            loop {
+                std::thread::sleep(wait);
+                let mut workers = slot.lock().unwrap();
+                wait = KEEP_WARM.saturating_sub(workers.idle_since.unwrap().elapsed());
+                if wait.is_zero() {
+                    let expired = std::mem::take(&mut *workers);
+                    drop(workers);
+                    drop(expired);
+                    return;
+                }
+            }
+        });
+        if sleeper.is_err() { *self = Self::default(); }
+    }
     fn select(&mut self, source: &Path, bound: u32) {
         if bound != 384 { return; }
         if !engine::is_native_raw(source) || !crate::preview_queue::raw_cache_headroom() {
@@ -92,8 +114,8 @@ impl Workers {
         }
     }
 }
-static INTERACTIVE: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None});
-static FULL: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None});
+static INTERACTIVE: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None, idle_since: None});
+static FULL: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None, idle_since: None});
 
 fn read_frame(reader: &mut impl BufRead) -> Frame {
     let mut header = String::new();
@@ -378,7 +400,9 @@ fn request(
     };
     let mut worker = lock_workers(slot, cancelled)?;
     worker.select(&request.source, request.bound);
-    exchange(&mut worker.current, false, request, working, cancelled)
+    let result = exchange(&mut worker.current, false, request, working, cancelled);
+    worker.used(slot);
+    result
 }
 
 fn lock_workers<'a>(slot: &'a Mutex<Workers>, cancelled: &(dyn Fn() -> bool + Sync))
@@ -459,6 +483,7 @@ pub(super) fn warm_interactive(
     }
     let mut warmup = raw_request(source, 384, camera_saturation(), settings);
     exchange(&mut worker.current, false, &mut warmup, working, cancelled)?;
+    worker.used(&INTERACTIVE);
     Ok(())
 }
 
@@ -523,6 +548,7 @@ pub(super) fn raw_view(source: &Path, bound: u32, camera_saturation: Option<f32>
         ensure!(!cancelled(), "現像対象が変更されました。");
         // Drain this small response even when a newer gesture arrives, keeping the decoded sensor.
         let frame = exchange(&mut workers.current, false, &mut input, None, &|| false)?;
+        workers.used(&FULL);
         ensure!(!cancelled(), "現像対象が変更されました。");
         return raw_result(frame, &input.source);
     }
@@ -545,7 +571,9 @@ pub(super) fn try_prefetch_selected(
 ) -> Result<Option<(RenderedImage, BaseInfo)>> {
     let Ok(mut workers) = FULL.try_lock() else { return Ok(None) };
     let mut input = raw_request(source.canonicalize()?, 1600, gain, settings);
-    raw_result(exchange(&mut workers.current, false, &mut input, None, cancelled)?, &input.source).map(Some)
+    let response = exchange(&mut workers.current, false, &mut input, None, cancelled)?;
+    workers.used(&FULL);
+    raw_result(response, &input.source).map(Some)
 }
 
 // Each batch thread owns its decoder and drops it when the batch ends.
@@ -619,7 +647,10 @@ pub fn library(
             let ready = editor.current.as_ref().is_some_and(|w|
                 w.loaded.as_ref().is_some_and(|k| k.0 == source && k.1 == 384)
                 && w.source_id == crate::library_previews::file_id(source));
-            if !ready { editor.current = slot.take(); }
+            if !ready {
+                editor.current = slot.take();
+                editor.used(&INTERACTIVE);
+            }
         }
         Ok((
             image::DynamicImage::ImageRgba8(frame.image).into_rgb8(),
@@ -671,6 +702,10 @@ pub fn run(import: bool) -> Result<()> {
                 info.native_source.as_ref() == Some(&request.source),
                 "Invalid resident source"
             );
+            // An explicitly transferred base supersedes the previous image and its cached stages.
+            resident = None;
+            raw_stage = None;
+            draft_stage = None;
             Some(read_base(&mut input, info, request.bytes)?)
         } else {
             ensure!(request.bytes == 0, "Unexpected resident input bytes");
@@ -701,6 +736,7 @@ pub fn run(import: bool) -> Result<()> {
                     &request.settings, request.camera_saturation, request.region, request.shared_draft).map(Some);
             }
             raw_stage = None;
+            draft_stage = None;
             let metadata = std::fs::metadata(&request.source)?;
             let key = (
                 request.source.clone(),
@@ -712,6 +748,8 @@ pub fn run(import: bool) -> Result<()> {
                 .as_ref()
                 .is_none_or(|(previous, _)| previous != &key)
             {
+                // Free the previous resolution before allocating another full float image.
+                resident.take();
                 let _prepare = engine::timing::start("prepare");
                 let base = match transferred {
                     Some(base) => base,
@@ -825,6 +863,22 @@ mod tests {
             first.image
         );
     }
+    #[test]
+    #[ignore = "requires AE_TEST_EXECUTABLE, AE_PREVIEW_PHOTO and one idle minute"]
+    fn idle_raw_worker_exits_and_resumes_with_identical_pixels() {
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
+        let render = || raw_preview(&source, 1600, None, &Settings::default(), &|| false).unwrap().0.image;
+        let first = render();
+        let pid = FULL.lock().unwrap().current.as_ref().unwrap().child.id();
+        println!("warm RAW worker PID {pid}");
+        let start = Instant::now();
+        while FULL.lock().unwrap().current.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(70));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(render(), first);
+    }
+
     #[test]
     fn prepared_reader_validates_samples_dimensions_and_complete_payload() {
         let info = BaseInfo {

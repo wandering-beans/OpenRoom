@@ -276,7 +276,7 @@ impl ColorTransform {
         }
     }
 
-    fn gpu_supported(&self, pixels: &Rgba32FImage) -> bool {
+    pub(crate) fn gpu_supported(&self, pixels: &Rgba32FImage) -> bool {
         // A region uses the same backend as its full image, including at rounding boundaries.
         // Standalone small previews are cheaper on CPU.
         static DISABLED: OnceLock<bool> = OnceLock::new();

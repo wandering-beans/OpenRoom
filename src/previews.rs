@@ -39,6 +39,16 @@ impl Catalog {
             }))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Visit cache bindings without materializing all preview metadata at once.
+    pub fn visit_stored_previews(&self, mut visit: impl FnMut(&str, &str) -> Result<()>) -> Result<()> {
+        let mut query = self.conn.prepare("SELECT stamp,data FROM library_previews WHERE data IS NOT NULL")?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            visit(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?)?;
+        }
+        Ok(())
+    }
+
     pub fn clear_verified_preview_error(&self, id: i64, record: &PreviewRecord) -> Result<()> {
         self.conn.execute(
             "UPDATE library_previews SET error=NULL WHERE item_id=? AND stamp=? AND data=? AND error=?",
@@ -59,7 +69,7 @@ impl Catalog {
     }
     pub fn release_preview_updates(&self, active_id: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE develop_preview_updates SET ready=(item_id!=?)",
+            "UPDATE develop_preview_updates SET ready=(item_id!=?1) WHERE ready!=(item_id!=?1)",
             [active_id],
         )?;
         Ok(())

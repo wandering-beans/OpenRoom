@@ -55,7 +55,7 @@ let pendingPhotoKey: string | null = null;
 let fullDrawPending = false;
 let gridStart = -1, gridEnd = -1, filmStart = -1, filmEnd = -1;
 let gridViewportWidth = -1;
-const thumbnailJobs: ThumbnailJob[] = [];
+const thumbnailJobs = new Set<ThumbnailJob>();
 let thumbnailWorkers = 0;
 let thumbnailPumpScheduled = false;
 let preparingPreviews = false;
@@ -417,7 +417,7 @@ async function removeLibraryItems(selection: CatalogRemoval, mode: 'catalog' | '
   $('app-shell').inert = true;
   ++epoch; ++selectionEpoch; ++viewEpoch; ++qualityEpoch;
   clearTimeout(searchTimer);
-  thumbnailJobs.length = 0;
+  thumbnailJobs.clear();
   let failure: unknown, status = '', problems = '';
   try {
     await developSelectionTask;
@@ -637,7 +637,7 @@ async function refresh(keepId: number | null = null, throwErrors = false) {
   viewport.scrollTop = 0;
   filmstrip.scrollLeft = 0;
   clearTiles();
-  thumbnailJobs.length = 0;
+  thumbnailJobs.clear();
   updateSelection();
   workspaceWarning.dismiss();
   $('result-count').textContent = t("検索中…");
@@ -782,18 +782,20 @@ function scheduleScrollDraw() {
 function draw(scrollOnly = false) {
   if (viewMode === 'grid') drawGrid(scrollOnly);
   if (!filmstrip.hidden) drawFilmstrip(scrollOnly);
-  if (thumbnailJobs.length && !thumbnailPumpScheduled) pumpThumbnails();
+  if (thumbnailJobs.size && !thumbnailPumpScheduled) pumpThumbnails();
 }
 const loadThumbnail: ThumbnailLoader = (item, complete, failed, alive, visible, repair) => {
   const key = itemKey(item);
   const cached = !repair && readyThumbnails.get(key);
   if (cached) { complete(cached); return; }
-  thumbnailJobs.push({ item, key, token: epoch, complete, failed, alive, visible, repair });
+  const job = { item, key, token: epoch, complete, failed, alive, visible, repair };
+  thumbnailJobs.add(job);
   // Both views enqueue their tiles during the same draw.
   if (!thumbnailPumpScheduled) {
     thumbnailPumpScheduled = true;
     queueMicrotask(() => { thumbnailPumpScheduled = false; pumpThumbnails(); });
   }
+  return () => { thumbnailJobs.delete(job); };
 };
 function photoTile(index: number, film: boolean, visible: boolean, style: CSSProperties) {
   const item = items[index];
@@ -884,11 +886,14 @@ function thumbnail(item: Photo, repair = false, showCamera?: (preview: Preview) 
   return request;
 }
 function pumpThumbnails() {
-  while (thumbnailWorkers < 8 && thumbnailJobs.length) {
-    const firstVisible = thumbnailJobs.findIndex(job => job.visible() && job.alive());
-    // Keep spare slots for newly visible photos when only the scroll margins need work.
-    if (firstVisible < 0 && thumbnailWorkers >= 2) return;
-    const [job] = thumbnailJobs.splice(Math.max(0, firstVisible), 1);
+  while (thumbnailWorkers < 8 && thumbnailJobs.size) {
+    let job: ThumbnailJob | undefined;
+    for (const candidate of thumbnailJobs) {
+      if (candidate.visible()) { job = candidate; break; }
+      if (!job && thumbnailWorkers < 2) job = candidate;
+    }
+    if (!job) return;
+    thumbnailJobs.delete(job);
     const current = () => job.token === epoch && job.alive() && job.key === itemKey(job.item);
     if (!current()) continue;
     const cached = !job.repair && readyThumbnails.get(job.key);
@@ -1105,12 +1110,8 @@ function photoJob(item: Photo) {
   return request;
 }
 function updateDevelopPrefetch() {
-  const offsets = develop.active ? [0, 1, -1, 2, -2, 3, -3] : [0];
-  const ids = items[selected] ? offsets.flatMap(offset => {
-    const photo = items[selected + offset];
-    return photo && !photo.missing ? [photo.id] : [];
-  }) : [];
-  // Send removals immediately; the backend delays and cancels speculative decoding.
+  const photo = items[selected];
+  const ids = develop.active && photo && !photo.missing ? [photo.id] : [];
   void invoke('set_develop_prefetch', {ids}).catch(() => {});
   if (develop.active && selected >= 0 && selected + 3 >= items.length && hasMore && !loading) void more();
 }
