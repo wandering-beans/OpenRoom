@@ -1597,6 +1597,14 @@ fn prepare_batch(
                                 .library
                                 .generate_inner(state, &catalog, id, &cancelled, false, true, PreviewPriority::Import)
                                 .map(Some)
+                                .map_err(|error| {
+                                    if let Ok(source) = catalog.source_path(id)
+                                        && let Some(name) = source.file_name()
+                                    {
+                                        return error.context(name.to_string_lossy().into_owned());
+                                    }
+                                    error
+                                })
                         })();
                         if send.send((id, result)).is_err() {
                             break;
@@ -1628,7 +1636,7 @@ fn prepare_batch(
                         if !report.cancelled && !report.paused {
                             report.failed += 1;
                         }
-                        report.error = Some(error.to_string());
+                        report.error = Some(format!("{error:#}"));
                         if report.cancelled || report.paused {
                             stopped.store(true, Ordering::SeqCst);
                         }
@@ -3109,6 +3117,7 @@ mod tests {
         state.cancel.store(false, Ordering::SeqCst);
         let report = prepare_import(&state, None, |_| {}).unwrap();
         assert_eq!((report.ready, report.failed), (2, 1));
+        assert!(report.error.as_deref().unwrap().contains("broken.jpg"));
         let ids = catalog.preview_items(None, 0).unwrap();
         assert!(ids.iter().any(|id| {
             catalog

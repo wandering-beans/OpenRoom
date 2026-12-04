@@ -97,17 +97,14 @@ static FULL: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None}
 
 fn read_frame(reader: &mut impl BufRead) -> Frame {
     let mut header = String::new();
-    ensure!(
-        (&mut *reader)
-            .take(8 * 1024 * 1024 + 1)
-            .read_line(&mut header)?
-            > 0,
-        "rtengine worker disconnected"
-    );
-    ensure!(
-        header.len() <= 8 * 1024 * 1024 && header.ends_with('\n'),
-        "Invalid rtengine frame header"
-    );
+    (&mut *reader).take(8 * 1024 * 1024 + 1).read_line(&mut header)?;
+    ensure!(header.len() <= 8 * 1024 * 1024, "Invalid rtengine frame header");
+    if !header.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "rtengine worker disconnected during frame header",
+        ).into());
+    }
     let header: Header = serde_json::from_str(&header)?;
     if let Some(error) = header.error {
         anyhow::bail!("{error}");
@@ -580,22 +577,19 @@ pub fn library(
     let render = |slot: &mut Option<Worker>| {
         let _worker = engine::timing::start("import-pipe-round-trip");
         ensure!(!cancelled(), "Library preview cancelled");
-        let reply = exchange(slot, true,
-            &mut Request {
-                library: Some(true),
-                region: None,
-                shared_draft: false,
-                camera_saturation: gain,
-                source: source.to_owned(),
-                bound: 1600,
-                settings: settings.clone(),
-                prepare: false,
-                base: None,
-                bytes: 0,
-            },
-            None,
-            cancelled,
-        );
+        let mut request = raw_request(source.to_owned(), 1600, gain, settings);
+        request.library = Some(true);
+        let reply = exchange(slot, true, &mut request, None, cancelled).or_else(|error| {
+            // Decoder errors arrive as a complete error frame. Retry only a broken transport.
+            use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+            let disconnected = error.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| matches!(io.kind(), UnexpectedEof | BrokenPipe | ConnectionReset));
+            if disconnected && !cancelled() {
+                exchange(slot, true, &mut request, None, cancelled)
+            } else {
+                Err(error)
+            }
+        });
         let (frame, base) = match reply {
             Ok(Response::Rendered(frame, base)) => (frame, base),
             other => {
@@ -860,6 +854,20 @@ mod tests {
             let bytes: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
             assert!(read_base(&mut bytes.as_slice(), info.clone(), 16).is_err());
         }
+        let frame = Header {
+            base: Some(info.clone()),
+            info: Some(RenderInfo { width: 1, height: 1, histogram: Default::default(),
+                clipped_shadows: 0, clipped_highlights: 0, elapsed_ms: 0. }),
+            error: None,
+            bytes: 4,
+        };
+        let mut wire = serde_json::to_vec(&frame).unwrap();
+        wire.extend_from_slice(b"\nRGB"); // Worker stopped before the alpha byte.
+        let error = read_frame(&mut wire.as_slice()).err().unwrap();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::UnexpectedEof);
+        let source_error = br#"{"error":"failed to fill whole buffer","bytes":0}
+"#;
+        assert!(read_frame(&mut source_error.as_slice()).err().unwrap().downcast_ref::<std::io::Error>().is_none());
         let mut huge = info;
         huge.width = u32::MAX;
         huge.height = u32::MAX;
@@ -877,7 +885,7 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
         });
-        assert!(pixels().is_err());
+        assert_eq!(pixels().unwrap().0, expected, "recover the interrupted photo in the same import");
         let next = PathBuf::from(std::env::var_os("AE_SECOND_PREVIEW_PHOTO").unwrap());
         assert!(std::fs::read(&next).unwrap() != std::fs::read(&source).unwrap(), "Expected two distinct RAWs");
         let (recovered, _, gain) = library(&next, &Settings::default(), None, &|| false, &|| false).unwrap().unwrap();
