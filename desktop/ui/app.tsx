@@ -1,3 +1,4 @@
+import { bindTouchPinch } from './touch-pinch';
 import { createView } from './components/view';
 import { bindWarningBanner } from './components/WarningBanner';
 import { PhotoTile, PhotoRotationButtons, FolderTree, Properties, displayFolderPath, folderLabel, type FolderNode, type ThumbnailLoader } from './components/Library';
@@ -1476,6 +1477,20 @@ function pinchZoom(factor: number, clientX: number, clientY: number) {
   applyZoom();
   positionZoomAnchor({ x, y, clientX, clientY });
 }
+if (/^Win/.test(navigator.platform)) {
+  // WebView2 enables browser zoom shortcuts together with touchpad pinches.
+  document.addEventListener('wheel', event => {
+    if (event.ctrlKey) event.preventDefault();
+  }, { passive: false });
+  document.addEventListener('keydown', event => {
+    if (event.ctrlKey && !event.altKey && ['+', '=', '-', '0'].includes(event.key)) event.preventDefault();
+  });
+}
+bindTouchPinch($('viewer'), pinchZoom, () => {
+  zoomAnchor = null;
+  // Abandon the first finger's unfinished tool stroke when a second finger joins.
+  $('develop-overlay').dispatchEvent(new PointerEvent('pointercancel'));
+});
 let pinchScale: number | null = null;
 // WebKit emits gesture events; other webviews report trackpad pinches as Ctrl+wheel.
 $('viewer').addEventListener('wheel', event => {

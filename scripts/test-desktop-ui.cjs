@@ -1020,6 +1020,32 @@ async function run() {
     closeTo(pinchChecks.offCenterZoomed.x, pinchChecks.offCenter.x, 'zoom must preserve an off-center horizontal focus');
     closeTo(pinchChecks.offCenterZoomed.y, pinchChecks.offCenter.y, 'zoom must preserve an off-center vertical focus');
     assert.equal(await page.textContent('#zoom-level'), '', 'fit button must still reset pinch zoom');
+    if (!process.env.AE_WEBKIT) {
+      const cdp = await page.context().newCDPSession(page);
+      const photo = page.locator('#full-image');
+      const box = await photo.boundingBox();
+      const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+      const contacts = radius => [-1, 1].map((side, index) => ({x:cx + side * radius, y:cy, id:index + 1}));
+      try {
+        await cdp.send('Input.synthesizePinchGesture', {x:cx, y:cy, scaleFactor:1.5, gestureSourceType:'mouse'});
+        assert.ok((await photo.boundingBox()).width > box.width * 1.1, 'a touchpad pinch enlarges the photo');
+        await cdp.send('Input.synthesizePinchGesture', {x:cx, y:cy, scaleFactor:1/1.5, gestureSourceType:'mouse'});
+        assert.ok((await photo.boundingBox()).width < box.width * 1.1, 'reversing a touchpad pinch shrinks the photo');
+        await page.click('#navigator-fit');
+        await cdp.send('Emulation.setTouchEmulationEnabled', {enabled:true, maxTouchPoints:2});
+        await cdp.send('Input.dispatchTouchEvent', {type:'touchStart', touchPoints:contacts(40)});
+        await cdp.send('Input.dispatchTouchEvent', {type:'touchMove', touchPoints:contacts(70)});
+        closeTo((await photo.boundingBox()).width, box.width * 1.75, 'two contacts enlarge the photo', 2);
+        await cdp.send('Input.dispatchTouchEvent', {type:'touchMove', touchPoints:contacts(40)});
+        await cdp.send('Input.dispatchTouchEvent', {type:'touchEnd', touchPoints:[]});
+        closeTo((await photo.boundingBox()).width, box.width, 'two contacts shrink the photo', 2);
+        assert.equal(await page.evaluate(() => visualViewport.scale), 1, 'touch must leave the application UI at its original scale');
+      } finally {
+        await cdp.send('Emulation.setTouchEmulationEnabled', {enabled:false});
+        await cdp.detach();
+      }
+      await page.click('#navigator-fit');
+    }
     console.log('Photo pinch checks passed: wheel, WebKit gestures, focus, limits, scrolling, fit reset.');
     async function checkPhotoPan(selector) {
       const checks = await page.locator(selector).evaluate(target => {

@@ -1,3 +1,4 @@
+import { bindTouchPinch } from './touch-pinch';
 import { createView } from './components/view';
 import type { Photo, Preview, Focus } from './models';
 interface Card { photo: Photo; element: HTMLElement; heading: HTMLButtonElement; area: HTMLDivElement; image: HTMLImageElement; message: HTMLParagraphElement; attributes: HTMLSpanElement; exclude: HTMLButtonElement; zoom: number; focus: Focus; request: number; bound: number; key: string; syncedScroll?: [number, number] }
@@ -117,8 +118,13 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
       }
     };
     let pan: {x:number;y:number;left:number;top:number} | null = null, gestureScale: number | null = null;
+    if (mode === 'compare') {
+      bindTouchPinch(area, factor => {
+        choose(photo.id).then(ok => { if (ok) zoomBy(factor); });
+      }, () => { pan = null; });
+    }
     area.onpointerdown = async event => {
-      if (event.button !== 0 || mode !== 'compare') return;
+      if (event.button !== 0 || !event.isPrimary || mode !== 'compare') return;
       if (!await choose(photo.id)) return;
       if (!card.zoom || !event.buttons) return;
       area.setPointerCapture(event.pointerId);

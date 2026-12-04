@@ -648,6 +648,16 @@ fn main() {
         return;
     }
 
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "windows")]
+    let context = {
+        let mut context = context;
+        // Wry also gates WebView2 pinch input on this setting. The photo viewer handles Ctrl+wheel.
+        for window in &mut context.config_mut().app.windows {
+            window.zoom_hotkeys_enabled = true;
+        }
+        context
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -763,7 +773,7 @@ fn main() {
             preview,
             reveal
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("desktop app failed")
         .run(|app, event| {
             #[cfg(windows)]

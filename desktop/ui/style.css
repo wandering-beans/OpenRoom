@@ -133,7 +133,7 @@ input[type="range"]:disabled { cursor: default; opacity: .5; }
 .tile-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10px; margin-top: 8px; color: #333; }
 .tile-rating { display: block; text-align: left; color: #f2f2f2; font-size: 11px; letter-spacing: 1px; min-height: 15px; }
 #viewer { position: absolute; inset: 0; clip-path: inset(0); }
-#image-area { position: relative; height: 100%; padding: 17px 24px; overflow: auto; display: flex; align-items: safe center; justify-content: safe center; background: #949494; -webkit-user-select: none; user-select: none; }
+#image-area { touch-action: pan-x pan-y; position: relative; height: 100%; padding: 17px 24px; overflow: auto; display: flex; align-items: safe center; justify-content: safe center; background: #949494; -webkit-user-select: none; user-select: none; }
 #image-area img { -webkit-user-drag: none; }
 #develop-region { position: absolute; pointer-events: none; }
 #full-image { object-fit: contain; max-width: 100%; max-height: 100%; flex: none; }
