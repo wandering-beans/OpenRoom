@@ -1,5 +1,6 @@
 import { createRepairTool } from './repair-tool';
 import { RecipeThumbnail } from './components/RecipeThumbnail';
+import { FilmBasePicker } from './components/FilmBasePicker';
 import { MaskLayerActions, MaskToolIcon, maskTools, operationLabels, type MaskOperation } from './components/MaskLayerActions';
 import { createView } from './components/view';
 import { DevelopToolsLayout } from './components/DevelopToolsLayout';
@@ -142,6 +143,7 @@ export function createDevelopTools({
       "film_grain",
       "curves",
       "point_curves",
+      "film_base",
       "mixer",
       "grading",
       "grading_balance",
@@ -1008,13 +1010,20 @@ export function createDevelopTools({
   const listViews = {preset:createView($('user-presets')), snapshot:createView($('snapshot-list'))};
   const builtinPresets = [
     {id:'neutral', name:t('初期設定')}, {id:'mono', name:t('モノクロ・コントラスト')}, {id:'vivid', name:t('鮮やか')},
+    {id:'negative', name:t('ネガ反転')},
   ];
   let thumbRevision = 0;
+  let pickingFilmBase = false;
   function recipeSettings(kind: ListKind, key: string, base: Settings, defaults: Settings) {
     const result = copy(base);
     if (key === 'neutral') return copy(defaults);
     if (key === 'mono') return Object.assign(result, {monochrome:true, contrast:20});
     if (key === 'vivid') return Object.assign(result, {vibrance:25, contrast:12, sharpen:30});
+    if (key === 'negative') {
+      result.point_curves ??= [[], [], [], []];
+      result.point_curves[0] = [[0, 1], [1, 0]];
+      return result;
+    }
     const record = (kind === 'preset' ? presets : snapshots).find(r => String(r.id) === key)!;
     return Object.assign(kind === 'preset' ? result : copy(defaults), JSON.parse(record.recipe));
   }
@@ -1028,7 +1037,7 @@ export function createDevelopTools({
     }
     listViews[kind].render(rows.map(record => {
       const key = String(record.id), id = currentId;
-      return <button key={key} className="recipe-row" aria-pressed={selectedRow[kind] === key}
+      const button = <button key={key} className="recipe-row" aria-pressed={selectedRow[kind] === key}
         onClick={() => {
           selectedRow[kind] = key;
           $(preset ? 'recipe-name' : 'snapshot-name').value = record.name;
@@ -1039,6 +1048,21 @@ export function createDevelopTools({
           load={() => invoke('recipe_thumbnail', {id, settings:recipeSettings(kind,key,get().settings!,get().defaults!)})} />}
         <span>{record.name}</span>{!preset && 'created' in record && record.created && <small>{new Date(record.created).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}</small>}
       </button>;
+      if (key !== 'negative' || !id) return button;
+      const close = () => { pickingFilmBase = false; renderList('preset'); };
+      return <div className="negative-preset" key={key}>{button}
+        <button className="film-base-open" onClick={() => { pickingFilmBase = true; renderList('preset'); }}>{t('下地を指定…')}</button>
+        {pickingFilmBase && get().defaults && <FilmBasePicker id={id} defaults={get().defaults!} invoke={invoke}
+          calibrated={!!get().settings?.film_base} close={close} apply={base => {
+            if (id !== currentId) return;
+            selectedRow.preset = key;
+            edit(s => {
+              if (base && !s.film_base) Object.assign(s, recipeSettings(kind, key, s, get().defaults!));
+              s.film_base = base;
+            }, t('ネガの下地補正'));
+            close();
+          }} />}
+      </div>;
     }));
   }
   async function loadList(kind: ListKind, selectId?: number) {
@@ -1287,6 +1311,7 @@ export function createDevelopTools({
     select(id: number | null | undefined, old: Settings | null) {
       if (old) previous = copy(old);
       currentId = id ?? null;
+      pickingFilmBase = false;
       snapshots = [];
       selectedRow.snapshot = selectedRow.preset = '';
       $('snapshot-name').value = $('recipe-name').value = $('history-name').value = '';

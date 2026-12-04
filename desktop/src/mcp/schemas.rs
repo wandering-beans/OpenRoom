@@ -53,6 +53,7 @@ fn build_tools() -> Vec<Tool> {
                     ]
                 }),
                 "lens_model" => json!({"type":["string","null"],"minLength":1}),
+                "film_base" => json!({"type":["array","null"],"minItems":3,"maxItems":3,"items":{"type":"integer","minimum":1,"maximum":255},"description":"Unexposed film base sampled in sRGB, before inversion."}),
                 "raw_temperature" | "raster_temperature" | "raster_reference_temperature" =>
                     json!({"type":["number","null"],"minimum":2000,"maximum":60000,"description":"Color temperature in kelvin. Use raw_temperature for RAW and raster_temperature for rendered images."}),
                 "exposure" => json!({"type":"number","minimum":-5,"maximum":5,"description":"Exposure compensation in EV"}),

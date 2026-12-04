@@ -31,7 +31,8 @@ impl ColorTransform {
         Self::with_raw_tone(settings, false)
     }
     pub fn for_native_raw(settings: &Settings) -> Self {
-        Self::with_raw_tone(settings, true)
+        // Measure film transmission before the camera's default positive-image tone curve.
+        Self::with_raw_tone(settings, settings.film_base.is_none())
     }
     fn with_raw_tone(settings: &Settings, raw_tone: bool) -> Self {
         let raster_wb = settings.raster_temperature.map(|kelvin| {
@@ -47,12 +48,18 @@ impl ColorTransform {
         } else {
             (settings.temperature, settings.tint)
         };
-        let gains = [
+        let mut gains = [
             2f32.powf(temperature * 0.004),
             2f32.powf(-tint * 0.004),
             2f32.powf(-temperature * 0.004),
         ]
         .map(|gain| gain * exposure);
+        if let Some(base) = settings.film_base {
+            // Transmission is relative to clear film, so divide in linear light.
+            for (gain, sample) in gains.iter_mut().zip(base) {
+                *gain /= linear(f32::from(sample) / 255.);
+            }
+        }
         let has_tone = raw_tone
             || [
                 settings.contrast,
@@ -208,6 +215,9 @@ impl ColorTransform {
         for (value, gain) in rgb.iter_mut().zip(self.gains) {
             // Extended linear sRGB needs negative channels to retain colors outside its gamut.
             *value *= gain;
+            if settings.film_base.is_some() {
+                *value = value.clamp(0., 1.);
+            }
         }
         if self.has_tone {
             let luminance = luma(rgb);

@@ -29,6 +29,37 @@ fn fixture() -> WorkingImage {
     }
 }
 #[test]
+fn film_base_neutralizes_the_scan_in_preview_and_export() {
+    let mut scan = fixture();
+    scan.info.source_kind = "rtengine-raw-linear".into();
+    scan.info.camera_saturation = Some(1.3);
+    let base = [210u8, 146, 89];
+    let linear = base.map(|v| ((f32::from(v) / 255. + 0.055) / 1.055).powf(2.4));
+    for (x, _, pixel) in scan.pixels.enumerate_pixels_mut() {
+        let transmission = [1., 0.25, 0., 1.2][(x / 10) as usize];
+        *pixel = Rgba([linear[0]*transmission, linear[1]*transmission, linear[2]*transmission, 1.]);
+    }
+    let mut settings = Settings { film_base: Some([255; 3]), ..Default::default() };
+    let reference = engine::render(&scan, &settings, &|| false).unwrap();
+    assert_eq!(&reference.image.get_pixel(0, 0).0[..3], &base);
+    settings.film_base = Some(base);
+    settings.point_curves[0] = vec![[0., 1.], [1., 0.]];
+    let saved = settings.catalog_recipe().unwrap();
+    let settings: Settings = serde_json::from_str(&saved).unwrap();
+    let preview = engine::render(&scan, &settings, &|| false).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("positive.png");
+    engine::export(&scan, &settings, &path, "png").unwrap();
+    let export = image::open(path).unwrap().to_rgb8();
+    for (x, expected) in [(0, 0), (10, 118), (20, 255), (30, 0)] {
+        for &channel in preview.image.get_pixel(x, 0).0[..3].iter().chain(&export.get_pixel(x, 0).0) {
+            assert!(channel.abs_diff(expected) <= 1, "x={x}: {channel} != {expected}");
+        }
+    }
+    assert!(Settings { film_base:Some([0, 20, 40]), ..settings }.validate().is_err());
+}
+
+#[test]
 fn grading_targets_the_selected_tonal_range_and_preserves_alpha() {
     let mut base = fixture();
     let gray = [0.015, 0.214, 0.75]; // linear sRGB for a dark, middle and light gray

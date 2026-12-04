@@ -76,6 +76,8 @@ pub struct Settings {
     pub grain_roughness: f32,
     // Keep new spatial edits at the end for compatibility with existing preview cache keys.
     pub repairs: Vec<crate::repair::Spot>,
+    /// Unexposed film sampled in sRGB, before the inversion curve.
+    pub film_base: Option<[u8; 3]>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -84,6 +86,7 @@ impl Default for Settings {
             film_look: None,
             film_grain: crate::film::DEFAULT_GRAIN_STRENGTH,
             repairs: Vec::new(),
+            film_base: None,
             masks: Vec::new(),
             aspect: 0.,
             offset_x: 0.,
@@ -166,10 +169,12 @@ impl Settings {
 
     pub fn preview_cache_recipe(&self) -> Result<String> {
         let mut json = serde_json::to_string(self)?;
-        // Existing previews hash the ordered, full settings object from before spot repair.
-        if let Some(previous) = json.strip_suffix(r#","repairs":[]}"#) {
-            json.truncate(previous.len());
-            json.push('}');
+        // Keep cache keys from before film-base correction and spot repair.
+        for suffix in [r#","film_base":null}"#, r#","repairs":[]}"#] {
+            if let Some(previous) = json.strip_suffix(suffix) {
+                json.truncate(previous.len());
+                json.push('}');
+            }
         }
         Ok(json)
     }
@@ -193,6 +198,7 @@ impl Settings {
             ensure!(!model.is_empty() && model.len() < 256 && !model.contains('\0'), "Invalid lens profile name");
         }
         ensure!(self.version == 1, "Unsupported development recipe version");
+        ensure!(self.film_base.is_none_or(|rgb| !rgb.contains(&0)), "Film base channels must be 1..255");
         let range =
             |value: f32, min: f32, max: f32| value.is_finite() && (min..=max).contains(&value);
         ensure!(

@@ -143,6 +143,7 @@ bool correct_pixel(inout float4 pixel, uint index) {
         rgb = multiply(p.from_wide, toned);
     }
     rgb *= p.gains.rgb;
+    if (flags & 65536u) rgb = saturate(rgb);
     if (flags & 1u) {
         float light = luminance(rgb), pos = sqrt(clamp(light / 16.f, 0.f, 1.f)) * 4096.f;
         uint i = min(uint(pos), 4095u); float fraction = pos - float(i);

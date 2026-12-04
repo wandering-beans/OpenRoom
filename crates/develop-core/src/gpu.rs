@@ -147,7 +147,8 @@ impl ColorTransform {
             | (u32::from(self.has_mixer) << 8)
             | (u32::from(self.has_global_grading) << 9)
             | (u32::from(self.raster.is_some()) << 10)
-            | (u32::from(self.has_zone_grading) << 11);
+            | (u32::from(self.has_zone_grading) << 11)
+            | (u32::from(settings.film_base.is_some()) << 16);
         let params = Parameters {
             mask,
             dimensions_flags: [pixels.width(), pixels.height(), flags, 0],
@@ -510,6 +511,9 @@ mod tests {
             ])
         });
         let mut cases = vec![Settings::default()];
+        let mut negative = Settings { film_base: Some([210, 146, 89]), ..Default::default() };
+        negative.point_curves[0] = vec![[0., 1.], [1., 0.]];
+        cases.push(negative);
         for exposure in [-5., 2., 5.] {
             cases.push(Settings {
                 exposure,

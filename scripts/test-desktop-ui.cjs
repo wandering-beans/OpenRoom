@@ -63,7 +63,7 @@ async function run() {
       let nextHistoryId = 1;
       const savedRecipes=[];
       const defaults = {
-        film_look:null,film_grain:35,
+        film_look:null,film_grain:35,film_base:null,
         version: 1, repairs:[], masks:[], aspect:0, offset_x:0, offset_y:0, constrain_crop:false, exposure: 0, temperature: 0, tint: 0, raw_temperature: null, raw_tint: 0, raster_temperature: null, raster_reference_temperature: null, raster_tint: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
         texture: 0, clarity: 0, dehaze: 0, vibrance: 0, saturation: 0, monochrome: false,
         point_curves:[[],[],[],[]], curves: Array.from({length:4}, () => [0,.25,.5,.75,1]), mixer: Array.from({length:8}, () => [0,0,0]),
@@ -408,6 +408,14 @@ async function run() {
               return;
             }
             if (command === 'recipe_thumbnail') {
+              if (args.bound === 1600) {
+                const canvas = document.createElement('canvas');
+                canvas.width = 200; canvas.height = 100;
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = 'rgb(210,146,89)'; ctx.fillRect(0,0,100,100);
+                ctx.fillStyle = 'white'; ctx.fillRect(100,0,100,100);
+                return {inline_image:canvas.toDataURL()};
+              }
               const path = `develop-${args.id}-${args.settings.exposure}-384`;
               return {path, inline_image:window.__TAURI__.core.convertFileSrc(path)};
             }
@@ -1791,6 +1799,35 @@ async function run() {
     assert.equal(localRecipe.masks[0].adjustments.saturation,300);
     assert.ok(localRecipe.masks[0].amount > .5 && localRecipe.masks[0].amount < .7);
     assert.ok(localRecipe.crop[2]<.8);
+    const negativePreset = page.getByRole('button', {name:'ネガ反転', exact:true});
+    await negativePreset.click();
+    await page.waitForFunction(() => document.querySelector('#develop-save').disabled);
+    const inverted = await page.evaluate(async () => (await __TAURI__.core.invoke('get_develop',{id:1})).settings);
+    assert.deepEqual(inverted, {...localRecipe, point_curves:[[[0,1],[1,0]], ...localRecipe.point_curves.slice(1)]});
+    await page.getByRole('button', {name:'下地を指定…'}).click();
+    const sample = page.getByRole('button', {name:'フィルムの余白を選択'});
+    await sample.click({position:{x:150,y:50}});
+    await page.getByText(/色を測れません/).waitFor();
+    await sample.click({position:{x:25,y:50}});
+    await page.waitForFunction(() => document.querySelector('#develop-save').disabled);
+    const corrected = await page.evaluate(async () => (await __TAURI__.core.invoke('get_develop',{id:1})).settings);
+    // Chromium color management and canvas readback can differ by one code value.
+    for (const [c, expected] of [210,146,89].entries()) assert.ok(Math.abs(corrected.film_base[c] - expected) <= 2);
+    assert.deepEqual({...corrected, film_base:null}, inverted);
+    const reference = await page.evaluate(() => calls.find(c => c.command === 'recipe_thumbnail' && c.args.bound === 1600).args.settings);
+    assert.deepEqual(reference.crop, [0,0,1,1]);
+    assert.deepEqual(reference.point_curves, [[],[],[],[]]);
+    assert.deepEqual(reference.film_base, [255,255,255]);
+    await page.getByRole('button', {name:'下地を指定…'}).click();
+    await page.keyboard.press('Escape');
+    await page.locator('.film-base-dialog').waitFor({state:'detached'});
+    await page.click('#develop-undo');
+    await page.waitForFunction(() => document.querySelector('#develop-save').disabled);
+    assert.deepEqual(await page.evaluate(async () => (await __TAURI__.core.invoke('get_develop',{id:1})).settings), inverted);
+    await negativePreset.click();
+    await page.click('#develop-undo');
+    await page.waitForFunction(() => document.querySelector('#develop-save').disabled);
+    assert.deepEqual(await page.evaluate(async () => (await __TAURI__.core.invoke('get_develop',{id:1})).settings), localRecipe);
     await page.click('#presets-panel .recipe-commands button:first-child');
     await page.fill('#recipe-name','空のプリセット'); await page.click('#preset-save');
     await page.locator('#user-presets button').filter({hasText:'空のプリセット'}).waitFor();

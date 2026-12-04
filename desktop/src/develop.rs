@@ -47,6 +47,7 @@ pub struct DevelopState {
     prefetch: Arc<prefetch::Prefetch>,
     generation: Arc<AtomicUsize>,
     draft_generation: Arc<AtomicUsize>,
+    reference_generation: Arc<AtomicUsize>,
     jobs: Arc<tokio::sync::Semaphore>,
     resident: Arc<Mutex<Option<Resident>>>,
     pool: Arc<rayon::ThreadPool>,
@@ -55,6 +56,7 @@ impl DevelopState {
     fn cancel(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.draft_generation.fetch_add(1, Ordering::SeqCst);
+        self.reference_generation.fetch_add(1, Ordering::SeqCst);
     }
     pub async fn discard_previews(&self) {
         self.cancel();
@@ -71,6 +73,7 @@ impl DevelopState {
             prefetch: Arc::new(prefetch::Prefetch::default()),
             generation: Arc::new(AtomicUsize::new(0)),
             draft_generation: Arc::new(AtomicUsize::new(0)),
+            reference_generation: Arc::new(AtomicUsize::new(0)),
             jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             resident: Arc::new(Mutex::new(None)),
             pool: Arc::new(rayon::ThreadPoolBuilder::new().num_threads(4).build()?),
@@ -557,7 +560,7 @@ fn ready_frame(
 enum PreviewTarget {
     Display(u32),
     Viewport([u32; 4]),
-    RecipeThumbnail,
+    RecipePreview(u32),
 }
 
 impl PreviewTarget {
@@ -580,12 +583,16 @@ async fn render_preview(
 ) -> Reply<DevelopedPreview> {
     let _foreground = state.library.updates.foreground();
     // Releasing a slider can start the final frame while its last draft is still rendering.
-    let bound = match target { PreviewTarget::Display(bound) => bound, PreviewTarget::Viewport(_) => 0, PreviewTarget::RecipeThumbnail => 384 };
-    let generation = if bound == 384 { &develop.draft_generation } else { &develop.generation }.clone();
+    let bound = match target { PreviewTarget::Display(bound) | PreviewTarget::RecipePreview(bound) => bound, PreviewTarget::Viewport(_) => 0 };
+    let generation = match target {
+        PreviewTarget::RecipePreview(1600) => &develop.reference_generation,
+        _ if bound == 384 => &develop.draft_generation,
+        _ => &develop.generation,
+    }.clone();
     // A thumbnail yields to the next slider draft without superseding one already in flight.
     let version = match target {
-        PreviewTarget::Display(_) | PreviewTarget::Viewport(_) => generation.fetch_add(1, Ordering::SeqCst) + 1,
-        PreviewTarget::RecipeThumbnail => generation.load(Ordering::SeqCst),
+        PreviewTarget::RecipePreview(384) => generation.load(Ordering::SeqCst),
+        _ => generation.fetch_add(1, Ordering::SeqCst) + 1,
     };
     let (db, cache, renderer) = (
         state.db.clone(),
@@ -624,7 +631,7 @@ async fn render_preview(
     if generation.load(Ordering::SeqCst) != version {
         return Err("Preview cancelled".into());
     }
-    if bound == 1600 {
+    if matches!(target, PreviewTarget::Display(1600)) {
         let entry = develop.prefetch.get(id, &request);
         if let Some(entry) = entry {
             let resident = develop.resident.clone();
@@ -710,7 +717,7 @@ async fn render_preview(
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 engine::refresh_raw_profile(&mut info);
                 let source_version = request.source_version();
-                if bound == 1600 {
+                if matches!(target, PreviewTarget::Display(1600)) {
                     *library.last_develop.lock().unwrap() = Some(DisplayHandoff {
                         id, key: request.image, image: rendered.image, base: info.clone(),
                     });
@@ -869,9 +876,11 @@ pub async fn develop_preview(
 }
 #[tauri::command]
 pub async fn recipe_thumbnail(
-    state: State<'_, AppState>, develop: State<'_, DevelopState>, id: i64, settings: Settings,
+    state: State<'_, AppState>, develop: State<'_, DevelopState>, id: i64, settings: Settings, bound: Option<u32>,
 ) -> Reply<tauri::ipc::InvokeResponseBody> {
-    render_preview(&state, &develop, id, settings, PreviewTarget::RecipeThumbnail, true)
+    let bound = bound.unwrap_or(384);
+    if !matches!(bound, 384 | 1600) { return Err("Invalid recipe preview size".into()); }
+    render_preview(&state, &develop, id, settings, PreviewTarget::RecipePreview(bound), true)
         .await?.response(true).map_err(|e| e.to_string())
 }
 #[cfg(test)]
@@ -1505,11 +1514,18 @@ mod tests {
         let settings = Settings { exposure: 0.5, ..Default::default() };
         let key = |recipe: &Settings| request(state.db.clone(), state.cache.clone(), state.renderer.clone(), id, recipe, 1600).unwrap();
         let original = key(&settings);
-        let frame = tauri::async_runtime::block_on(preview_inner(&state, &DevelopState::new().unwrap(), id, settings.clone(), 1600)).unwrap();
+        let develop = DevelopState::new().unwrap();
+        let frame = tauri::async_runtime::block_on(preview_inner(&state, &develop, id, settings.clone(), 1600)).unwrap();
         let bytes = preview_bytes(&frame);
         let expected = image::load_from_memory(&bytes).unwrap().into_rgb8();
         assert!(!frame.png.is_empty());
-        assert!(state.library.last_develop.lock().unwrap().is_some());
+        let reference = Settings { film_base: Some([255; 3]), ..Default::default() };
+        let generation = develop.generation.load(Ordering::SeqCst);
+        let sample = tauri::async_runtime::block_on(render_preview(&state, &develop, id, reference, PreviewTarget::RecipePreview(1600), true)).unwrap();
+        let rgb = image::load_from_memory(&preview_bytes(&sample)).unwrap().into_rgb8();
+        assert_eq!(rgb.get_pixel(10, 10).0, [80, 120, 160]);
+        assert_eq!(develop.generation.load(Ordering::SeqCst), generation);
+        assert_eq!(state.library.last_develop.lock().unwrap().as_ref().unwrap().key, original.image);
         assert_eq!(library_pixels(&state, id, &settings, &|| false).unwrap().0, expected);
         assert!(state.library.last_develop.lock().unwrap().is_none());
         // The renderer can deliver the foreground frame inline; exercise its on-disk form.
