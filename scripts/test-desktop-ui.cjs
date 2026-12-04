@@ -511,6 +511,16 @@ async function run() {
       return tiles[0]?.textContent.includes('0000') && tiles.every(tile => tile.querySelector('img'));
     };
     await page.waitForFunction(firstGridPageReady);
+    assert.ok(await page.evaluate(async () => {
+      const viewport = document.getElementById('viewport');
+      const cell = document.querySelector('.grid-cell');
+      const last = cell.parentElement.lastElementChild;
+      viewport.scrollTop = cell.offsetHeight;
+      await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame);
+      const reused = viewport.scrollTop > 0 && cell.parentElement?.lastElementChild === last;
+      viewport.scrollTop = 0;
+      return reused;
+    }), 'a one-row scroll inside the prepared grid keeps its mounted tiles');
     const firstColdCall = await page.evaluate(() => {
       window.thumbnailGate = new Promise(resolve => { window.releaseThumbnails = resolve; });
       const first = window.calls.length;

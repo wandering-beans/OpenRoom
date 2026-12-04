@@ -29,6 +29,7 @@ module.exports = async function testCatalogRemoval(page) {
     window.extraFolders = ['Trip\\Day', 'Trip/Day'].map(path => ({root_id:1, path, count:1}));
   });
   await page.click('#add-small');
+  assert.equal(await page.locator('.folder-row[data-folder="Trip/Day"]').count(), 0, 'an unopened branch defers its descendant rows');
   await page.locator('.folder-row[data-folder="Trip"] .folder-toggle').click();
   for (const name of ['Trip\\Day', 'Trip/Day']) {
     const row = page.locator('.folder-row').filter({has:page.locator('.folder-label', {hasText:name === 'Trip/Day' ? /^Day$/ : /^Trip\\Day$/})});

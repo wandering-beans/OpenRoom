@@ -88,11 +88,9 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
     const scale = card.zoom || card.image.offsetWidth / Number(card.image.getAttribute('width'));
     if (Number.isFinite(scale) && scale > 0) zoom(Math.max(.05, Math.min(4, scale * factor)));
   }
-  async function choose(id: number) {
-    if (!await activate(id)) return false;
-    activeId = id;
-    update(photos, id);
-    return true;
+  // Changing focus updates these cards through the library selection callback.
+  function choose(id: number) {
+    return activeId === id ? Promise.resolve(true) : activate(id);
   }
   function makeCard(photo: Photo, element: HTMLElement) {
     const heading = element.querySelector<HTMLButtonElement>('.review-heading')!;

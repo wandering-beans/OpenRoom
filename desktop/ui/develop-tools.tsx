@@ -700,8 +700,7 @@ export function createDevelopTools({
     drag = null;
     draw();
   };
-  function previewSettings(settings: Settings) {
-    const value = copy(settings);
+  function previewSettings(value: Settings) {
     if (mode === 'repair') Object.assign(value, repairGeometry);
     if (mode) {
       value.crop = [0, 0, 1, 1];

@@ -75,6 +75,7 @@ export function createDevelop({
   let epoch = 0, renderToken = 0, running: false | { bound: number; viewport: boolean } = false, pending = false, timer: ReturnType<typeof setTimeout> | undefined;
   let gestureTimer: ReturnType<typeof setTimeout> | undefined, saveTimer: ReturnType<typeof setTimeout> | undefined, saveTask: Promise<boolean> | null = null, saveFailed = false, syncFailed = false, leaving = false;
   let undo: Settings[] = [], redo: Settings[] = [], clipboard: SettingsPatch | null = null, gesture: Settings | null = null, gestureOwner: HTMLElement | null = null;
+  let gestureFields: SettingKey[] | undefined;
   let interacting = false;
   let interactivePrepared = false;
   let pendingStep: {label: string} | null = null, historyRows: HistoryRow[] = [], historyToken = 0;
@@ -105,14 +106,14 @@ export function createDevelop({
     },
     busy(value){if(value!==undefined){exporting=value;buttons();}return exporting||leaving;},
   });
-  function prepareGesture(owner: HTMLElement | null) {
+  function prepareGesture(owner: HTMLElement | null, keys?: SettingKey[]) {
     if (gesture && gestureOwner !== owner) finishGesture();
     gestureOwner = owner;
-    if (!gesture && settings) gesture = clone(settings);
+    if (!gesture && settings) { gesture = clone(settings); gestureFields = keys; }
   }
-  function beginGesture(owner: HTMLElement | null = null) {
+  function beginGesture(owner: HTMLElement | null = null, keys?: SettingKey[]) {
     if (!settings || loading || leaving || exporting) return;
-    prepareGesture(owner);
+    prepareGesture(owner, keys);
     if (interacting) return;
     interacting = true;
     clearRegion();
@@ -171,7 +172,14 @@ export function createDevelop({
       settings.crop[1] = Math.min(settings.crop[1], 1 - settings.crop[3]);
     }
   }
-  const dirty = () => Boolean(settings && (pendingStep || !equal(settings, baseline)));
+  function dirty() {
+    if (!settings || !baseline) return Boolean(settings);
+    if (pendingStep) return true;
+    // A changed slider alone proves the recipe is dirty. Returning it to its saved
+    // value still needs the complete check for edits made before this gesture.
+    if (gesture && gestureFields?.some(key => !equal(settings![key], baseline![key]))) return true;
+    return !equal(settings, baseline);
+  }
   function status(text: string) {
     const label = $('develop-status');
     if (label.textContent !== text) label.textContent = text;
@@ -195,21 +203,21 @@ export function createDevelop({
     $('develop-history-list').inert = !ready;
     $('develop-history-more').disabled = !ready;
   }
-  function recordStep(previous: Settings, label?: string) {
-    if (label) { pendingStep = { label }; return; }
+  function remember(previous: Settings, label?: string, keys?: SettingKey[]) {
     if (!settings) return;
-    const changedKeys = (Object.keys(settings) as SettingKey[]).filter(key => !equal(previous[key], settings![key]));
-    const field = changedKeys.length === 1 && Object.values(fields).flat().find(row => row[0] === changedKeys[0]);
-    pendingStep = { label: field ? field[1] : changedKeys[0] === 'repairs' ? t('スポット修復') : t("設定変更") };
-  }
-  function remember(previous: Settings, label?: string) {
-    if (!equal(previous, settings)) { undo.push(previous); if (undo.length > 10) undo.shift(); redo = []; recordStep(previous, label); }
+    const candidates = keys ?? [...new Set([...Object.keys(previous), ...Object.keys(settings)])] as SettingKey[];
+    const changedKeys = candidates.filter(key => !equal(previous[key], settings![key]));
+    if (changedKeys.length) {
+      undo.push(previous); if (undo.length > 10) undo.shift(); redo = [];
+      const field = changedKeys.length === 1 && Object.values(fields).flat().find(row => row[0] === changedKeys[0]);
+      pendingStep = { label: label ?? (field ? field[1] : changedKeys[0] === 'repairs' ? t('スポット修復') : t("設定変更")) };
+    }
     buttons();
   }
   function finishGesture() {
     clearTimeout(gestureTimer);
-    if (gesture && settings) remember(gesture);
-    gesture = null; gestureOwner = null;
+    if (gesture && settings) remember(gesture, undefined, gestureFields);
+    gesture = null; gestureOwner = null; gestureFields = undefined;
     if (interacting) {
       interacting = false;
       if (running && running.bound === 384) running = false;
@@ -288,6 +296,10 @@ export function createDevelop({
   }
   function slider(path: SliderPath, label: string, min: number, max: number, step = 1, factor = 1) {
     const kelvin = path[0] === 'raw_temperature', key = path.join('-'), local = path[0] === 'local';
+    const editedFields: SettingKey[] = local ? ['masks'] : path[0] === 'curves' ? ['curves', 'point_curves']
+      : path[0] === 'raw_temperature' || path[0] === 'raw_tint'
+        ? ['raw_temperature', 'raw_tint', 'raster_temperature', 'raster_tint', 'raster_reference_temperature', 'temperature', 'tint']
+        : [path[0]];
     const directions: Record<string, string> = {
       raw_temperature: t("左：青く／右：黄色く"), raw_tint: t("左：緑へ／右：マゼンタへ"),
       exposure: t("左：暗く／右：明るく"), contrast: t("左：柔らかく／右：強く"),
@@ -320,9 +332,9 @@ export function createDevelop({
     return <AdjustmentSlider key={key} ref={controlRef(key)} id={local ? key : `develop-${key}`} label={label} title={title}
       min={min} max={max} step={step} kelvin={kelvin} local={local} angle={key === 'angle'}
       state={() => ({ value: Number((get(path) * factor).toFixed(path[0].startsWith('raw_') ? 0 : 3)), disabled: (local && !tools.selectedMask()) || (key === 'film_grain' && !!settings?.grain) || (path[0].startsWith('defringe_') && !settings?.defringe), hidden: path[0].startsWith('raw_') && !whiteBalanceReady, track: track() })}
-      prepare={prepareGesture} input={(value, input, numeric) => {
+      prepare={input => prepareGesture(input, editedFields)} input={(value, input, numeric) => {
         if (!settings || leaving || exporting || (local && !tools.selectedMask())) return;
-        beginGesture(input); put(path, value / factor);
+        beginGesture(input, editedFields); put(path, value / factor);
         if (path[0] === 'curves') settings.point_curves[path[1]] = [];
         changed(controlKeys);
         if (numeric) { clearTimeout(gestureTimer); gestureTimer = setTimeout(finishGesture, 150); }
@@ -513,7 +525,14 @@ export function createDevelop({
     }
     if (!saveFailed) status(interacting ? t("編集中") : t("原本を読み込み・現像中…"));
     try {
-      const recipe = tools.previewSettings(before ? defaults! : settings);
+      // Reuse the immutable pre-drag snapshot for fields this control cannot edit.
+      // Each in-flight preview still owns the values its slider can change.
+      let snapshot: Settings;
+      if (!before && gesture && gestureFields) {
+        snapshot = {...gesture};
+        for (const key of gestureFields) Object.assign(snapshot, {[key]: clone(settings[key])});
+      } else snapshot = clone(before ? defaults! : settings);
+      const recipe = tools.previewSettings(snapshot);
       const source = tools.missingSurround(recipe);
       const frame = await preview(recipe, previewBound, true);
       const {result} = frame;
@@ -593,8 +612,8 @@ export function createDevelop({
       const result = await invoke('get_develop', { id: item.id });
       if (selection !== epoch) return;
       $('develop-ai-denoise').hidden = !result.ai_denoise || item.missing;
-      settings = clone(result.settings); defaults = clone(result.defaults); baseline = clone(settings); revision = result.revision;
-      undo = (result.undo || []).slice(-10).map(clone);
+      settings = clone(result.settings); defaults = result.defaults; baseline = result.settings; revision = result.revision;
+      undo = (result.undo || []).slice(-10);
       loading = false; sync(); schedule(); refreshHistory();
       const token = renderToken;
       void showStored(item, revision, () => active && selection === epoch && token === renderToken && !whiteBalanceReady).catch(() => {});
@@ -618,7 +637,7 @@ export function createDevelop({
             const step = pendingStep;
             const snapshot = clone(settings), savedRecipe = {settings: snapshot, defaults: defaults!};
             const steps = [{settings: snapshot, label: pendingStep?.label || t("現像設定")}];
-            const undoSnapshot = undo.slice(-10).map(clone);
+            const undoSnapshot = undo.slice(-10);
             status(t("カタログに保存中…"));
             const nextRevision = await invoke('save_develop', { id, settings: snapshot, expectedRevision: revision, steps, undo: undoSnapshot }).catch(async failure => {
               const latest = await invoke('get_develop', {id}).catch(() => null);
@@ -689,8 +708,8 @@ export function createDevelop({
       const latest = await invoke('get_develop', {id:item.id});
       if (epoch !== selection || !conflict) return;
       finishGesture();
-      settings = clone(latest.settings); baseline = clone(settings); revision = latest.revision;
-      undo = latest.undo.slice(-10).map(clone); redo = []; pendingStep = null;
+      settings = clone(latest.settings); baseline = latest.settings; revision = latest.revision;
+      undo = latest.undo.slice(-10); redo = []; pendingStep = null;
       conflict = null; saveFailed = false; syncFailed = false;
       sync(); schedule(); refreshHistory(); saved(item.id, true, latest); status(t("保存済み"));
     } catch (failure) { error(failure); }
@@ -714,11 +733,11 @@ export function createDevelop({
   $('develop-reset').onclick = () => edit(() => { settings = clone(defaults); }, t("リセット"));
   $('develop-undo').onclick = () => {
     finishGesture(); if (!settings || !undo.length) return;
-    const previous = clone(settings); redo.push(previous); settings = undo.pop()!; recordStep(previous, t("取り消し")); changed();
+    redo.push(settings); settings = clone(undo.pop()!); pendingStep = {label: t("取り消し")}; changed();
   };
   $('develop-redo').onclick = () => {
     finishGesture(); if (!settings || !redo.length) return;
-    const previous = clone(settings); undo.push(previous); settings = redo.pop()!; recordStep(previous, t("やり直し")); changed();
+    undo.push(settings); settings = clone(redo.pop()!); pendingStep = {label: t("やり直し")}; changed();
   };
   async function copySettings(id: number) {
     if (loading || leaving || exporting) return;

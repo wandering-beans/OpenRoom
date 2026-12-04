@@ -30,6 +30,15 @@ module.exports = async function testReview(page) {
   await loaded();
   const scales = () => page.locator('.review-card img').evaluateAll(images => images.map(image => image.getBoundingClientRect().width / Number(image.getAttribute('width'))));
   assert.ok((await scales()).every(scale => Math.abs(scale - 1) < .01), 'comparison zoom is linked');
+  const message = await page.locator('#review-message').evaluateHandle(el => el.firstChild);
+  await card(2).locator('.review-image-area').evaluate(area => {
+    area.dispatchEvent(new WheelEvent('wheel', {ctrlKey:true, deltaY:-10, bubbles:true, cancelable:true}));
+  });
+  await page.waitForFunction(() => document.querySelector('.review-card.active img').offsetWidth > Number(document.querySelector('.review-card.active img').getAttribute('width')));
+  assert.ok(await message.evaluate(node => node === document.querySelector('#review-message').firstChild),
+    'pinching the active card keeps the current selection view');
+  await message.dispose();
+  await page.click('#navigator-100');
   await card(2).locator('.review-image-area').evaluate(area => {
     area.dispatchEvent(new WheelEvent('wheel', { deltaX:90, deltaY:120, bubbles:true, cancelable:true }));
   });

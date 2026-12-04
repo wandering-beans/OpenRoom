@@ -64,4 +64,30 @@ module.exports = async function testRepair(page) {
   await page.click('#develop-undo');
   await waitCount(1);
   assert.equal((await read())[0].mode, 'clone');
+  await panel.getByRole('button', { name: '閉じる' }).click();
+  const start = await page.evaluate(() => {
+    const start = calls.length;
+    const slider = document.getElementById('develop-exposure');
+    slider.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true, pointerId:1}));
+    slider.value = '.5'; slider.dispatchEvent(new Event('input', {bubbles:true}));
+    return start;
+  });
+  await page.waitForFunction(start => calls.slice(start).some(c =>
+    c.command === 'develop_preview' && c.args.bound === 384 && c.args.settings.exposure === .5), start);
+  await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointerup', {pointerId:1})));
+  await page.waitForFunction(start => calls.slice(start).some(c => c.command === 'save_develop' && c.args.settings.exposure === .5), start);
+  await page.click('#develop-undo');
+  await page.click('[data-tool="repair"]');
+  await overlay.locator('[data-handle="target"] ellipse').last().click();
+  await panel.getByRole('button', { name: '修復箇所を削除' }).click();
+  await waitCount(0);
+  const [draft, undo] = await page.evaluate(start => {
+    const events = calls.slice(start);
+    return [
+      events.find(c => c.command === 'develop_preview' && c.args.bound === 384).args.settings.repairs,
+      events.find(c => c.command === 'save_develop' && c.args.settings.exposure === .5).args.undo.at(-1).repairs,
+    ];
+  }, start);
+  assert.deepEqual(draft, undo);
+  assert.equal(draft[0].mode, 'clone', 'editing a restored recipe preserves earlier preview and save snapshots');
 };

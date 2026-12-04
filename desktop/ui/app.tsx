@@ -4,7 +4,7 @@ import { bindWarningBanner } from './components/WarningBanner';
 import { PhotoTile, PhotoRotationButtons, FolderTree, Properties, displayFolderPath, folderLabel, type FolderNode, type ThumbnailLoader } from './components/Library';
 import type { ReactNode, CSSProperties } from 'react';
 import type { CatalogRemoval, Commands, FolderSelection, TrashPlan } from './backend';
-import type { Detail, Photo, Root, Folder, Cursor, Preview, PhotoMetadata, ViewMode, Module, Focus, Query, UiState, PreviewProgress, ScanProgress, Recipe } from './models';
+import type { Detail, Photo, Root, Cursor, Preview, PhotoMetadata, ViewMode, Module, Focus, Query, UiState, PreviewProgress, ScanProgress, Recipe } from './models';
 interface Anchor extends Focus { clientX: number; clientY: number }
 interface ThumbnailJob { item: Photo; key: string; token: number; alive(): boolean; visible(): boolean; complete(result: Preview): void; failed(error: unknown): void; repair: boolean }
 import { element as $ } from './dom';
@@ -28,7 +28,8 @@ const filmTrack = $('filmstrip-track');
 const FILM_TILE_WIDTH = 83;
 const gridView = createView(grid), filmView = createView(filmTrack), foldersView = createView($('roots'));
 const detailViews = new Map<HTMLElement, ReturnType<typeof createView>>();
-let items: Photo[] = [], roots: Root[] = [], folders: Folder[] = [];
+let items: Photo[] = [], roots: Root[] = [];
+let folderTrees: {root: Root; node: FolderNode}[] = [];
 let cursor: Cursor | null = null, hasMore = false, loading = false, scanning = false;
 let pageTask: Promise<void> | null = null;
 let rootId: number | null = null, folderPath: string | null = null, selected = -1;
@@ -53,7 +54,8 @@ const thumbnailRepairs = new WeakSet<Promise<Preview>>();
 const largePreviews = new Map<string, Preview>(), photoMetadata = new Map<string, Promise<PhotoMetadata>>();
 let pendingPhotoKey: string | null = null;
 let fullDrawPending = false;
-let gridStart = -1, gridEnd = -1, filmStart = -1, filmEnd = -1;
+const gridTiles = {first: 0, end: 0, visibleStart: 0, visibleEnd: 0};
+const filmTiles = {first: 0, end: 0, visibleStart: 0, visibleEnd: 0};
 let gridViewportWidth = -1;
 const thumbnailJobs = new Set<ThumbnailJob>();
 let thumbnailWorkers = 0;
@@ -767,6 +769,7 @@ async function restartPages(token: number) {
   $('status').textContent = t("{0}枚を読み込み済み", items.length.toLocaleString());
 }
 function clearTiles() {
+  gridTiles.end = filmTiles.end = 0;
   gridView.render(null); filmView.render(null);
 }
 function scheduleDraw() {
@@ -797,10 +800,11 @@ const loadThumbnail: ThumbnailLoader = (item, complete, failed, alive, visible, 
   }
   return () => { thumbnailJobs.delete(job); };
 };
-function photoTile(index: number, film: boolean, visible: boolean, style: CSSProperties) {
+function photoTile(index: number, film: boolean, style: CSSProperties) {
   const item = items[index];
+  const range = film ? filmTiles : gridTiles;
   const tile = <PhotoTile key={itemKey(item)} photo={item} index={index} film={film} selected={selectedPhotos.has(item.id)} active={selected === index}
-    adjusted={adjustedPhotos.has(item.id)} visible={visible}
+    adjusted={adjustedPhotos.has(item.id)} visible={() => index >= range.visibleStart && index < range.visibleEnd}
     style={film ? style : undefined} source={convertFileSrc} load={loadThumbnail} sizeLabel={bytes(item.size)}
     select={event => selectPhoto(index, event)} menu={event => { photoMenu(index, event).catch(showError); }}
     open={async () => { if (await selectPhoto(index)) await setViewMode('loupe'); }} />;
@@ -818,6 +822,15 @@ function gridLayout() {
   const width = available / columns;
   return { columns, width, rowHeight: Math.max(170, Math.round(width)) };
 }
+function updateTileRange(range: typeof gridTiles, start: number, end: number, step: number, scrollOnly: boolean) {
+  range.visibleStart = start;
+  range.visibleEnd = end;
+  // Keep one row ready ahead of the viewport, refreshing the two-row buffer only when needed.
+  if (scrollOnly && range.first <= Math.max(0, start - step) && range.end >= Math.min(items.length, end + step)) return false;
+  range.first = Math.max(0, start - 2 * step);
+  range.end = Math.min(items.length, end + 2 * step);
+  return true;
+}
 function drawGrid(scrollOnly = false) {
   const { columns, width, rowHeight } = gridLayout();
   const height = Math.ceil(items.length / columns) * rowHeight;
@@ -830,11 +843,9 @@ function drawGrid(scrollOnly = false) {
   const visibleStart = Math.floor(viewport.scrollTop / rowHeight) * columns;
   const visibleEnd = Math.ceil((viewport.scrollTop + viewport.clientHeight) / rowHeight) * columns;
   if (hasMore && !loading && viewport.scrollTop + viewport.clientHeight > height - 500) more();
-  if (scrollOnly && !resized && visibleStart === gridStart && visibleEnd === gridEnd) return;
-  gridStart = visibleStart; gridEnd = visibleEnd;
-  const first = Math.max(0, visibleStart - 2 * columns), end = Math.min(items.length, visibleEnd + 2 * columns);
+  if (!updateTileRange(gridTiles, visibleStart, visibleEnd, columns, scrollOnly && !resized)) return;
   const tiles: ReactNode[] = [];
-  for (let index = first; index < end; index++) tiles.push(photoTile(index, false, index >= visibleStart && index < visibleEnd, {
+  for (let index = gridTiles.first; index < gridTiles.end; index++) tiles.push(photoTile(index, false, {
     width: `${width}px`, height: `${rowHeight}px`, left: `${index % columns * width}px`, top: `${Math.floor(index / columns) * rowHeight}px`,
   }));
   gridView.render(tiles);
@@ -845,11 +856,9 @@ function drawFilmstrip(scrollOnly = false) {
   const visibleStart = Math.floor(filmstrip.scrollLeft / FILM_TILE_WIDTH);
   const visibleEnd = Math.ceil((filmstrip.scrollLeft + filmstrip.clientWidth) / FILM_TILE_WIDTH);
   if (hasMore && !loading && filmstrip.scrollLeft + filmstrip.clientWidth > width - 350) more();
-  if (scrollOnly && visibleStart === filmStart && visibleEnd === filmEnd) return;
-  filmStart = visibleStart; filmEnd = visibleEnd;
-  const first = Math.max(0, visibleStart - 2), end = Math.min(items.length, visibleEnd + 2);
+  if (!updateTileRange(filmTiles, visibleStart, visibleEnd, 1, scrollOnly)) return;
   const tiles: ReactNode[] = [];
-  for (let index = first; index < end; index++) tiles.push(photoTile(index, true, index >= visibleStart && index < visibleEnd, { left: `${index * FILM_TILE_WIDTH}px` }));
+  for (let index = filmTiles.first; index < filmTiles.end; index++) tiles.push(photoTile(index, true, { left: `${index * FILM_TILE_WIDTH}px` }));
   filmView.render(tiles);
 }
 function ensureFilmVisible() {
@@ -907,38 +916,40 @@ function pumpThumbnails() {
 }
 
 async function loadFolders() {
-  [roots, folders] = await Promise.all([invoke('roots'), invoke('folders')]);
-  $('catalog-count').textContent = folders.filter(folder => folder.path === '').reduce((sum, folder) => sum + folder.count, 0).toLocaleString();
+  const [catalogRoots, folders] = await Promise.all([invoke('roots'), invoke('folders')]);
+  roots = catalogRoots;
+  folderTrees = roots.map(root => ({root, node: {path: '', name: folderLabel(root.path), count: 0, children: new Map()}}));
+  const byRoot = new Map(folderTrees.map(tree => [tree.root.id, tree]));
+  let count = 0;
+  for (const folder of folders) {
+    if (!folder.path) count += folder.count;
+    const tree = byRoot.get(folder.root_id);
+    if (!tree) continue;
+    let node = tree.node;
+    if (folder.path) {
+      const separator = tree.root.path.startsWith('/') ? '/' : '\\';
+      const segments = folder.path.split(separator);
+      for (const [index, name] of segments.entries()) {
+        if (!node.children.has(name)) node.children.set(name, { path: segments.slice(0, index + 1).join(separator), name, count: 0, children: new Map() });
+        node = node.children.get(name)!;
+      }
+    }
+    node.count = folder.count;
+  }
+  $('catalog-count').textContent = count.toLocaleString();
   $('no-folders').hidden = roots.length > 0;
   renderFolders();
 }
 function renderFolders() {
   const filter = $('folder-search').value.toLocaleLowerCase();
-  const trees = roots.map(root => {
-    const separator = root.path.startsWith('/') ? '/' : '\\';
-    const rootName = folderLabel(root.path);
-    const tree: FolderNode = { path: '', name: rootName, count: 0, children: new Map() };
-    for (const folder of folders.filter(folder => folder.root_id === root.id)) {
-      if (!folder.path) { tree.count = folder.count; continue; }
-      let node = tree;
-      const segments = folder.path.split(separator);
-      for (let index = 0; index < segments.length; index++) {
-        const name = segments[index];
-        if (!node.children.has(name)) node.children.set(name, { path: segments.slice(0, index + 1).join(separator), name, count: 0, children: new Map() });
-        node = node.children.get(name)!;
-      }
-      node.count = folder.count;
-    }
-    return { root, node: tree };
-  });
-  foldersView.render(<FolderTree trees={trees} filter={filter} rootId={rootId} folderPath={folderPath} allSelected={allFoldersSelected} choose={chooseFolder} menu={(selection, event) => {
+  foldersView.render(<FolderTree trees={folderTrees} filter={filter} rootId={rootId} folderPath={folderPath} allSelected={allFoldersSelected} choose={chooseFolder} menu={(selection, event) => {
       event.preventDefault();
       if (document.body.dataset.catalogBusy || confirmingChange || photoExport.busy) return;
       const target = event.currentTarget as HTMLElement;
       const rect = target.getBoundingClientRect();
       photoExport.menu(selection, 'clientX' in event ? event.clientX : rect.left, 'clientY' in event ? event.clientY : rect.bottom, target.querySelector('button.folder-label') ?? target);
   }} />);
-  updateFolderSelection();
+  $('all').classList.toggle('active', rootId === null);
 }
 function chooseFolder(root: Root, node: FolderNode) {
   selectionTarget = 'folders'; allFoldersSelected = false;
@@ -946,14 +957,6 @@ function chooseFolder(root: Root, node: FolderNode) {
   rootId = root.id; folderPath = node.path;
   $('title').textContent = t('フォルダー：{0}', node.name);
   renderFolders(); refresh();
-}
-function updateFolderSelection() {
-  $('all').classList.toggle('active', rootId === null);
-  for (const row of $('roots').querySelectorAll<HTMLElement>('[data-folder]')) {
-    const chosen = allFoldersSelected || (Number(row.dataset.root) === rootId && row.dataset.folder === folderPath);
-    row.classList.toggle('active', chosen);
-    row.querySelector('.folder-label')?.setAttribute('aria-pressed', String(chosen));
-  }
 }
 async function selectAll() {
   if (selectingAll) return;

@@ -20,7 +20,7 @@ export function PhotoRotationButtons({ grid, disabled, rotate }: {
   });
 }
 interface TileProps {
-  photo: Photo; index: number; film: boolean; visible: boolean; selected: boolean; active: boolean; adjusted: boolean; style?: CSSProperties;
+  photo: Photo; index: number; film: boolean; visible(): boolean; selected: boolean; active: boolean; adjusted: boolean; style?: CSSProperties;
   source(path: string): string; load: ThumbnailLoader; sizeLabel: string;
   select(event?: { metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean }): Promise<boolean>;
   menu(event: MouseEvent | KeyboardEvent): void; open(): Promise<void>;
@@ -56,7 +56,7 @@ export function PhotoTile({ photo, index, film, visible, selected, active, adjus
       setPreview(previous => previous?.inline_image ? null : previous);
       setFailure(String(error));
       if (!attempt) setAttempt(1);
-    }, () => mounted, () => inViewport.current, attempt > 0);
+    }, () => mounted, () => inViewport.current(), attempt > 0);
     return () => { mounted = false; dequeue?.(); };
   }, [photo.id, photo.modified, photo.size, attempt, load]);
   return <button className={`${film ? 'film-tile' : 'tile'}${selected ? ' selected' : ''}${active ? ' active-photo' : ''}${photo.flag === -1 ? ' rejected' : ''}`}
@@ -157,7 +157,9 @@ function ParentFolder({ path, trees, filter, ...controls }: FolderControls & { p
 }
 
 function FolderBranch({ root, node, depth, filter, rootId, folderPath, allSelected, choose, menu }: FolderProps) {
-  const [expanded, setExpanded] = useState(depth === 0 || Boolean(filter) || (rootId === root.id && Boolean(folderPath?.startsWith(node.path))));
+  // Mount descendants on first expansion, then keep their expansion state on collapse.
+  const [expanded, setExpanded] = useState<boolean | undefined>(
+    depth === 0 || filter || (rootId === root.id && folderPath?.startsWith(node.path)) ? true : undefined);
   if (!matches(node, filter)) return null;
   const childFilter = !filter || node.name.toLocaleLowerCase().includes(filter) ? '' : filter;
   const children = [...node.children.values()].filter(child => matches(child, childFilter));
@@ -168,11 +170,11 @@ function FolderBranch({ root, node, depth, filter, rootId, folderPath, allSelect
   return <div className="folder-branch">
     <div className={`folder-row${selected ? ' active' : ''}`} style={{ '--depth': depth } as CSSProperties} data-root={root.id} data-folder={node.path}
       onContextMenu={openMenu} onKeyDown={event => folderMenuKey(event, () => openMenu(event))}>
-      <button className="folder-toggle" aria-label={t('{0}のサブフォルダーを切り替え', node.name)} disabled={!children.length} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{children.length ? expanded ? '▾' : '▸' : '·'}</button>
+      <button className="folder-toggle" aria-label={t('{0}のサブフォルダーを切り替え', node.name)} disabled={!children.length} aria-expanded={Boolean(expanded)} onClick={() => setExpanded(!expanded)}>{children.length ? expanded ? '▾' : '▸' : '·'}</button>
       <button className="folder-label" aria-pressed={selected} aria-haspopup="menu" title={displayFolderPath(fullPath)} onClick={() => { choose(root, node); setExpanded(true); }}><span className="folder-icon" /><span>{node.name}</span></button>
       <span className="folder-count">{node.count.toLocaleString()}</span>
     </div>
-    <div hidden={!expanded}>{children.map(child => <FolderBranch key={child.path} root={root} node={child} depth={depth + 1} filter={childFilter} rootId={rootId} folderPath={folderPath} allSelected={allSelected} choose={choose} menu={menu} />)}</div>
+    <div hidden={!expanded}>{expanded !== undefined && children.map(child => <FolderBranch key={child.path} root={root} node={child} depth={depth + 1} filter={childFilter} rootId={rootId} folderPath={folderPath} allSelected={allSelected} choose={choose} menu={menu} />)}</div>
   </div>;
 }
 export function Properties({ fields }: { fields: PhotoMetadata }) {
