@@ -69,6 +69,7 @@ export interface Settings {
   monochrome: boolean;
   curves: number[][];
   point_curves: Point[][];
+  film_base: [number, number, number] | null;
   mixer: number[][];
   grading: number[][];
   grading_balance: number;

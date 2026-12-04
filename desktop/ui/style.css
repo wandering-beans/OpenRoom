@@ -707,6 +707,18 @@ input, textarea, [contenteditable]:not([contenteditable="false"]), .terms-docume
 .recipe-row span, #sync-source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .recipe-row small { margin-left: auto; font-variant-numeric: tabular-nums; color: #bbb; }
 .recipe-row[aria-pressed=true] { background: #4a4a4a; box-shadow: inset 3px 0 #ddd; }
+.negative-preset { display: flex; align-items: center; }
+.negative-preset .recipe-row { flex: 1; min-width: 0; }
+.film-base-open { flex: none; margin-right: 8px; }
+.recipe-panel:has(.recipe-editor[data-mode=manage]) .film-base-open { display: none; }
+.film-base-dialog { max-width: 92vw; max-height: 90vh; padding: 16px; background: #303030; color: #eee; border: 1px solid #777; }
+.film-base-dialog::backdrop { background: #0009; }
+.film-base-dialog h2 { margin: 0; font-size: 16px; }
+.film-base-dialog .recipe-actions { justify-content: flex-end; padding: 10px 0 0; }
+.film-base-image { display: block; position: relative; margin: auto; padding: 0; border: 0; cursor: crosshair; }
+.film-base-image img { display: block; max-width: min(80vw, 1100px); max-height: 65vh; }
+.film-base-image span { display: none; position: absolute; transform: translate(-50%, -50%); color: white; text-shadow: 0 0 2px black; pointer-events: none; }
+.film-base-image:focus-visible span { display: block; }
 .recipe-thumb { width: 39px; height: 26px; flex: none; object-fit: contain; background: #282828; }
 .recipe-thumb:not([src]) { visibility: hidden; }
 .recipe-actions { display: flex; gap: 5px; flex-wrap: wrap; padding: 4px 8px; }

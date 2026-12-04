@@ -15,6 +15,7 @@ const groups: CopyGroup[] = [
   ] },
   { label: 'カーブ', checked: true, options: [
     { label: 'パラメトリックカーブ', fields: ['curves'] }, { label: 'ポイントカーブ', fields: ['point_curves'] },
+    { label: 'ネガの下地補正', fields: ['film_base'] },
   ] },
   { label: 'カラーミキサー', checked: true, options: [{ label: 'HSL', fields: ['mixer'] }] },
   { label: 'カラーグレーディング', checked: true, options: [{ label: 'カラーグレーディング', fields: ['grading', 'grading_balance', 'grading_blending'] }] },

@@ -794,8 +794,10 @@ fn process_with<T>(
         color::ColorTransform::for_raster(settings)
     } else {
         color::ColorTransform::new(settings)
+    };
+    if settings.film_base.is_none() {
+        transform = transform.with_camera_saturation(info.camera_saturation.unwrap_or(1.));
     }
-    .with_camera_saturation(info.camera_saturation.unwrap_or(1.));
     finish(pixels, &mut transform, settings, &info)
 }
 

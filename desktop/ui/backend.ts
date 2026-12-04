@@ -88,7 +88,7 @@ export interface Commands {
   develop_history: { args: { id: number; before: number | null }; result: HistoryRow[] };
   history_settings: { args: { id: number; historyId: number }; result: Settings };
   develop_preview: { args: { id: number; settings: Settings; bound: number; region?: PreviewRegion }; result: DevelopedPreview };
-  recipe_thumbnail: { args: { id: number; settings: Settings }; result: DevelopedPreview };
+  recipe_thumbnail: { args: { id: number; settings: Settings; bound?: number }; result: DevelopedPreview };
   warm_develop_preview: { args: { id: number; settings: Settings }; result: void };
   stored_develop_preview: { args: { id: number; revision: number }; result: Preview | null };
   cancel_develop_preview: { args: undefined; result: void };
