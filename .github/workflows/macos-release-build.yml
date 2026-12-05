@@ -43,22 +43,23 @@ jobs:
           git -C "$core" fetch --depth=1 origin 543e7034a78b2d4aa344685f89cffeb15d210ca5
           git -C "$core" checkout --detach FETCH_HEAD
       - name: Restore recorded Homebrew versions on the hosted runner
+        env:
+          HOMEBREW_CURL_PATH: /usr/bin/curl
         run: |
+          # The brewed curl cannot run while its zstd keg is being replaced.
+          curl_opt="$(brew --prefix)/opt/curl"
+          if [[ -L "$curl_opt" ]]; then
+            mv "$curl_opt" "$curl_opt.openroom-ci"
+            trap 'mv "$curl_opt.openroom-ci" "$curl_opt"' EXIT
+          fi
           for formula in little-cms2 glib zstd; do
             expected=$(jq -er --arg name "$formula" '.packages[] | select(.name == $name) | .version' licenses/manifest.json)
             prefix=$(brew --prefix "$formula")
             if [[ -d "$prefix" && "$(basename "$(cd "$prefix" && pwd -P)")" != "$expected" ]]; then
-              # The runner's curl loads zstd through opt even while brew downloads its replacement.
-              if [[ "$formula" == zstd ]]; then
-                cp -R "$(cd "$prefix" && pwd -P)" "$RUNNER_TEMP/bootstrap-zstd"
-              fi
               brew uninstall --force --ignore-dependencies "$formula"
-              if [[ "$formula" == zstd ]]; then
-                ln -s "$RUNNER_TEMP/bootstrap-zstd" "$prefix"
-              fi
             fi
           done
-      - run: brew install aom inih jpeg-turbo libheif pkgconf cmake ninja gtkmm3 fftw libiptcdata lensfun exiv2 little-cms2 libomp librsvg fmt libraw glib zstd
+          brew install aom inih jpeg-turbo libheif pkgconf cmake ninja gtkmm3 fftw libiptcdata lensfun exiv2 little-cms2 libomp librsvg fmt libraw glib zstd
       - run: python3 scripts/audit-macos-dependencies.py
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
