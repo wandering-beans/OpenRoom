@@ -1,10 +1,10 @@
 {
-  "version": "0.7.29",
-  "notes": "現像画面の左側でフォルダーを切り替えられます。Qキーでスポット修復を開き、ゴミや傷をクリックするか、ブラシでなぞって消せます。\n\nWindowsでは、大きなJPEG・PNGのライブラリプレビューを縮小するときに、対応するGPUを使います。現像プレビューの色補正と表示用の画素変換もまとめて処理します。\n\n更新後に保存済みプレビューを再利用し、古いキャッシュを整理します。AIノイズ除去の比較では、拡大しても同じ位置を確認できます。",
+  "version": "0.7.30",
+  "notes": "現像画面で写真を切り替えると、原本と編集内容に合う保存済みプレビューを先に表示します。ライブラリで写真をダブルクリックしたときの待ち時間も短縮しました。\n\nネガフィルムの反転と下地の色補正を追加しました。現像設定を複数の写真に同期するボタンは、リセットの隣にあります。\n\nWindowsのタッチパッドとタッチスクリーンで、ピンチ操作による拡大・縮小に対応しました。RAWの読み込みが途中で止まったときは、該当する写真のプレビュー生成を再試行します。",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.29/OpenRoom-0.7.29-windows-x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbWt0U2lFUXVYOURqOXBXYVQ3SEdGZno0ZEZoOSthZWtUc0k4WFV2V1Z2ai9TbkpBL3gzQlhhU2x1d2xGRjRTMFc1OTlYdm9CdjlUKzFrUEYvQS9SdkFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjkxMzgxCWZpbGU6T3BlblJvb20tMC43LjI5LXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4yOQo1a0xMdVhlOVVBb1RlTmFySmg0ekN1aTlhUkcweXl5U09VTlpIYyt0bWJCNTkwNlRQVXlCRVZ4RWMxbjJ6cm05ZllYU1ZwMEt5akM0K3VWU0lNMXJCUT09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.30/OpenRoom-0.7.30-windows-x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbXJ1Z0FPZG9aendXa1hlQ1pwQUs0cHY5bVFubHhVN09lZVdCWmVOTWFnNW1jREpadFhtakRlUkhxeWZueWdTVmV6YTluYjJOUzFJb1FVbmZNM2ZCZUEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDM5NTI5CWZpbGU6T3BlblJvb20tMC43LjMwLXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zMApqbWF6YWRTVWVkell0MDVCa0pFdFNqZTdnSkZXSWtVTTNybEN5bVl5cXRLRlAvdTZQcTdNbkZWNndxMUJvNDhVM2Nwb1NaNkVmeGdKZWV0ZWZFN3ZEdz09Cg=="
     }
   }
 }

@@ -1,10 +1,10 @@
 {
-  "version": "0.7.29",
-  "notes": "現像画面の左側でフォルダーを切り替えられます。Qキーでスポット修復を開き、ゴミや傷をクリックするか、ブラシでなぞって消せます。\n\nWindowsでは、大きなJPEG・PNGのライブラリプレビューを縮小するときに、対応するGPUを使います。現像プレビューの色補正と表示用の画素変換もまとめて処理します。\n\n更新後に保存済みプレビューを再利用し、古いキャッシュを整理します。AIノイズ除去の比較では、拡大しても同じ位置を確認できます。",
+  "version": "0.7.30",
+  "notes": "現像画面で写真を切り替えると、原本と編集内容に合う保存済みプレビューを先に表示します。ライブラリで写真をダブルクリックしたときの待ち時間も短縮しました。\n\nネガフィルムの反転と下地の色補正を追加しました。現像設定を複数の写真に同期するボタンは、リセットの隣にあります。\n\nWindowsのタッチパッドとタッチスクリーンで、ピンチ操作による拡大・縮小に対応しました。RAWの読み込みが途中で止まったときは、該当する写真のプレビュー生成を再試行します。",
   "platforms": {
     "linux-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/ubuntu-v0.7.29/OpenRoom-0.7.29-linux-x86_64.AppImage",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSRzY2b01jYmFXWi8wc3NER2lJZ0dxN3FvZE01dWV0M3R4U1ZNb2VHMnBFR3RoRjZ5M1BmRC9SbkFDTmF5ZFNnOExTVVBHNVJ5MUJCd2xoN05uTFlXQXBzcG9PcFhZa0FVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjkwMjU5CWZpbGU6T3BlblJvb20tMC43LjI5LWxpbnV4LXg4Nl82NC5BcHBJbWFnZQl2ZXJzaW9uOjAuNy4yOQp4MnEzemZzTVBnU051Sy9KWTVMMS85c3ZPSms5SkRLTi9vaGlXY2pRSXEvd1M4Wlcybms3ZDAwQmczSVFBNS9aVEpEK2loMXhaSzZabzlJOCtGRXlBQT09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/ubuntu-v0.7.30/OpenRoom-0.7.30-linux-x86_64.AppImage",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSRzY2b01jYmFXWjJOeXk4V3EyaGVPYlkrVlBCVUlBcWhFak5MS0pQN05EZmk5emxFdWZwZVBLVHIvZ2xaa1dzais4cjRscnFaTkhGMDVKWDBqTEYveEI0c2JkcGR2ZkEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDM5MDUzCWZpbGU6T3BlblJvb20tMC43LjMwLWxpbnV4LXg4Nl82NC5BcHBJbWFnZQl2ZXJzaW9uOjAuNy4zMApHQTh1cGZvekptWDdWb2hTaEpOMjIzRDNqdFFvZjMrZ3lqKzQ3cHpUN3lqaGN2WE5mcWh3a3o4ZEo2c1pTQ1NkL0RRTGFXT0dVY3ZSM3NnKzc2dGpBZz09Cg=="
     }
   }
 }

@@ -1,11 +1,11 @@
 {
-  "version": "0.7.29",
-  "notes": "現像画面の左側でフォルダーを切り替えられます。Qキーでスポット修復を開き、ゴミや傷をクリックするか、ブラシでなぞって消せます。\n\nWindowsでは、大きなJPEG・PNGのライブラリプレビューを縮小するときに、対応するGPUを使います。現像プレビューの色補正と表示用の画素変換もまとめて処理します。\n\n更新後に保存済みプレビューを再利用し、古いキャッシュを整理します。AIノイズ除去の比較では、拡大しても同じ位置を確認できます。",
+  "version": "0.7.30",
+  "notes": "現像画面で写真を切り替えると、原本と編集内容に合う保存済みプレビューを先に表示します。ライブラリで写真をダブルクリックしたときの待ち時間も短縮しました。\n\nネガフィルムの反転と下地の色補正を追加しました。現像設定を複数の写真に同期するボタンは、リセットの隣にあります。\n\nWindowsのタッチパッドとタッチスクリーンで、ピンチ操作による拡大・縮小に対応しました。RAWの読み込みが途中で止まったときは、該当する写真のプレビュー生成を再試行します。",
   "minimum_macos": "26.0",
   "platforms": {
     "darwin-aarch64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.29/OpenRoom-0.7.29-macos-arm64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTako4RXNXcFFUNmY5ZnJuQm9ZYlErbTMzelZvY3NIaUlEUGxQcGdOaVFqdk9GOTRyQWJQV2hlRHRua1Fidk93cThWZFArN1g4QW1SYjhsM1kwNVlQVEtoYS9uaWRmQ2dvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjkxMDQzCWZpbGU6T3BlblJvb20tMC43LjI5LW1hY29zLWFybTY0LmFwcC50YXIuZ3oJdmVyc2lvbjowLjcuMjkKNHRsTDFleC9yYUx2ZEtaQm5hM2tuNGF4akJ5RlR3L2lTTHNxUlk2VTU0VCtyM3pEbTYyQ2ExNWl0QVordW1yeWZTeWt4TXQvYUZVaWIxcE5jMkd1RFE9PQo="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.30/OpenRoom-0.7.30-macos-arm64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTako4RXNXcFFUNlgyWGJGUHo1SzlQNEsxT0pYR0J4S3FCczRjeUplY0RNUlVhamxPUSt1Q0ppK0RTMisrakZHM2JlMlJRRGhrOEpuVDExNjdReUZTUTRTV2JzMUlZVVFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDM5MjMwCWZpbGU6T3BlblJvb20tMC43LjMwLW1hY29zLWFybTY0LmFwcC50YXIuZ3oJdmVyc2lvbjowLjcuMzAKdUFkVWpQR01LY2Y3NEN1U20veGR0NXBKbFVUNjFHandRZjBwc3NVRVo5T2tKUk92dEZDQlpCT1dnY012M1hxUTlOQklRbnVGb0hwZ05pdWtsM2ZuQUE9PQo="
     }
   }
 }
