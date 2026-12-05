@@ -90,7 +90,7 @@ export interface Commands {
   develop_preview: { args: { id: number; settings: Settings; bound: number; region?: PreviewRegion }; result: DevelopedPreview };
   recipe_thumbnail: { args: { id: number; settings: Settings; bound?: number }; result: DevelopedPreview };
   warm_develop_preview: { args: { id: number; settings: Settings }; result: void };
-  stored_develop_preview: { args: { id: number; revision: number }; result: Preview | null };
+  stored_develop_preview: { args: { id: number; revision: number; navigation?: boolean }; result: Preview | null };
   cancel_develop_preview: { args: undefined; result: void };
   set_develop_prefetch: { args: { ids: number[] }; result: void };
   develop_workflow: { args: { request: WorkflowRequest }; result: SavedRecipe[] | number | null };
@@ -120,6 +120,7 @@ export interface BackendEvent<T> { payload: T }
 declare global {
   interface Window {
     __TAURI__: {
+      window: { getCurrentWindow(): { setTitle(title: string): Promise<void> } };
       core: {
         invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
         convertFileSrc(path: string, protocol?: string): string;
@@ -187,6 +188,10 @@ export function workflow<R extends WorkflowRequest>(request: R, invoke: Invoke =
 
 export function listen<T>(event: string, handler: (event: BackendEvent<T>) => void): Promise<Unlisten> {
   return window.__TAURI__.event.listen(event, handler);
+}
+
+export function setWindowTitle(title: string) {
+  return window.__TAURI__.window.getCurrentWindow().setTitle(title);
 }
 
 export function convertFileSrc(path: string): string {

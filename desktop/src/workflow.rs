@@ -88,8 +88,10 @@ pub async fn develop_workflow(state: State<'_, AppState>, request: Request) -> R
                 fields,
             } => {
                 let patch = patch(&settings, &fields)?;
-                catalog.apply_develop_batch(&ids, &patch, "設定を同期")?;
-                Ok(json!(ids.len()))
+                let adjusted = catalog.apply_develop_batch_with_adjustments(
+                    &ids, &patch, "設定を同期", crate::library::adjusted_recipe(),
+                )?;
+                Ok(json!(adjusted))
             }
         }
     })

@@ -8,7 +8,7 @@ import { createElement, type ReactNode } from 'react';
 import { PreviewSource, workflow as nativeWorkflow } from './backend';
 import type { Invoke } from './backend';
 import type { Settings, SettingsPatch, SettingKey, Mask, Shape, Point, Crop, Edit, ErrorHandler, SavedRecipe, WorkflowRequest, DevelopedPreview } from './models';
-interface ToolOptions { invoke: Invoke; get(): { settings: Settings | null; defaults: Settings | null }; edit: Edit; interact(change: (settings: Settings) => void): void; finishGesture(): void; refresh(): void; error: ErrorHandler; selectedIds(): number[]; selectionChanged(): void; save(): Promise<boolean>; busy(value?: boolean): boolean; rendering(): boolean; status(text: string): void; saved(id: number): void }
+interface ToolOptions { invoke: Invoke; get(): { settings: Settings | null; defaults: Settings | null }; edit: Edit; interact(change: (settings: Settings) => void): void; finishGesture(): void; refresh(): void; error: ErrorHandler; selectedIds(): number[]; selectionChanged(): void; save(): Promise<boolean>; busy(value?: boolean): boolean; rendering(): boolean; status(text: string): void; synced(ids: number[], adjusted: number[]): void }
 import { gradientHandles, editGradient, type GradientHandle } from './gradient-geometry';
 interface GradientEdit { original: Shape; index: number; handle: GradientHandle }
 interface Drag { overlay?: ReturnType<typeof liveBrush>; gradient?: GradientEdit; start: Point; end: Point; original?: Crop; crop?: Crop; anchor?: Point; direction?: Point; ratio?: number; handle?: string; shape?: Shape; pan?: { bounds: DOMRect; offset: Point } }
@@ -59,7 +59,7 @@ export function createDevelopTools({
   busy,
   rendering,
   status,
-  saved,
+  synced,
 }: ToolOptions) {
   const workflow = <R extends WorkflowRequest,>(request: R) => nativeWorkflow(request, invoke);
   let mode = "",
@@ -1184,10 +1184,13 @@ export function createDevelopTools({
   let manualSync = false;
   function updateSyncSelection(source: string, count: number) {
     $('sync-targets').textContent = t('{0} → ほかの選択写真 {1}枚', source, count);
-    syncOpen.title = count ? t('ほかの{0}枚に同期…', count) : t('同期する写真を複数選択してください');
     $('develop-sync').textContent = t('{0}枚に同期', count);
-    syncOpen.disabled = $('auto-sync').disabled = !count;
-    if (!count) { $('auto-sync').checked = false; syncDialog.close(); }
+    const overLimit = count > 10_000;
+    $('sync-limit').hidden = !overLimit;
+    syncOpen.title = overLimit ? t('同期先は10,000枚まで選択できます。')
+      : count ? t('ほかの{0}枚に同期…', count) : t('同期する写真を複数選択してください');
+    syncOpen.disabled = $('auto-sync').disabled = !count || overLimit;
+    if (!count || overLimit) { $('auto-sync').checked = false; syncDialog.close(); }
   }
   function positionSyncDialog() {
     if (!syncDialog.open) return;
@@ -1203,10 +1206,10 @@ export function createDevelopTools({
   };
   window.addEventListener('resize', positionSyncDialog);
   $('sync-fields').onchange = () => { $('develop-sync').disabled = !fields('sync-fields').length; };
-  async function synchronize(settings: Settings, ids = selectedIds().filter(id => id !== currentId), keys = syncKeys) {
+  async function synchronize(settings: Settings, ids: number[], keys: SettingKey[]) {
     if (!ids.length) return;
-    await workflow({action:'apply', ids, settings:copy(settings), fields:keys});
-    for (const id of ids) saved(id);
+    const adjusted = await workflow({action:'apply', ids, settings, fields:keys});
+    synced(ids, adjusted);
     status(t("{0}枚に設定を同期しました", ids.length));
   }
   action("develop-sync", async () => {
@@ -1292,10 +1295,16 @@ export function createDevelopTools({
       });
     },
     updateSyncSelection,
-    async afterSave(settings: Settings) {
+    prepareAutoSync(previous: Settings, next: Settings) {
+      if (manualSync || !$("auto-sync").checked) return;
+      const keys = syncKeys.filter(key => JSON.stringify(previous[key]) !== JSON.stringify(next[key]));
+      if (!keys.length) return;
+      const ids = selectedIds().filter(id => id !== currentId);
+      return () => synchronize(next, ids, keys);
+    },
+    afterSave() {
       thumbRevision++;
       if (currentId && !$("sidebar").hidden) renderList("preset");
-      if (!manualSync && $("auto-sync").checked) await synchronize(settings);
     },
     select(id: number | null | undefined) {
       currentId = id ?? null;

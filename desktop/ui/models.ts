@@ -118,7 +118,7 @@ export interface ScanProgress { visited: number; indexed: number; unchanged: num
 export interface IndexProgress { after: number; processed: number; failed: number; remaining: boolean }
 export interface Facet { value: string; count: number }
 export type WorkflowRequest = { action: 'list'; item_id: number | null } | { action: 'store'; item_id: number | null; name: string; settings: Settings; fields: string[] } | { action: 'rename'; id: number; name: string } | { action: 'delete'; id: number } | { action: 'rename_history'; item_id: number; id: number; name: string } | { action: 'apply'; ids: number[]; settings: Settings; fields: string[] };
-export type WorkflowResult<R extends WorkflowRequest> = R['action'] extends 'list' ? SavedRecipe[] : R['action'] extends 'store' ? number : R['action'] extends 'apply' ? number : null;
+export type WorkflowResult<R extends WorkflowRequest> = R['action'] extends 'list' ? SavedRecipe[] : R['action'] extends 'store' ? number : R['action'] extends 'apply' ? number[] : null;
 export interface UiState { selected_ids: number[]; active_id: number | null; view: ViewMode | 'develop'; query: Query; unsaved: { annotations: boolean; develop: boolean } }
 export interface McpRequest { name: string; arguments: { ids: number[]; view: ViewMode | 'develop' } }
 export interface McpResult { updated_ids?: number[]; ui_updated?: boolean; ui_error?: string; [key: string]: unknown }

@@ -24,6 +24,7 @@ export const english = {
   "比較設定": "Comparison settings",
   "自動同期": "Auto sync",
   "同期…": "Sync\u2026",
+  "同期先は10,000枚まで選択できます。": "Select up to 10,000 sync targets.",
   "同期する写真を複数選択してください": "Select multiple photos to sync settings",
   "{0} → ほかの選択写真 {1}枚": "{0} \u2192 {1} other selected photo(s)",
   "ほかの{0}枚に同期…": "Sync to {0} other photo(s)\u2026",

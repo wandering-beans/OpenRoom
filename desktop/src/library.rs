@@ -29,16 +29,18 @@ impl AppState {
     }
 }
 
+pub(crate) fn adjusted_recipe() -> impl Fn(&str) -> bool {
+    let defaults = advanced_explorer_develop::Settings::default();
+    move |recipe| serde_json::from_str::<advanced_explorer_develop::Settings>(recipe)
+        .map_or(true, |settings| settings != defaults)
+}
+
 pub fn photo_page(
     catalog: &Catalog,
     query: &Query,
     cursor: Option<&advanced_explorer::Cursor>,
 ) -> anyhow::Result<LibraryPage> {
-    let defaults = advanced_explorer_develop::Settings::default();
-    let (page, adjusted_ids) = catalog.page_with_adjustments(query, 200, cursor, |recipe| {
-        serde_json::from_str::<advanced_explorer_develop::Settings>(recipe)
-            .map_or(true, |settings| settings != defaults)
-    })?;
+    let (page, adjusted_ids) = catalog.page_with_adjustments(query, 200, cursor, adjusted_recipe())?;
     Ok(LibraryPage { page, adjusted_ids })
 }
 

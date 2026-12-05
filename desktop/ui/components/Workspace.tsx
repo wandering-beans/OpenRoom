@@ -134,7 +134,7 @@ export function Workspace() {
         <div className="develop-bottom"><div className="develop-actions">
           <fieldset id="sync-bar" disabled />
           <button id="develop-reset">リセット</button>
-        </div></div>
+        </div><small id="sync-limit" role="status" hidden>同期先は10,000枚まで選択できます。</small></div>
       </aside>
       <aside id="library-inspector" className="library-inspector" aria-label="選択した写真の詳細" hidden>
         <details className="panel" open><summary>クイック情報</summary><div id="selection-empty" className="panel-note">写真を選択してください。</div><div id="selection-content" hidden><h2 id="selection-name"></h2><form id="annotation-form"><label>評価<select id="annotation-rating"><option value="0">未評価</option><option value="1">★</option><option value="2">★★</option><option value="3">★★★</option><option value="4">★★★★</option><option value="5">★★★★★</option></select></label><label>キーワード<input id="annotation-tags" maxLength={25600} placeholder="旅行, 作品候補" /></label><label>メモ<textarea id="annotation-memo" rows={3} maxLength={65536}></textarea></label><button id="annotation-save" type="submit">保存</button><span id="annotation-status" role="status"></span></form></div></details>

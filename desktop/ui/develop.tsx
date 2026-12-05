@@ -50,18 +50,19 @@ const fields: Record<string, [NumericSetting, string, number, number, number?][]
   ],
 };
 export function createDevelop({
-  invoke, show, viewport, showRegion, clearRegion, placeholder, showStored, selectedKey, compare, saved, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
+  invoke, show, viewport, showRegion, clearRegion, placeholder, showStored, selectedKey, compare, saved, synced, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
 }: {
   invoke: Invoke;
   show(result: DevelopedPreview, interactive: boolean, current: () => boolean): Promise<boolean>;
   viewport(): PreviewRegion | undefined;
   showRegion(result: DevelopedPreview, current: () => boolean): Promise<void>;
   clearRegion(): void;
-  placeholder(item: Photo | null): void;
+  placeholder(item: Photo | null, current: () => boolean): void;
   showStored(item: Photo, revision: number, current: () => boolean): Promise<void>;
   selectedKey(): string | null;
   compare(result: DevelopedPreview | null, mode?: string): void;
-  saved(id: number, refreshPreview?: boolean, recipe?: Pick<Recipe, 'settings' | 'defaults'>): void;
+  saved(id: number, refreshPreview: boolean, recipe: Pick<Recipe, 'settings' | 'defaults'>): void;
+  synced(ids: number[], adjusted: number[]): void;
   addedPhoto(id: number): Promise<void>;
   error: ErrorHandler;
   selectedIds(): number[];
@@ -73,7 +74,8 @@ export function createDevelop({
   let loading = false, saving = false, exporting = false, before = false;
   let bound: 0 | 1600 | 'fit' = 1600;
   let epoch = 0, renderToken = 0, running: false | { bound: number; viewport: boolean } = false, pending = false, timer: ReturnType<typeof setTimeout> | undefined;
-  let gestureTimer: ReturnType<typeof setTimeout> | undefined, saveTimer: ReturnType<typeof setTimeout> | undefined, saveTask: Promise<boolean> | null = null, saveFailed = false, syncFailed = false, leaving = false;
+  let gestureTimer: ReturnType<typeof setTimeout> | undefined, saveTimer: ReturnType<typeof setTimeout> | undefined, saveTask: Promise<boolean> | null = null, saveFailed = false, leaving = false;
+  let pendingSync: (() => Promise<void>) | undefined;
   let undo: Settings[] = [], redo: Settings[] = [], clipboard: SettingsPatch | null = null, gesture: Settings | null = null, gestureOwner: HTMLElement | null = null;
   let gestureFields: SettingKey[] | undefined;
   let interacting = false;
@@ -95,7 +97,7 @@ export function createDevelop({
     lensProfiles = profiles;
     $('develop-lens-model').replaceChildren(new Option(t('自動'), ''), ...profiles.map(([name]) => new Option(lensLabel(name), name)));
   }
-  const tools = createDevelopTools({ invoke, error, edit, refresh:schedule, save, status, saved, selectedIds,
+  const tools = createDevelopTools({ invoke, error, edit, refresh:schedule, save, status, synced, selectedIds,
     selectionChanged() { finishGesture(); sync(); },
     get:()=>({settings,defaults}),
     rendering: () => Boolean(running || pending || loading || interacting),
@@ -193,7 +195,7 @@ export function createDevelop({
     $('develop-reload').hidden = !conflict;
     $<HTMLButtonElement>('develop-reload').disabled = !ready || saving;
     $('develop-save').textContent = conflict ? t("自分の変更を適用") : t("今すぐ保存");
-    $('develop-save').disabled = !ready || (!dirty() && !syncFailed) || saving;
+    $('develop-save').disabled = !ready || (!dirty() && !pendingSync) || saving;
     $('develop-undo').disabled = !ready || !undo.length;
     $('develop-redo').disabled = !ready || !redo.length;
     $('develop-paste').disabled = !ready || !clipboard;
@@ -586,7 +588,7 @@ export function createDevelop({
     autoCaSupported = false;
     rasterTemperature = null;
     whiteBalanceReady = false;
-    placeholder(next ?? null);
+    placeholder(next ?? null, () => active && selection === epoch);
     pendingHistogram = null;
     $('develop-histogram').removeAttribute('title');
     for (const channel of [0, 1, 2, 'common']) $(`develop-hist-${channel}`).setAttribute('points','0,90 255,90');
@@ -596,7 +598,7 @@ export function createDevelop({
     historyView.render(null); $('develop-history-more').hidden = true;
     $('develop-history-empty').hidden = false;
     $('develop-ai-denoise').hidden = true;
-    loading = Boolean(item); saveFailed = false; syncFailed = false; buttons();
+    loading = Boolean(item); saveFailed = false; pendingSync = undefined; buttons();
     status(item ? t("現像設定を読み込み中…") : t("写真を選択してください"));
     for (const field of $('develop-photo-info').querySelectorAll<HTMLElement>(':scope > *')) { field.textContent = '—'; field.title = t("{0}：情報なし", t(field.dataset.photoField!)); }
     if (!item) return;
@@ -624,7 +626,7 @@ export function createDevelop({
     finishGesture();
     if (saveTask) return saveTask;
     if (conflict) return Promise.resolve(false);
-    if (!item || !settings || (!dirty() && !syncFailed)) return Promise.resolve(true);
+    if (!item || !settings || (!dirty() && !pendingSync)) return Promise.resolve(true);
     saving = true; saveFailed = false; buttons();
     const selection = epoch, id = item.id;
     // Coalesce edits made during a write, and let navigation await the latest revision.
@@ -632,10 +634,11 @@ export function createDevelop({
       try {
         do {
           if (selection !== epoch || !settings) return false;
-          if (dirty() && !interacting) {
+          if (!pendingSync && dirty() && !interacting) {
             finishGesture();
             const step = pendingStep;
             const snapshot = clone(settings), savedRecipe = {settings: snapshot, defaults: defaults!};
+            const autoSync = tools.prepareAutoSync(baseline!, snapshot);
             const steps = [{settings: snapshot, label: pendingStep?.label || t("現像設定")}];
             const undoSnapshot = undo.slice(-10);
             status(t("カタログに保存中…"));
@@ -647,11 +650,13 @@ export function createDevelop({
             saved(id, false, savedRecipe);
             if (selection !== epoch) return false;
             revision = nextRevision; baseline = snapshot; if (pendingStep === step) pendingStep = null;
-            if (dirty() && !interacting) continue;
+            pendingSync = autoSync;
+            tools.afterSave();
           }
-          syncFailed = true;
-          await tools.afterSave(baseline!);
-          syncFailed = false;
+          if (pendingSync) {
+            await pendingSync();
+            pendingSync = undefined;
+          }
           if (selection !== epoch) return false;
         } while (dirty() && !interacting);
         status(interacting || dirty() ? t("編集中") : t("保存済み"));
@@ -710,7 +715,7 @@ export function createDevelop({
       finishGesture();
       settings = clone(latest.settings); baseline = latest.settings; revision = latest.revision;
       undo = latest.undo.slice(-10); redo = []; pendingStep = null;
-      conflict = null; saveFailed = false; syncFailed = false;
+      conflict = null; saveFailed = false; pendingSync = undefined;
       sync(); schedule(); refreshHistory(); saved(item.id, true, latest); status(t("保存済み"));
     } catch (failure) { error(failure); }
     finally { if (epoch === selection) { loading = false; buttons(); } }
@@ -853,11 +858,11 @@ export function createDevelop({
     if (key === 's') { event.preventDefault(); save(); }
     if (key === 'z' && !(event.target as Element).matches('input,textarea')) { event.preventDefault(); $(event.shiftKey ? 'develop-redo' : 'develop-undo').click(); }
   });
-  window.addEventListener('beforeunload', event => { if (dirty() || saving || exporting) { event.preventDefault(); event.returnValue = ''; } });
+  window.addEventListener('beforeunload', event => { if (dirty() || pendingSync || saving || exporting) { event.preventDefault(); event.returnValue = ''; } });
   buttons();
   return {
     get active() { return active; },
-    get dirty() { return dirty(); },
+    get dirty() { return dirty() || Boolean(pendingSync); },
     get busy() { return loading || saving || exporting || leaving || Boolean(gesture); },
     select,
     updateSyncSelection: tools.updateSyncSelection,

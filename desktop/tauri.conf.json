@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "OpenRoom",
-  "version": "0.7.29",
+  "version": "0.7.30",
   "identifier": "local.advanced-explorer.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -45,7 +45,7 @@
       "files": {
         "Resources/Assets.car": "icons/Assets.car"
       },
-      "bundleVersion": "39"
+      "bundleVersion": "40"
     }
   },
   "plugins": {

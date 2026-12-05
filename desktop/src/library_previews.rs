@@ -524,10 +524,10 @@ impl Store {
 
     // Only viewing a preview should refresh its eviction age, not a background import check.
     fn lookup_stored(&self, catalog: &Catalog, id: i64, bound: u32) -> Result<Option<Preview>> {
-        self.lookup_recipe(catalog, id, bound, None)
+        self.lookup_recipe(catalog, id, bound, None, false)
     }
 
-    pub(super) fn lookup_recipe(&self, catalog: &Catalog, id: i64, bound: u32, revision: Option<i64>) -> Result<Option<Preview>> {
+    pub(super) fn lookup_recipe(&self, catalog: &Catalog, id: i64, bound: u32, revision: Option<i64>, allow_previous_renderer: bool) -> Result<Option<Preview>> {
         ensure!(
             [384, 1600].contains(&bound),
             "ライブラリの表示サイズが不正です。"
@@ -535,7 +535,7 @@ impl Store {
         let Some(record) = catalog.library_preview(id)? else {
             return Ok(None);
         };
-        let current_stamp = catalog.preview_stamp(id)?;
+        let (current_stamp, current_revision) = catalog.preview_stamp_with_revision(id)?;
         if record.stamp != current_stamp {
             if revision.is_some() || catalog.preview_update(id)?.is_none() {
                 return Ok(None);
@@ -559,8 +559,9 @@ impl Store {
             return Ok(None);
         }
         if let Some(revision) = revision {
-            if images.camera_fallback || catalog.develop_recipe(id)?.1 != revision
-                || images.outdated(catalog.is_raw_photo(id)?)
+            // A navigation placeholder may use an older renderer until the original is ready.
+            if images.camera_fallback || current_revision != revision
+                || (!allow_previous_renderer && images.outdated(catalog.is_raw_photo(id)?))
             {
                 return Ok(None);
             }
@@ -1823,7 +1824,7 @@ mod tests {
         assert!(state.library.generate_explicit(&state, id).unwrap());
         let record = catalog.library_preview(id).unwrap().unwrap();
         let mut metadata: serde_json::Value = serde_json::from_str(record.data.as_deref().unwrap()).unwrap();
-        let display = |revision| state.library.lookup_recipe(&catalog, id, 1600, Some(revision)).unwrap();
+        let display = |revision| state.library.lookup_recipe(&catalog, id, 1600, Some(revision), false).unwrap();
         assert!(display(0).is_some());
         assert!(display(1).is_none());
         metadata["render_version"] = format!("{}-raw-library-v1", advanced_explorer_develop::RAW_RENDER_VERSION).into();
@@ -2327,7 +2328,8 @@ mod tests {
                 .unwrap();
             assert_eq!(state.library.lookup(&catalog, id, 1600).unwrap().is_some(), raw_developed);
             assert_eq!(state.library.early_preview(&catalog, id, false).unwrap().is_some(), raw_developed);
-            assert!(state.library.lookup_recipe(&catalog, id, 1600, Some(0)).unwrap().is_none());
+            assert!(state.library.lookup_recipe(&catalog, id, 1600, Some(0), false).unwrap().is_none());
+            assert_eq!(state.library.lookup_recipe(&catalog, id, 1600, Some(0), true).unwrap().is_some(), raw_developed);
             let offline = dir.path().join("offline");
             std::fs::rename(&root, &offline).unwrap();
             assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_some());
@@ -2585,9 +2587,13 @@ mod tests {
         let preview = state.library.lookup(&catalog, id, 1600).unwrap().unwrap();
         let bytes = std::fs::read(&preview.path).unwrap();
         assert!(!catalog.pending_library_preview_items(None, VERSION, advanced_explorer_develop::RENDER_VERSION).unwrap().contains(&id));
-        assert!(state.library.lookup_recipe(&catalog, id, 1600, Some(1)).unwrap().is_none());
+        assert!(state.library.lookup_recipe(&catalog, id, 1600, Some(1), false).unwrap().is_none());
+        let navigation = |revision| state.library.lookup_recipe(&catalog, id, 1600, Some(revision), true);
+        assert_eq!(navigation(1).unwrap().unwrap().path, preview.path);
+        assert!(navigation(0).unwrap().is_none());
         let offline = dir.path().join("offline");
         std::fs::rename(&root, &offline).unwrap();
+        assert!(!matches!(navigation(1), Ok(Some(_))));
         assert!(
             !state
                 .library

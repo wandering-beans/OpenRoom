@@ -14,13 +14,9 @@ export function RecipeThumbnail({load, waiting, version}: {
     const node = image.current!;
     node.removeAttribute('src');
     let visible = false, queued = false, disposed = false;
-    const observer = new IntersectionObserver(([entry]) => {
-      visible = entry.isIntersecting;
-      if (!visible || queued || node.hasAttribute('src')) return;
-      queued = true;
+    let timer: ReturnType<typeof setTimeout>;
+    function enqueue() {
       thumbnails = thumbnails.then(async () => {
-        // Debounce navigation and yield to interactive adjustments and their final frame.
-        await new Promise(resolve => setTimeout(resolve, 100));
         while (visible && !disposed && latest.current.waiting()) await new Promise(resolve => setTimeout(resolve, 150));
         if (!visible || disposed) return;
         const source = new PreviewSource();
@@ -41,9 +37,15 @@ export function RecipeThumbnail({load, waiting, version}: {
         } finally { source.clear(); }
       }).catch(() => { /* A missing original or a superseded draft still has a usable named row. */ })
         .finally(() => { queued = false; });
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      if (!visible || queued || node.hasAttribute('src')) return;
+      queued = true;
+      timer = setTimeout(enqueue, 100);
     });
     observer.observe(node);
-    return () => { disposed = true; observer.disconnect(); };
+    return () => { disposed = true; clearTimeout(timer); observer.disconnect(); };
   }, [version]);
   return <img className="recipe-thumb" ref={image} alt="" />;
 }

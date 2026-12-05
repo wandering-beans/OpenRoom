@@ -106,6 +106,16 @@ impl Catalog {
         patch: &serde_json::Value,
         label: &str,
     ) -> Result<()> {
+        self.apply_develop_batch_with_adjustments(ids, patch, label, |_| false).map(|_| ())
+    }
+
+    pub fn apply_develop_batch_with_adjustments(
+        &mut self,
+        ids: &[i64],
+        patch: &serde_json::Value,
+        label: &str,
+        is_adjusted: impl Fn(&str) -> bool,
+    ) -> Result<Vec<i64>> {
         ensure!(
             !ids.is_empty() && ids.len() <= 10000,
             "Select 1–10000 photos"
@@ -115,8 +125,9 @@ impl Catalog {
             "Invalid patch"
         );
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Vec<i64>> {
             let mut seen = std::collections::HashSet::new();
+            let mut adjusted = Vec::new();
             for id in ids {
                 ensure!(seen.insert(*id), "Duplicate photo");
                 let (recipe, revision) = self.develop_recipe(*id)?;
@@ -125,21 +136,23 @@ impl Catalog {
                 for (key, entry) in patch.as_object().unwrap() {
                     value[key] = entry.clone();
                 }
+                let recipe = value.to_string();
+                if is_adjusted(&recipe) { adjusted.push(*id); }
                 self.save_develop_steps(
                     *id,
                     &[HistoryEdit {
-                        recipe: value.to_string(),
+                        recipe,
                         label: label.into(),
                     }],
                     revision,
                 )?;
             }
-            Ok(())
+            Ok(adjusted)
         })();
         match result {
-            Ok(()) => {
+            Ok(adjusted) => {
                 self.conn.execute_batch("COMMIT")?;
-                Ok(())
+                Ok(adjusted)
             }
             Err(error) => {
                 self.conn.execute_batch("ROLLBACK")?;
@@ -282,10 +295,16 @@ mod tests {
         assert_eq!(catalog.develop_recipe(ids[0]).unwrap().1, 1);
         assert_eq!(catalog.develop_history(ids[0], None).unwrap().len(), 2);
         catalog.apply_develop_batch(&ids, &patch, "同期").unwrap();
+        // Only the first photo keeps another adjustment when exposure is reset.
+        let adjusted = catalog.apply_develop_batch_with_adjustments(
+            &ids, &serde_json::json!({"exposure":0}), "同期",
+            |recipe| serde_json::from_str::<serde_json::Value>(recipe).unwrap()["contrast"] == 20,
+        ).unwrap();
+        assert_eq!(adjusted, [ids[0]]);
         let saved: serde_json::Value =
             serde_json::from_str(&catalog.develop_recipe(ids[0]).unwrap().0.unwrap()).unwrap();
         assert_eq!(saved["contrast"], 20);
-        assert_eq!(saved["exposure"], 1.25);
+        assert_eq!(saved["exposure"], 0);
         catalog
             .store_recipe(None, "部分プリセット", &patch.to_string())
             .unwrap();

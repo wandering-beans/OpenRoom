@@ -122,12 +122,16 @@ impl Catalog {
     }
 
     pub fn preview_stamp(&self, id: i64) -> Result<String> {
+        Ok(self.preview_stamp_with_revision(id)?.0)
+    }
+
+    pub fn preview_stamp_with_revision(&self, id: i64) -> Result<(String, i64)> {
         let values = self.conn.query_row(
             "SELECT r.path,i.path,i.size,i.modified,i.identity,COALESCE(d.revision,0) FROM items i JOIN roots r ON r.id=i.root_id LEFT JOIN develop_edits d ON d.item_id=i.id WHERE i.id=?",
             [id],
             |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?)),
         )?;
-        Ok(serde_json::to_string(&values)?)
+        Ok((serde_json::to_string(&values)?, values.5))
     }
 
     pub fn is_raw_photo(&self, id: i64) -> Result<bool> {

@@ -811,11 +811,11 @@ async fn render_preview(
     .await
 }
 #[tauri::command]
-pub async fn stored_develop_preview(state: State<'_, AppState>, id: i64, revision: i64) -> Reply<Option<Preview>> {
+pub async fn stored_develop_preview(state: State<'_, AppState>, id: i64, revision: i64, navigation: Option<bool>) -> Reply<Option<Preview>> {
     let state = (*state).clone();
     work(move || {
         let catalog = Catalog::open(&state.db)?;
-        state.library.lookup_recipe(&catalog, id, 1600, Some(revision))
+        state.library.lookup_recipe(&catalog, id, 1600, Some(revision), navigation.unwrap_or(false))
     }).await
 }
 

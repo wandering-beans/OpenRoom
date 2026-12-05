@@ -16,7 +16,7 @@ import { startMcp } from "./mcp";
 import { createPreferences } from "./components/Preferences";
 import { initSidebar } from "./sidebar";
 import { createReview } from "./review";
-import { invoke as nativeInvoke, convertFileSrc, listen, PreviewSource } from './backend';
+import { invoke as nativeInvoke, convertFileSrc, listen, PreviewSource, setWindowTitle } from './backend';
 function invoke<K extends keyof Commands>(name: K, ...args: Commands[K]['args'] extends undefined ? [] : [Commands[K]['args']]): Promise<Commands[K]['result']> {
   return nativeInvoke(name, ...args).catch(error => Promise.reject(errorText(error)));
 }
@@ -38,7 +38,6 @@ let selectionIntent = 0, selectingAll = false;
 let aiIds: number[] = [], developSelectionTask = Promise.resolve();
 const selectedPhotos = new Set<number>();
 const adjustedPhotos = new Set<number>();
-const adjustmentRequests = new Map<number, Promise<Recipe>>();
 let libraryImageKey: string | null = null;
 let viewMode: ViewMode = 'loupe', zoom = 0, currentPreview: Preview | null = null;
 let zoomAnchor: Anchor | null = null;
@@ -171,7 +170,7 @@ const develop = createDevelop({
     } else image.removeAttribute('src');
     applyZoom();
   },
-  placeholder(item) {
+  placeholder(item, current) {
     sourceSize = null;
     const key = item && itemKey(item);
     const image = $('full-image');
@@ -189,10 +188,20 @@ const develop = createDevelop({
       libraryImageKey = null;
       image.hidden = true;
       image.removeAttribute('src');
+      if (item) {
+        const showThumbnail = (frame: Preview) => {
+          if (!current() || currentPreview || key !== itemKey(item)) return;
+          currentPreview = frame;
+          setPreviewImage(frame, key);
+          image.alt = item.name;
+          $('view-message').hidden = true;
+        };
+        thumbnail(item, false, showThumbnail).then(showThumbnail).catch(() => {});
+      }
     }
   },
   async showStored(item, revision, current) {
-    const preview = await invoke('stored_develop_preview', {id:item.id, revision});
+    const preview = await invoke('stored_develop_preview', {id:item.id, revision, navigation:true});
     if (!preview || !current()) return;
     const src = convertFileSrc(preview.path);
     const image = $('full-image');
@@ -236,38 +245,33 @@ const develop = createDevelop({
     showDevelopNavigator();
     return true;
   },
-  saved(id, refreshPreview = true, recipe) {
+  synced(ids, adjusted) {
+    const targets = new Set(ids);
+    for (const id of targets) adjustedPhotos.delete(id);
+    for (const id of adjusted) adjustedPhotos.add(id);
+    invalidatePhotoPreviews(targets);
+  },
+  saved(id, refreshPreview, recipe) {
     workspaceWarning.dismiss();
     updateAdjustmentBadge(id, recipe);
-    if (refreshPreview) invalidatePhotoPreview(id);
+    if (refreshPreview) invalidatePhotoPreviews(new Set([id]));
   },
 });
-function updateAdjustmentBadge(id: number, recipe?: Pick<Recipe, 'settings' | 'defaults'>) {
-  const apply = ({settings, defaults}: Pick<Recipe, 'settings' | 'defaults'>) => {
-    const adjusted = (Object.keys(defaults) as (keyof typeof defaults)[])
-      .some(key => JSON.stringify(settings[key]) !== JSON.stringify(defaults[key]));
-    if (adjustedPhotos.has(id) === adjusted) return;
-    if (adjusted) adjustedPhotos.add(id); else adjustedPhotos.delete(id);
-    scheduleDraw();
-  };
-  if (recipe) { adjustmentRequests.delete(id); apply(recipe); return; }
-  const token = epoch;
-  const request = invoke('get_develop', {id});
-  adjustmentRequests.set(id, request);
-  request.then(result => {
-    if (token === epoch && adjustmentRequests.get(id) === request) apply(result);
-  }).catch(failure => { if (token === epoch && adjustmentRequests.get(id) === request) showError(failure); }).finally(() => {
-    if (adjustmentRequests.get(id) === request) adjustmentRequests.delete(id);
-  });
+function updateAdjustmentBadge(id: number, {settings, defaults}: Pick<Recipe, 'settings' | 'defaults'>) {
+  const adjusted = (Object.keys(defaults) as (keyof typeof defaults)[])
+    .some(key => JSON.stringify(settings[key]) !== JSON.stringify(defaults[key]));
+  if (adjustedPhotos.has(id) === adjusted) return;
+  if (adjusted) adjustedPhotos.add(id); else adjustedPhotos.delete(id);
+  scheduleDraw();
 }
-function invalidatePhotoPreview(id: number) {
+function invalidatePhotoPreviews(ids: Set<number>) {
   // In-flight results keep their old key and cannot replace the newly saved recipe.
-  developVersions.set(id, (developVersions.get(id) || 0) + 1);
+  for (const id of ids) developVersions.set(id, (developVersions.get(id) || 0) + 1);
   for (const cache of [thumbnailRequests, readyThumbnails, largePreviews]) {
-    for (const key of cache.keys()) if (key.startsWith(`${id}:`)) cache.delete(key);
+    for (const key of cache.keys()) if (ids.has(parseInt(key, 10))) cache.delete(key);
   }
   scheduleDraw();
-  if (!develop.active && items[selected]?.id === id) showLibraryNavigator(items[selected]);
+  if (!develop.active && items[selected] && ids.has(items[selected].id)) showLibraryNavigator(items[selected]);
 }
 let rotating = false;
 async function rotatePhoto(turns: number, item = items[selected]) {
@@ -287,7 +291,7 @@ async function rotatePhoto(turns: number, item = items[selected]) {
     saved = true;
     updateAdjustmentBadge(item.id, {settings, defaults: recipe.defaults});
     await invoke('refresh_library_preview', {id:item.id});
-    invalidatePhotoPreview(item.id);
+    invalidatePhotoPreviews(new Set([item.id]));
     if (review.active) syncReview();
     if (items[selected]?.id === item.id && !develop.active) {
       updateSelection();
@@ -463,7 +467,7 @@ async function setModule(name: Module) {
     try {
       // Leaving Develop ends this edit session, even when the photo stays selected.
       await invoke('refresh_library_preview', {id:items[selected].id});
-      invalidatePhotoPreview(items[selected].id);
+      invalidatePhotoPreviews(new Set([items[selected].id]));
     } catch (failure) {
       showError(failure);
       return;
@@ -488,6 +492,7 @@ async function setModule(name: Module) {
     if (module === name) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
   }
   document.title = 'OpenRoom — ' + (isDevelop ? t("現像") : t("ライブラリ"));
+  void setWindowTitle(document.title).catch(showError);
   $('high-quality').textContent = isDevelop ? t("原寸表示") : t("現像で原本を表示");
   $('high-quality').title = isDevelop ? t("原本由来の画像を原寸で表示") : t("現像画面を開いて原本を読み込む");
   if (isDevelop) review.show('', [], null);
@@ -631,7 +636,7 @@ async function refresh(keepId: number | null = null, throwErrors = false) {
   ++viewEpoch;
   invoke('cancel_preview').catch(showError);
   items = [];
-  adjustedPhotos.clear(); adjustmentRequests.clear();
+  adjustedPhotos.clear();
   cursor = null;
   hasMore = true;
   loading = false;
@@ -1793,7 +1798,7 @@ await listen<PreviewProgress>('preview-progress', event => {
 await listen('library-preview-failed', event => showError(event.payload));
 await listen<number>('library-preview-updated', event => {
   const id = event.payload;
-  invalidatePhotoPreview(id); syncReview();
+  invalidatePhotoPreviews(new Set([id])); syncReview();
   refreshColorResults();
   if (!develop.active && items[selected]?.id === id) displayPhoto();
 });

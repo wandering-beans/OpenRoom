@@ -49,7 +49,7 @@ input[type="range"]:disabled { cursor: default; opacity: .5; }
 .module-bar { height: 64px; flex: none; padding: 8px 21px 10px; display: flex; align-items: flex-end; justify-content: space-between; gap: 22px; background: #050505; }
 #toggle-modulebar { position: absolute; z-index: 2; top: -3px; left: 50%; transform: translateX(-50%); padding: 0 15px; color: #676767; font-size: 12px; }
 .identity { display: flex; align-items: center; gap: 10px; min-width: 175px; }
-.app-mark { display: block; width: 40px; height: 40px; flex: none; }
+.app-mark { display: block; width: 40px; height: 40px; flex: none; transform: scale(1.15); filter: brightness(1.35) drop-shadow(0 0 .45px #d8dade); }
 .identity small { display: block; font-size: 14px; font-weight: 600; line-height: 19px; color: #fafafa; }
 .module-bar nav { margin-left: auto; display: flex; align-items: center; white-space: nowrap; overflow-x: auto; scrollbar-width: none; }
 .module { border-radius: 0; font-size: clamp(15px, 1.2vw, 22px); font-weight: 300; padding: 0 11px; line-height: 22px; border-left: 1px solid #555; color: #8b8b8b; }

@@ -110,6 +110,7 @@ async function run() {
         (!query.text || [item.name, ...(annotations.get(item.id)?.tags || []), annotations.get(item.id)?.memo || ''].join(' ').includes(query.text)));
       };
       window.__TAURI__ = {
+        window: { getCurrentWindow: () => ({setTitle: async title => { window.nativeWindowTitle = title; }}) },
         core: {
           convertFileSrc: preview => {
             if (window.failImageOnce && preview === `preview-${window.failImageOnce}-384`) {
@@ -276,7 +277,7 @@ async function run() {
               if(request.action==='rename'){savedRecipes.find(row=>row.id===request.id).name=request.name;return;}
               if(request.action==='delete'){savedRecipes.splice(savedRecipes.findIndex(row=>row.id===request.id),1);return;}
               if(request.action==='rename_history'){histories.get(request.item_id).find(row=>row.id===request.id).label=request.name;return;}
-              if(request.action==='apply'){for(const id of request.ids){const old=recipes.get(id)||{settings:structuredClone(defaults),revision:0};for(const field of request.fields)old.settings[field]=structuredClone(request.settings[field]);old.revision++;recipes.set(id,old);}return request.ids.length;}
+              if(request.action==='apply'){for(const id of request.ids){const old=recipes.get(id)||{settings:structuredClone(defaults),revision:0};for(const field of request.fields)old.settings[field]=structuredClone(request.settings[field]);old.revision++;recipes.set(id,old);}return request.ids.filter(adjusted);}
             }
             if(command==='choose_export_folder') {
               if (!document.getElementById('export-browse').disabled) {
@@ -507,6 +508,20 @@ async function run() {
       await require('./test-language-ui.cjs')(page, `http://127.0.0.1:${server.address().port}`);
       assert.deepEqual(failures, []); return;
     }
+    await page.goto(`http://127.0.0.1:${server.address().port}?cameraThumbnail=2`);
+    await page.click('#module-develop');
+    await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-1-'));
+    await page.evaluate(() => { window.holdOriginalLoad = true; window.holdStoredPhoto = 2; });
+    await page.click('#film-next');
+    await page.waitForFunction(() => window.releaseOriginalLoad && window.releaseStored);
+    assert.ok(await page.evaluate(() => calls.some(c => c.command === 'stored_develop_preview' && c.args.id === 2 && c.args.navigation === true)));
+    await page.waitForFunction(() => !document.querySelector('#full-image').hidden && document.querySelector('#full-image').src.endsWith('camera-image'));
+    await page.click('#film-next');
+    await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-3-'));
+    await page.evaluate(() => { window.releaseStored(); window.releaseFinalThumbnail(); window.releaseOriginalLoad(); });
+    await page.waitForFunction(() => completedDevelopPreviews.some(p => p.id === 2));
+    assert.match(await page.locator('#full-image').getAttribute('src'), /develop-3-/);
+    if (process.argv.includes('--develop-switch')) { assert.deepEqual(failures, []); return; }
     await page.goto(`http://127.0.0.1:${server.address().port}?cameraThumbnail=2`);
     await page.waitForFunction(() => document.querySelector('#full-image')?.src.includes('preview-1-1600'));
     await page.click('#grid-view');
@@ -1492,8 +1507,8 @@ async function run() {
     await page.click('#film-previous');
     await page.waitForFunction(()=>document.querySelector('#develop-exposure-value').value==='2');
     await exposure(3);
-    await page.click('#develop-save');
-    await page.waitForFunction(()=>document.querySelector('#develop-save').disabled);
+    await page.waitForFunction(() => calls.some(c => c.command === 'save_develop' && c.args.id === 1 && c.args.settings.exposure === 3)
+      && document.querySelector('#develop-status').textContent.includes('保存済み'));
     await page.click('#film-next'); await page.click('#film-previous');
     await page.waitForFunction(() => document.querySelector('.film-tile.selected img')?.src.includes('384-r2'));
     await page.evaluate(() => { window.releaseThumbnail(); });
@@ -1937,7 +1952,13 @@ async function run() {
     const synced=await page.evaluate(async()=> (await __TAURI__.core.invoke('get_develop',{id:2})).settings);
     assert.deepEqual(synced.masks,localRecipe.masks);
     await page.check('#auto-sync');
-    await page.evaluate(() => { window.holdAutoSync = true; });
+    await page.evaluate(async () => {
+      const {settings,revision} = await __TAURI__.core.invoke('get_develop',{id:2});
+      settings.crop = [.2,.2,.6,.6];
+      await __TAURI__.core.invoke('save_develop',{id:2,settings,expectedRevision:revision,steps:[{settings,label:'crop'}]});
+      window.holdAutoSync = true;
+    });
+    const autoStart = await page.evaluate(() => calls.length);
     await exposure(1.25);
     await page.waitForFunction(() => typeof window.releaseAutoSync === 'function');
     await exposure(2.75);
@@ -1951,6 +1972,14 @@ async function run() {
       return {closed: calls.slice(start).some(call => call.command === 'close_window'), exposures};
     });
     assert.deepEqual(atClose, {closed:true, exposures:[2.75, 2.75]}, 'closing during auto-sync must persist the last edit on both photos');
+    const autoCalls = await page.evaluate(start => calls.slice(start), autoStart);
+    const patches = autoCalls.filter(c => c.command === 'develop_workflow' && c.args.request.action === 'apply');
+    assert.ok(patches.length >= 2);
+    for (const call of patches) assert.deepEqual(call.args.request.fields, ['exposure']);
+    // The test above explicitly read both photos after close.
+    assert.equal(autoCalls.filter(c => c.command === 'get_develop' && c.args.id === 2).length, 1);
+    assert.deepEqual(await page.evaluate(async () => (await __TAURI__.core.invoke('get_develop',{id:2})).settings.crop), [.2,.2,.6,.6]);
+    assert.equal(await page.evaluate(() => window.nativeWindowTitle), 'OpenRoom — 現像');
     await page.uncheck('#auto-sync');
     await page.locator('.film-tile').filter({has:page.locator('.film-number', {hasText:/^1$/})}).click({button:'right'});
     assert.match(await page.textContent('#selection-count'), /2枚/, 'right click preserves multiple selection');
@@ -2437,15 +2466,6 @@ async function run() {
     await require('./test-repair.cjs')(page);
     await require('./test-masks.cjs')(page, `http://127.0.0.1:${server.address().port}`);
     await require('./test-histogram.cjs')(page, `http://127.0.0.1:${server.address().port}`);
-    await page.goto(`http://127.0.0.1:${server.address().port}`);
-    await page.evaluate(() => { window.holdOriginalLoad = true; window.holdStoredPhoto = 1; });
-    await page.click('#module-develop');
-    await page.waitForFunction(() => window.releaseOriginalLoad && window.releaseStored);
-    await page.click('#film-next');
-    await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-2-'));
-    await page.evaluate(() => { window.releaseStored(); window.releaseOriginalLoad(); });
-    await page.waitForFunction(() => completedDevelopPreviews.some(p => p.id === 1));
-    assert.match(await page.locator('#full-image').getAttribute('src'), /develop-2-/);
     // Repeated numeric input must not cancel the slow frame or render twice on release.
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.click('#module-develop');
