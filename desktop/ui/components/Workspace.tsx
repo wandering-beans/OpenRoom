@@ -43,7 +43,7 @@ export function Workspace() {
             <div id="folder-content">
             <label className="folder-search"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 5 5" /></svg><input id="folder-search" type="search" aria-label="フォルダーをフィルタリング" placeholder="フォルダーをフィルタリング" /></label>
             <div id="roots"></div>
-            <p id="no-folders" className="panel-note" hidden>写真フォルダを読み込んでください。</p>
+            <p id="no-folders" className="panel-note" hidden>写真またはフォルダーを読み込んでください。</p>
             </div>
             <div id="folder-resize" className="panel-resize" role="separator" tabIndex={0} aria-label="フォルダーの高さ" aria-orientation="horizontal" aria-controls="folder-content" title="ドラッグまたは上下キーで高さを調整"></div>
           </details>
@@ -57,7 +57,7 @@ export function Workspace() {
             </details></fieldset>
           <details id="develop-history-panel" className="panel" open hidden><summary>ヒストリー</summary><details className="history-options"><summary>履歴の操作</summary><label>履歴クリック時<select id="history-action"><option value="restore">復元</option><option value="reference">比較基準に指定</option><option value="rename">名前変更</option></select></label><input id="history-name" maxLength={80} placeholder="新しい名前" aria-label="新しい名前" hidden /></details><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
         </div>
-        <div className="import-actions"><button id="add">読み込み…</button></div>
+        <div className="import-actions"><button id="add" aria-haspopup="dialog">読み込み…</button></div>
       </aside>
       <div id="sidebar-resize" className="panel-resize sidebar-resize" role="separator" tabIndex={0} aria-label="左パネルの幅" aria-orientation="vertical" aria-controls="sidebar" title="ドラッグまたは左右キーで幅を調整"></div>
 
@@ -77,7 +77,7 @@ export function Workspace() {
             <div className="review-toolbar"><p id="review-message" role="status"></p><div id="compare-controls"><button id="compare-swap">入れ替え</button><button id="compare-promote">候補を基準に</button><label><input id="compare-linked" type="checkbox" defaultChecked />拡大・移動を連動</label></div></div>
             <div id="review-photos"></div>
           </section>
-          <div id="empty" hidden><h1 id="empty-title">写真フォルダを読み込んでください</h1><p id="empty-description">原本を移動せず、写真をカタログで管理できます。</p><button id="empty-add">読み込み…</button></div>
+          <div id="empty" hidden><h1 id="empty-title">写真またはフォルダーを読み込んでください</h1><p id="empty-description">原本を移動せず、写真をカタログで管理できます。</p><button id="empty-add" aria-haspopup="dialog">読み込み…</button></div>
         </div>
         <div className="view-tools" aria-label="表示ツール">
           <div className="view-modes library-tool"><button id="grid-view" className="tool" aria-label="グリッド表示" aria-pressed="false" title="グリッド表示 (G)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1" /><path d="M9 4v16M15 4v16M3 12h18" /></svg></button><button id="loupe-view" className="tool active" aria-label="ルーペ表示" aria-pressed="true" title="ルーペ表示 (E)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1" /><rect x="6" y="7" width="12" height="10" /></svg></button><button id="compare-view" className="tool" aria-label="比較表示" aria-pressed="false" title="比較表示 (C)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="8" height="14" rx="1" /><rect x="14" y="5" width="8" height="14" rx="1" /><path d="M12 3v18" /></svg></button><button id="survey-view" className="tool" aria-label="選別表示" aria-pressed="false" title="選別表示 (N)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="8" height="7" rx="1" /><rect x="14" y="4" width="7" height="7" rx="1" /><rect x="6" y="14" width="12" height="6" rx="1" /></svg></button></div>
@@ -148,6 +148,18 @@ export function Workspace() {
   <div className="filmstrip-bar"><div className="filmstrip-navigation"><button id="film-grid" aria-label="グリッド表示に切り替え"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1" /><path d="M9 4v16M15 4v16M3 12h18" /></svg></button><button id="film-previous" aria-label="前の写真へ"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 5-7 7 7 7M3 12h18" /></svg></button><button id="film-next" aria-label="次の写真へ"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5 7 7-7 7M21 12H3" /></svg></button></div><h1 id="title">すべての写真</h1><span id="result-count">カタログを読み込み中</span><span id="selection-count"></span><span id="view-title"></span><label className="filmstrip-filter">フィルター：<select id="rating-filter" aria-label="評価で絞り込み"><option value="">フィルターオフ</option><option value="0">未評価</option><option value="1">★</option><option value="2">★★</option><option value="3">★★★</option><option value="4">★★★★</option><option value="5">★★★★★</option></select></label></div>
   <section id="filmstrip" aria-label="フィルムストリップ" tabIndex={0}><div id="filmstrip-track"></div></section>
   <footer><span id="status">準備中</span><button id="toggle-filmstrip" aria-label="フィルムストリップを切り替え" aria-expanded="true">▾</button></footer>
+  <dialog id="import-dialog" aria-labelledby="import-title">
+    <h2 id="import-title">読み込み</h2>
+    <button id="import-photos" className="import-option">
+      <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="8" cy="9" r="1.5" /><path d="m4 17 5-5 3 3 4-5 5 6" /></svg>
+      <span><strong>写真を選択…</strong><small>1枚または複数枚を追加</small></span>
+    </button>
+    <button id="import-folders" className="import-option">
+      <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7Z" /></svg>
+      <span><strong>フォルダーを選択…</strong><small>サブフォルダーの写真もまとめて追加</small></span>
+    </button>
+    <form method="dialog"><button>キャンセル</button></form>
+  </dialog>
   <dialog id="relink-dialog" aria-labelledby="relink-message"><p id="relink-message">サブフォルダを含めて原本を検索中…</p><button id="relink-cancel">中止</button></dialog>
   <dialog id="discard-dialog" aria-labelledby="discard-title" aria-describedby="discard-message"><form method="dialog"><h2 id="discard-title">未保存の変更</h2><p id="discard-message"></p><div><button value="cancel" autoFocus>キャンセル</button><button value="discard">変更を破棄</button></div></form></dialog>
   </div>

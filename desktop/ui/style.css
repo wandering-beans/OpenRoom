@@ -293,8 +293,18 @@ footer { height: 17px; flex: none; padding: 0 20px; background: #080808; display
 .develop-mode #image-area { background: #949494; }
 @media (max-width: 1050px) { .develop-mode .sidebar { width: 190px; } .develop-panel { width: 282px; } .develop-slider { grid-template-columns: 80px minmax(30px, 1fr) 42px; } }
 
-#relink-dialog, #discard-dialog { width: min(380px, 90vw); padding: 22px; background: #363636; color: #ddd; border: 1px solid #777; border-radius: 4px; box-shadow: 0 12px 40px #0009; }
-#relink-dialog::backdrop, #discard-dialog::backdrop { background: #0006; }
+#import-dialog, #relink-dialog, #discard-dialog { width: min(380px, 90vw); padding: 22px; background: #363636; color: #ddd; border: 1px solid #777; border-radius: 4px; box-shadow: 0 12px 40px #0009; }
+#import-dialog::backdrop, #relink-dialog::backdrop, #discard-dialog::backdrop { background: #0006; }
+#import-dialog h2 { margin: 0 0 16px; font-size: 18px; }
+#import-dialog .import-option { display: flex; align-items: center; gap: 14px; width: 100%; padding: 12px 14px; margin-bottom: 8px; text-align: left; background: #414141; border: 1px solid #626262; border-radius: 4px; color: #eee; }
+#import-dialog .import-option:hover { background: #4b4b4b; }
+#import-dialog .import-option:focus-visible { outline: 2px solid #b8cfea; outline-offset: 1px; }
+.import-option .ui-icon { width: 24px; height: 24px; }
+.import-option strong, .import-option small { display: block; }
+.import-option strong { font-size: 14px; }
+.import-option small { margin-top: 3px; color: #c7c7c7; font-size: 12px; }
+#import-dialog form { margin-top: 16px; text-align: right; }
+#import-dialog form button { padding: 5px 12px; }
 #discard-dialog h2 { margin: 0 0 14px; font-size: 15px; font-weight: 500; }
 #discard-dialog p { margin: 0 0 22px; font-size: 12px; line-height: 1.6; }
 #discard-dialog form > div { display: flex; justify-content: flex-end; gap: 10px; }

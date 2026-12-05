@@ -1,4 +1,6 @@
 mod derived;
+mod photo_import;
+pub use photo_import::PhotoImport;
 pub mod library;
 pub mod photo_colors;
 pub mod previews;
@@ -8,7 +10,7 @@ mod scan_moves;
 mod workflow;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{
-    Connection, Transaction, TransactionBehavior, params, params_from_iter, types::Value,
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter, types::Value,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -235,7 +237,7 @@ impl Catalog {
             "This is not an OpenRoom catalog"
         );
         ensure!(
-            (0..=10).contains(&version),
+            (0..=11).contains(&version),
             "unsupported database schema {version}"
         );
         if version == 0 {
@@ -340,9 +342,13 @@ PRAGMA user_version=9; COMMIT;")?;
         if version < 10 {
             photo_colors::migrate(conn)?;
         }
-        // These derived indices are additive; older v10 apps can still open this catalog.
         if version < 10 || !indexed_previews {
             library::migrate(conn)?;
+        }
+        if version < 11 {
+            conn.execute_batch("BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS photo_only_roots(root_id INTEGER PRIMARY KEY REFERENCES roots(id) ON DELETE CASCADE);
+                PRAGMA user_version=11; COMMIT;")?;
         }
         photo_colors::register(conn)?;
         Ok(catalog)
@@ -535,43 +541,6 @@ PRAGMA user_version=9; COMMIT;")?;
         transaction.commit()?;
         Ok(expected_revision + 1)
     }
-    pub fn add_roots(&self, paths: &[PathBuf]) -> Result<Vec<Root>> {
-        let transaction = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let roots = paths
-            .iter()
-            .map(|path| self.add_root(path))
-            .collect::<Result<_>>()?;
-        transaction.commit()?;
-        Ok(roots)
-    }
-    pub fn add_root(&self, path: impl AsRef<Path>) -> Result<Root> {
-        let path = std::fs::canonicalize(path)?;
-        ensure!(path.is_dir(), "root must be a directory");
-        ensure!(
-            !path.ancestors().any(excluded_directory),
-            "アプリ、写真ライブラリ、カタログのプレビュー保存先は登録できません。"
-        );
-        let text = path
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("non-UTF8 root path"))?
-            .to_owned();
-        for root in self.roots()? {
-            let existing = Path::new(&root.path);
-            if path == existing {
-                return Ok(root);
-            }
-            ensure!(
-                !path.starts_with(existing) && !existing.starts_with(&path),
-                "overlapping roots are not allowed"
-            );
-        }
-        self.conn
-            .execute("INSERT INTO roots(path) VALUES(?)", [&text])?;
-        Ok(Root {
-            id: self.conn.last_insert_rowid(),
-            path: text,
-        })
-    }
     pub fn remove_root(&mut self, id: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
         removal::remove_root(&tx, id)?;
@@ -614,44 +583,46 @@ PRAGMA user_version=9; COMMIT;")?;
             // A derived photo can be published while WalkDir is enumerating this root.
             let last_id: i64 = self.conn.query_row("SELECT coalesce(max(id),0) FROM items", [], |r| r.get(0))?;
             let errors_before = report.errors.len();
-            let mut files = Vec::new();
-            for entry in WalkDir::new(&root.path)
-                .follow_links(false)
-                .into_iter()
-                .filter_entry(is_original_entry)
-            {
-                if cancel.load(Ordering::Relaxed) {
-                    report.cancelled = true;
-                    break;
-                }
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(e) => {
-                        report.errors.push(e.to_string());
+            let selected_only = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM photo_only_roots WHERE root_id=?)", [root.id], |r| r.get(0))?;
+            let mut files = if selected_only {
+                self.selected_files(&root, last_id, cancel, &mut report, &mut progress)?
+            } else {
+                let mut files = Vec::new();
+                for entry in WalkDir::new(&root.path)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_entry(is_original_entry)
+                {
+                    if cancel.load(Ordering::Relaxed) {
+                        report.cancelled = true;
+                        break;
+                    }
+                    let entry = match entry {
+                        Ok(e) => e,
+                        Err(e) => {
+                            report.errors.push(e.to_string());
+                            continue;
+                        }
+                    };
+                    if !entry.file_type().is_file() {
                         continue;
                     }
-                };
-                if !entry.file_type().is_file() {
-                    continue;
+                    report.visited += 1;
+                    let p = entry.path();
+                    let extension = photo_import::extension(p);
+                    if !supported(&extension) {
+                        continue;
+                    }
+                    match file_record(&root, p, extension) {
+                        Ok(f) => files.push(f),
+                        Err(e) => report.errors.push(format!("{}: {e}", p.display())),
+                    }
+                    if report.visited.is_multiple_of(1000) {
+                        progress(&report)
+                    }
                 }
-                report.visited += 1;
-                let p = entry.path();
-                let extension = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if !supported(&extension) {
-                    continue;
-                }
-                match file_record(&root, p, extension) {
-                    Ok(f) => files.push(f),
-                    Err(e) => report.errors.push(format!("{}: {e}", p.display())),
-                }
-                if report.visited.is_multiple_of(1000) {
-                    progress(&report)
-                }
-            }
+                files
+            };
             if report.cancelled {
                 break;
             }
@@ -659,6 +630,10 @@ PRAGMA user_version=9; COMMIT;")?;
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // A folder import can merge or promote these roots while the filesystem is being read.
+            let same_scope: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM roots WHERE id=?1 AND path=?2 AND
+                EXISTS(SELECT 1 FROM photo_only_roots WHERE root_id=?1)=?3)", params![root.id, root.path, selected_only], |row| row.get(0))?;
+            if !same_scope { continue; }
             tx.execute_batch(
                 "CREATE TEMP TABLE IF NOT EXISTS seen(id INTEGER PRIMARY KEY); DELETE FROM seen;",
             )?;
@@ -674,36 +649,14 @@ PRAGMA user_version=9; COMMIT;")?;
                     report.cancelled = true;
                     break;
                 }
-                let old=tx.prepare_cached("SELECT id,size,modified,identity,missing FROM items WHERE root_id=? AND path=?")?.query_row(params![root.id,f.path],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,bool>(4)?)));
-                let old = match old {
-                    Ok(row) => Some(row),
-                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                    Err(error) => return Err(error.into()),
-                };
-                let mut id = old.as_ref().map(|row| row.0);
-                let unchanged = old.as_ref().is_some_and(|(_, size, modified, identity, missing)|
-                    *size == f.size && *modified == f.modified && *identity == f.identity && !missing);
-                if old.as_ref().is_none_or(|row| row.3 != f.identity)
-                    && let Some(owner) = scan_moves::relocate(&tx, &root, &f, id, &mut moved)?
-                {
-                    id = Some(owner);
-                }
-                let id = if let Some(id) = id {
-                    if unchanged && !moved.contains(&id) {
-                        report.unchanged += 1;
-                    } else {
-                        tx.prepare_cached("UPDATE items SET size=?,modified=?,identity=?,missing=0 WHERE id=?")?
-                            .execute(params![f.size, f.modified, f.identity, id])?;
-                        report.indexed += 1;
-                        changed = true;
-                    }
-                    id
-                } else {
-                    let id = insert_file(&tx, root.id, &f)?;
+                if selected_only && !occupied.contains(&f.path) { continue; }
+                let (id, updated) = index_photo(&tx, &root, &f, &mut moved)?;
+                if updated {
                     report.indexed += 1;
                     changed = true;
-                    id
-                };
+                } else {
+                    report.unchanged += 1;
+                }
                 tx.prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?
                     .execute([id])?;
                 if (position + 1).is_multiple_of(1000) {
@@ -1221,6 +1174,29 @@ struct FileRecord {
     modified: i64,
     identity: String,
 }
+fn index_photo(tx: &Transaction<'_>, root: &Root, f: &FileRecord, moved: &mut HashSet<i64>) -> Result<(i64, bool)> {
+    let old = tx.prepare_cached("SELECT id,size,modified,identity,missing FROM items WHERE root_id=? AND path=?")?
+        .query_row(params![root.id, f.path], |row| Ok((
+            row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?, row.get::<_, bool>(4)?,
+        ))).optional()?;
+    let mut id = old.as_ref().map(|row| row.0);
+    let unchanged = old.as_ref().is_some_and(|(_, size, modified, identity, missing)|
+        *size == f.size && *modified == f.modified && *identity == f.identity && !missing);
+    if old.as_ref().is_none_or(|row| row.3 != f.identity)
+        && let Some(owner) = scan_moves::relocate(tx, root, f, id, moved)?
+    {
+        id = Some(owner);
+    }
+    if let Some(id) = id {
+        if unchanged && !moved.contains(&id) { return Ok((id, false)); }
+        tx.prepare_cached("UPDATE items SET size=?,modified=?,identity=?,missing=0 WHERE id=?")?
+            .execute(params![f.size, f.modified, f.identity, id])?;
+        Ok((id, true))
+    } else {
+        Ok((insert_file(tx, root.id, f)?, true))
+    }
+}
 fn insert_file(tx: &Transaction<'_>, root_id: i64, f: &FileRecord) -> Result<i64> {
     tx.prepare_cached("INSERT INTO items(root_id,path,name,name_norm,extension,size,modified,added,identity) VALUES(?,?,?,?,?,?,?,?,?)")?
         .execute(params![root_id,f.path,f.name,normalize(&f.name),f.extension,f.size,f.modified,now(),f.identity])?;
@@ -1422,7 +1398,7 @@ mod development_tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            10
+            11
         );
     }
 

@@ -4,6 +4,9 @@ interface Controls {
   'develop-lens-model': HTMLSelectElement;
   'develop-ca-auto': HTMLInputElement;
   'develop-defringe': HTMLInputElement;
+  'import-dialog': HTMLDialogElement;
+  'import-photos': HTMLButtonElement;
+  'import-folders': HTMLButtonElement;
   'add': HTMLButtonElement;
   'add-small': HTMLButtonElement;
   'ai-selection-clear': HTMLButtonElement;

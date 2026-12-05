@@ -60,7 +60,7 @@ const thumbnailJobs = new Set<ThumbnailJob>();
 let thumbnailWorkers = 0;
 let thumbnailPumpScheduled = false;
 let preparingPreviews = false;
-const previewBatches: { rootId: number | null; pendingOnly: boolean }[] = [];
+const previewBatches: { rootId: number | null; pendingOnly: boolean; ids?: number[] }[] = [];
 let previewProgress = '';
 let avifSupport: Promise<boolean>;
 const importBusy = () => scanning || preparingPreviews;
@@ -624,7 +624,7 @@ function restoreFilters() {
 function updateEmpty() {
   const empty = !items.length && !loading;
   $('empty').hidden = !empty;
-  $('empty-title').textContent = roots.length ? t("該当する写真がありません") : t("写真フォルダを読み込んでください");
+  $('empty-title').textContent = roots.length ? t("該当する写真がありません") : t("写真またはフォルダーを読み込んでください");
   $('empty-description').textContent = roots.length ? t("検索条件を変えるか、フォルダを再読み込みしてください。") : t("原本を移動せず、写真をカタログで管理できます。");
   $('empty-add').hidden = roots.length > 0;
 }
@@ -997,31 +997,46 @@ async function selectAll() {
     updateRatingStars(); updatePhotoAttributes(); syncReview(); draw();
   } finally { selectingAll = false; }
 }
+async function showImportedRoots(roots: Root[], firstId: number | null = null) {
+  allFoldersSelected = false;
+  aiIds = []; $('ai-selection').hidden = true;
+  rootId = roots.length === 1 ? roots[0].id : null;
+  folderPath = rootId === null ? null : '';
+  libraryFilters.clear();
+  $('folder-search').value = '';
+  $('title').textContent = roots.length === 1 ? t("フォルダー：{0}", folderLabel(roots[0].path)) : t("すべての写真");
+  await loadFolders();
+  await refresh(firstId);
+}
+function setImportBusy(busy: boolean) {
+  scanning = busy;
+  for (const id of ['scan', 'add', 'add-small', 'empty-add'] as const) $(id).disabled = busy;
+}
+async function addPhotos() {
+  if (scanning || !await allowChange()) return;
+  setImportBusy(true);
+  try {
+    const result = await invoke('choose_photos');
+    if (!result?.roots.length) return;
+    await showImportedRoots(result.roots, result.ids[0]);
+    $('status').textContent = t("{0}枚を追加・更新／読み込み済み{1}枚をスキップ{2}", result.report.indexed, result.report.unchanged, '');
+    void preparePreviews(null, false, result.ids);
+  } catch (error) { showError(error); }
+  finally { setImportBusy(false); showPreviewProgress(); }
+}
 async function addFolder() {
-  if (scanning) return;
-  if (!await allowChange()) return;
+  if (scanning || !await allowChange()) return;
   try {
     const roots = await invoke('choose_folder');
-    const root = roots[0];
-    if (!root) return;
-    allFoldersSelected = false;
-    aiIds = []; $('ai-selection').hidden = true;
-    rootId = roots.length === 1 ? root.id : null;
-    folderPath = rootId === null ? null : '';
-    libraryFilters.clear();
-    $('folder-search').value = '';
-    $('title').textContent = roots.length === 1 ? t("フォルダー：{0}", folderLabel(root.path)) : t("すべての写真");
-    await loadFolders();
-    await refresh();
+    if (!roots.length) return;
+    await showImportedRoots(roots);
     await scan(roots.map(root => root.id));
   } catch (error) { showError(error); }
 }
 async function scan(scanRootIds: (number | null)[] = [null]) {
   if (!await allowChange() || scanning) return;
-  scanning = true;
+  setImportBusy(true);
   scanCancelled = false;
-  $('scan').disabled = true;
-  for (const id of ['add', 'add-small', 'empty-add'] as const) $(id).disabled = true;
   $('progress').hidden = false;
   $('progress-text').textContent = t("フォルダを読み込み中…");
   try {
@@ -1039,9 +1054,7 @@ async function scan(scanRootIds: (number | null)[] = [null]) {
     }
   } catch (error) { showError(error); }
   finally {
-    scanning = false;
-    $('scan').disabled = false;
-    for (const id of ['add', 'add-small', 'empty-add'] as const) $(id).disabled = false;
+    setImportBusy(false);
     showPreviewProgress();
   }
 }
@@ -1581,7 +1594,11 @@ function updatePanelButton(id: string) {
 }
 $('ai-selection-clear').onclick = () => { aiIds = []; $('ai-selection').hidden = true; refresh(); };
 $('all').onclick = () => { allFoldersSelected = false; selectionTarget = 'photos'; aiIds = []; $('ai-selection').hidden = true; rootId = null; folderPath = null; $('title').textContent = t("すべての写真"); renderFolders(); refresh(); };
-for (const id of ['add', 'add-small', 'empty-add'] as const) $(id).onclick = addFolder;
+const importDialog = $('import-dialog');
+for (const id of ['add', 'empty-add'] as const) $(id).onclick = () => importDialog.showModal();
+$('import-photos').onclick = () => { importDialog.close(); void addPhotos(); };
+$('import-folders').onclick = () => { importDialog.close(); void addFolder(); };
+$('add-small').onclick = addFolder;
 $('folder-search').oninput = renderFolders;
 $('scan').onclick = () => scan([rootId]);
 $('cancel').onclick = () => {
@@ -1811,9 +1828,9 @@ function checkAvifSupport() {
   });
 }
 
-async function preparePreviews(rootId: number | null, pendingOnly: boolean) {
-  if (!previewBatches.some(batch => batch.rootId === rootId && batch.pendingOnly === pendingOnly))
-    previewBatches.push({ rootId, pendingOnly });
+async function preparePreviews(rootId: number | null, pendingOnly: boolean, ids?: number[]) {
+  if (ids || !previewBatches.some(batch => !batch.ids && batch.rootId === rootId && batch.pendingOnly === pendingOnly))
+    previewBatches.push({ rootId, pendingOnly, ids });
   if (preparingPreviews) return;
   preparingPreviews = true;
   try {

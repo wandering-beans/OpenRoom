@@ -70,10 +70,11 @@ export interface Commands {
   restart_catalog: { args: undefined; result: void };
   reveal_catalog: { args: undefined; result: void };
   save_catalog_copy: { args: undefined; result: string | null };
+  choose_photos: { args: undefined; result: { roots: Root[]; ids: number[]; report: ScanProgress } | null };
   choose_folder: { args: undefined; result: Root[] };
   scan: { args: { rootId: number | null }; result: ScanProgress };
   cancel_scan: { args: undefined; result: void };
-  prepare_library_previews: { args: { avifSupported: boolean; pendingOnly: boolean; rootId: number | null }; result: PreviewProgress };
+  prepare_library_previews: { args: { avifSupported: boolean; pendingOnly: boolean; rootId: number | null; ids?: number[] }; result: PreviewProgress };
   set_preview_photo: { args: { id: number | null }; result: void };
   preview: { args: { id: number; large: boolean; bound?: number; cameraFirst?: boolean; viewVersion?: number }; result: Preview };
   cancel_preview: { args: undefined; result: number };

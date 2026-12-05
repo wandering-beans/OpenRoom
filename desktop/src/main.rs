@@ -201,6 +201,20 @@ async fn choose_folder(app: tauri::AppHandle, state: State<'_, AppState>) -> Rep
     .await
 }
 #[tauri::command]
+async fn choose_photos(
+    app: tauri::AppHandle, window: tauri::Window, state: State<'_, AppState>,
+) -> Reply<Option<advanced_explorer::PhotoImport>> {
+    let db = state.db.clone();
+    work(move || {
+        let dialog = app.dialog().file().set_parent(&window)
+            .add_filter(preferences::text(&app, "写真", "Photos"), advanced_explorer::SUPPORTED_EXTENSIONS);
+        let Some(paths) = dialog.blocking_pick_files() else { return Ok(None); };
+        let paths = paths.into_iter().map(|file| file.into_path()).collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(Catalog::open(db)?.import_photos(&paths)?))
+    }).await
+}
+
+#[tauri::command]
 async fn scan(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -239,6 +253,7 @@ async fn prepare_library_previews(
     avif_supported: bool,
     pending_only: bool,
     root_id: Option<i64>,
+    ids: Option<Vec<i64>>,
 ) -> Reply<library_previews::Progress> {
     let generation = state.library.batch_generation.load(Ordering::SeqCst);
     let _batch = state.library.batch.clone().lock_owned().await;
@@ -253,7 +268,9 @@ async fn prepare_library_previews(
         let publish = |report: &library_previews::Progress| {
             let _ = app.emit("preview-progress", report);
         };
-        if pending_only {
+        if let Some(ids) = ids {
+            library_previews::prepare_batch(&copied, None, true, Some(ids), publish)
+        } else if pending_only {
             library_previews::prepare_pending(&copied, publish)
         } else {
             library_previews::prepare_import(&copied, root_id, publish)
@@ -766,6 +783,7 @@ fn main() {
             photo_metadata,
             cancel_preview,
             choose_folder,
+            choose_photos,
             scan,
             prepare_library_previews,
             invalidate_library_preview,

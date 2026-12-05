@@ -229,6 +229,14 @@ async function run() {
                 errors:matching.length === removed.length ? [] : ['Recycle bin unavailable']};
               return removed.length;
             }
+            if (command === 'choose_photos') {
+              if (!window.importPhotoChoice) return null;
+              const root = {id:2, path:'/selected-photos'};
+              window.addedRoots = [root];
+              const selected = { ...items[0], id:3000, root_id:root.id, path:'selected.RAF', name:'selected.RAF', extension:'raf' };
+              items.push(selected);
+              return {roots:[root], ids:[selected.id], report:{visited:1,indexed:1,unchanged:0,missing:0,errors:[],cancelled:false}};
+            }
             if (command === 'choose_folder') {
               const selected = window.folderChoices ?? [{id:2,path:'/new-photos'}];
               window.addedRoots = selected;
@@ -508,6 +516,35 @@ async function run() {
       await require('./test-language-ui.cjs')(page, `http://127.0.0.1:${server.address().port}`);
       assert.deepEqual(failures, []); return;
     }
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.locator('#full-image:not([hidden])').waitFor();
+    await page.click('#add');
+    const importDialog = page.getByRole('dialog', {name:'読み込み', exact:true});
+    await importDialog.waitFor();
+    if (process.env.AE_IMPORT_SCREENSHOT) {
+      await page.setViewportSize({width:1060, height:680});
+      await page.screenshot({path:process.env.AE_IMPORT_SCREENSHOT});
+      await page.setViewportSize({width:2048, height:1012});
+    }
+    await page.keyboard.press('Escape');
+    await importDialog.waitFor({state:'hidden'});
+    await page.click('#add');
+    await page.click('#import-photos');
+    await page.waitForFunction(() => calls.some(c => c.command === 'choose_photos') && !document.querySelector('#add').disabled);
+    assert.equal(await page.locator('#title').innerText(), 'すべての写真');
+    await page.evaluate(() => { window.importPhotoChoice = true; });
+    await page.click('#add');
+    await page.click('#import-photos');
+    await page.waitForFunction(() => document.querySelector('#status').textContent.includes('1枚を追加・更新'));
+    assert.equal(await page.locator('#selection-name').textContent(), 'selected.RAF');
+    assert.equal(await page.evaluate(() => calls.some(c => ['scan','choose_folder'].includes(c.command))), false);
+    await page.waitForFunction(() => calls.some(c => c.command === 'prepare_library_previews' && c.args.ids?.join() === '3000'));
+    await page.click('#add');
+    await page.evaluate(() => { window.folderChoices = []; });
+    await page.click('#import-folders');
+    await page.waitForFunction(() => calls.some(c => c.command === 'choose_folder'));
+    if (process.argv.includes('--photo-import')) { assert.deepEqual(failures, []); return; }
+
     await page.goto(`http://127.0.0.1:${server.address().port}?cameraThumbnail=2`);
     await page.click('#module-develop');
     await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-1-'));

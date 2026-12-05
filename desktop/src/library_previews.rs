@@ -1492,7 +1492,7 @@ pub fn prepare_import(
     prepare_batch(state, root, true, None, progress)
 }
 
-fn prepare_batch(
+pub(super) fn prepare_batch(
     state: &AppState,
     root: Option<i64>,
     skip_imported: bool,

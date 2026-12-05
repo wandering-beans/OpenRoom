@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -121,6 +121,7 @@ impl Catalog {
             "検索中にカタログが変更されました。もう一度検索してください。"
         );
         let mut roots = self.roots()?;
+        let mut photo_only = self.photo_only_roots()?;
         let mut linked_roots = HashMap::new();
         // Add shallower destination roots first, so nested photos reuse the same root.
         let mut originals: Vec<_> = wanted.into_values().flatten().collect();
@@ -167,7 +168,8 @@ impl Catalog {
                 continue;
             }
             let preferred = preferred_root(path, &search, Path::new(&original.path));
-            let Some(destination) = destination_root(path, preferred, &roots) else {
+            let selected_file = photo_only.contains(&original.root.id);
+            let Some(destination) = destination_root(path, preferred, &roots, &photo_only, selected_file) else {
                 report.conflicts += 1;
                 continue;
             };
@@ -178,6 +180,10 @@ impl Catalog {
                     let text = destination.to_str().context("non-UTF8 destination")?;
                     tx.execute("INSERT INTO roots(path) VALUES(?)", [text])?;
                     let id = tx.last_insert_rowid();
+                    if selected_file {
+                        tx.execute("INSERT INTO photo_only_roots VALUES(?)", [id])?;
+                        photo_only.insert(id);
+                    }
                     roots.push(Root {
                         id,
                         path: text.into(),
@@ -348,14 +354,15 @@ fn preferred_root<'a>(file: &'a Path, search: &Path, old_relative: &Path) -> &'a
 
 // Reuse a registered root. Otherwise keep the matching subtree, without registering
 // an entire search disk or overlapping a sibling root already in the catalog.
-fn destination_root<'a>(file: &'a Path, preferred: &Path, roots: &[Root]) -> Option<&'a Path> {
+fn destination_root<'a>(file: &'a Path, preferred: &Path, roots: &[Root], photo_only: &HashSet<i64>, selected_file: bool) -> Option<&'a Path> {
     let parent = file.parent()?;
     if let Some(existing) = parent
         .ancestors()
-        .find(|p| roots.iter().any(|r| Path::new(&r.path) == *p))
+        .find(|p| roots.iter().any(|r| Path::new(&r.path) == *p && (*p == parent || !photo_only.contains(&r.id))))
     {
         return Some(existing);
     }
+    if selected_file { return Some(parent); }
     parent
         .ancestors()
         .take_while(|p| p.starts_with(preferred))
