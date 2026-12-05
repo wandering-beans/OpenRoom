@@ -41,8 +41,8 @@ function RecipePanel({kind}: {kind: 'preset' | 'snapshot'}) {
 export function RecipePanels() {
   return <>
     {createPortal(<><RecipePanel kind="preset" /><RecipePanel kind="snapshot" /></>, $('develop-left-panels'))}
-    {createPortal(<><span id="sync-source" /><label><input id="auto-sync" type="checkbox" />{t('自動同期')}</label>
-      <button id="sync-open" aria-haspopup="dialog">{t('設定を同期…')}</button>
+    {createPortal(<><label><input id="auto-sync" type="checkbox" />{t('自動同期')}</label>
+      <button id="sync-open" aria-haspopup="dialog">{t('同期…')}</button>
       <dialog id="sync-dialog" aria-labelledby="sync-heading"><h2 id="sync-heading">{t('選択写真に同期')}</h2>
         <p id="sync-targets" /><div id="sync-fields" className="workflow-fields" />
         <button id="sync-modified">{t('変更済みのグループを選択')}</button>

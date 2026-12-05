@@ -1919,6 +1919,8 @@ async function run() {
     assert.ok(Math.abs(comparison.main.width-comparison.before.width)<1 && Math.abs(comparison.main.height-comparison.before.height)<1, 'matching before/after images must use the same scale');
     assert.ok(comparison.main.width+comparison.before.width+12 <= comparison.area.width-48, 'comparison must fit both images with padding');
     await page.selectOption('#compare-mode','');
+    assert.equal(await page.locator('.develop-bottom #sync-open').isDisabled(), true);
+    assert.equal(await page.locator('.develop-bottom #auto-sync').isDisabled(), true);
     await page.locator('.film-tile').filter({has:page.locator('.film-number', {hasText:/^2$/})}).click({modifiers:['Meta']});
     assert.match(await page.textContent('#selection-count'),/2枚/);
     await page.click('#sync-open');

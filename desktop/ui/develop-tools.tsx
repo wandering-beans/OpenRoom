@@ -96,7 +96,6 @@ export function createDevelopTools({
   }
   let presets: SavedRecipe[] = [],
     snapshots: SavedRecipe[] = [],
-    previous: Settings | null = null,
     currentId: number | null = null;
   const layoutHost = $('develop-tools-layout');
   createView(layoutHost).render(<DevelopToolsLayout />);
@@ -204,9 +203,6 @@ export function createDevelopTools({
     for (const [key, entry] of Object.entries(patch))
       if (key !== "version" && key in value) Object.assign(value, { [key]: copy(entry) });
   }
-  function selectedPatch(value: Settings): SettingsPatch {
-    return Object.fromEntries(fields().map((key) => [key, copy(value[key])]));
-  }
   const svg = $<SVGSVGElement>('develop-overlay');
   const overlayView = createView(svg);
   const repair = createRepairTool(() => get().settings, edit, interact, finishGesture, () => setMode(''), redrawOverlay, status);
@@ -233,7 +229,7 @@ export function createDevelopTools({
     sections[1].open = masking;
     for (const section of $('develop-controls').querySelectorAll<HTMLElement>(':scope > details'))
       if (section.tagName === 'DETAILS' && section !== sections[0] && section !== sections[1]) section.hidden = masking || repairing;
-    for (const id of ['develop-reset', 'develop-previous', 'develop-copy', 'develop-paste']) $(id).hidden = masking;
+    for (const id of ['develop-reset', 'develop-copy', 'develop-paste']) $(id).hidden = masking;
     $('mask-radius-row').hidden = mode !== 'brush';
     $('mask-feather-row').hidden = mode === 'linear';
     sections[0].classList.toggle('crop-panel', cropping);
@@ -1187,9 +1183,8 @@ export function createDevelopTools({
   let syncKeys = fields('sync-fields');
   let manualSync = false;
   function updateSyncSelection(source: string, count: number) {
-    $('sync-source').textContent = source;
     $('sync-targets').textContent = t('{0} → ほかの選択写真 {1}枚', source, count);
-    syncOpen.textContent = count ? t('ほかの{0}枚に同期…', count) : t('設定を同期…');
+    syncOpen.title = count ? t('ほかの{0}枚に同期…', count) : t('同期する写真を複数選択してください');
     $('develop-sync').textContent = t('{0}枚に同期', count);
     syncOpen.disabled = $('auto-sync').disabled = !count;
     if (!count) { $('auto-sync').checked = false; syncDialog.close(); }
@@ -1227,10 +1222,6 @@ export function createDevelopTools({
       syncDialog.close();
     } finally { manualSync = false; busy(false); }
   });
-  $("develop-previous").onclick = () => {
-    if (previous)
-      edit((s) => merge(s, selectedPatch(previous!)), t("前の写真の設定"));
-  };
   $("compare-mode").onchange = () => {
     mode = "";
     $("photo-tool").value = "";
@@ -1255,7 +1246,6 @@ export function createDevelopTools({
     selectedMask() { return get()?.settings?.masks[maskIndex]; },
     sync,
     fields,
-    selectedPatch,
     paste(patch: SettingsPatch) {
       edit((s) => merge(s, patch), t("設定を貼り付け"));
     },
@@ -1307,8 +1297,7 @@ export function createDevelopTools({
       if (currentId && !$("sidebar").hidden) renderList("preset");
       if (!manualSync && $("auto-sync").checked) await synchronize(settings);
     },
-    select(id: number | null | undefined, old: Settings | null) {
-      if (old) previous = copy(old);
+    select(id: number | null | undefined) {
       currentId = id ?? null;
       pickingFilmBase = false;
       snapshots = [];

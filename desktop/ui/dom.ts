@@ -67,7 +67,6 @@ interface Controls {
   'develop-paste': HTMLButtonElement;
   'history-name': HTMLInputElement;
   'snapshot-name': HTMLInputElement;
-  'develop-previous': HTMLButtonElement;
   'develop-redo': HTMLButtonElement;
   'develop-reset': HTMLButtonElement;
   'develop-rotate': HTMLButtonElement;

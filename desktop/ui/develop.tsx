@@ -580,7 +580,7 @@ export function createDevelop({
     comparisonFrame = null;
     ++renderToken; pending = false; interactivePrepared = false;
     invoke('cancel_develop_preview').catch(error);
-    tools.select(next?.id, settings); compare(null);
+    tools.select(next?.id); compare(null);
     rawInfo = null;
     setLensProfiles([]);
     autoCaSupported = false;
@@ -870,7 +870,7 @@ export function createDevelop({
       $('develop-panel').hidden = !value;
       $('develop-history-panel').hidden = !value;
       if (value) await select(next);
-      else { tools.select(null,settings); comparisonFrame = null; compare(null); ++epoch; ++renderToken; pending = false; invoke('cancel_develop_preview').catch(error); }
+      else { tools.select(null); comparisonFrame = null; compare(null); ++epoch; ++renderToken; pending = false; invoke('cancel_develop_preview').catch(error); }
     },
     async allowChange() {
       if (exporting || leaving) return false;

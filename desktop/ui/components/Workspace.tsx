@@ -91,7 +91,6 @@ export function Workspace() {
           <div className="develop-save-tools"><p id="develop-status" role="status">写真を選択してください</p><button id="develop-reload" hidden>変更を破棄して読み直す</button><button id="develop-save">今すぐ保存</button></div>
           <button id="toggle-filters" className="toolbar-end" aria-label="ライブラリフィルターを切り替え" aria-expanded="false" title={"ライブラリフィルター (\\\\)"}><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 5 5" /></svg></button>
         </div>
-        <fieldset id="sync-bar" disabled />
       </main>
 
       <aside id="develop-panel" className="develop-panel" aria-label="現像設定" hidden>
@@ -131,7 +130,11 @@ export function Workspace() {
           <div className="develop-actions"><button id="develop-copy">設定をコピー</button><button id="develop-paste">貼り付け</button></div>
         </fieldset>
         </div>
-        <fieldset id="mask-palette" hidden aria-label="マスクレイヤー"></fieldset><div className="develop-bottom"><div className="develop-actions"><button id="develop-previous" title="前の写真の現像設定を適用">前の設定</button><button id="develop-reset">リセット</button></div></div>
+        <fieldset id="mask-palette" hidden aria-label="マスクレイヤー"></fieldset>
+        <div className="develop-bottom"><div className="develop-actions">
+          <fieldset id="sync-bar" disabled />
+          <button id="develop-reset">リセット</button>
+        </div></div>
       </aside>
       <aside id="library-inspector" className="library-inspector" aria-label="選択した写真の詳細" hidden>
         <details className="panel" open><summary>クイック情報</summary><div id="selection-empty" className="panel-note">写真を選択してください。</div><div id="selection-content" hidden><h2 id="selection-name"></h2><form id="annotation-form"><label>評価<select id="annotation-rating"><option value="0">未評価</option><option value="1">★</option><option value="2">★★</option><option value="3">★★★</option><option value="4">★★★★</option><option value="5">★★★★★</option></select></label><label>キーワード<input id="annotation-tags" maxLength={25600} placeholder="旅行, 作品候補" /></label><label>メモ<textarea id="annotation-memo" rows={3} maxLength={65536}></textarea></label><button id="annotation-save" type="submit">保存</button><span id="annotation-status" role="status"></span></form></div></details>
