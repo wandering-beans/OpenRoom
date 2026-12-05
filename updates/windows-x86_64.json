@@ -1,10 +1,10 @@
 {
-  "version": "0.7.30",
-  "notes": "現像画面で写真を切り替えると、原本と編集内容に合う保存済みプレビューを先に表示します。ライブラリで写真をダブルクリックしたときの待ち時間も短縮しました。\n\nネガフィルムの反転と下地の色補正を追加しました。現像設定を複数の写真に同期するボタンは、リセットの隣にあります。\n\nWindowsのタッチパッドとタッチスクリーンで、ピンチ操作による拡大・縮小に対応しました。RAWの読み込みが途中で止まったときは、該当する写真のプレビュー生成を再試行します。",
+  "version": "0.7.31",
+  "notes": "ライブラリの「読み込み…」で、写真を1枚または複数枚選べるようになりました。フォルダー全体を読み込むこともできます。同じ写真を両方の方法で読み込んでも重複せず、星評価や現像設定は引き継がれます。\n\nこの版でカタログを開くと形式が更新され、0.7.30以前の版では開けなくなります。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.30/OpenRoom-0.7.30-windows-x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbXJ1Z0FPZG9aendXa1hlQ1pwQUs0cHY5bVFubHhVN09lZVdCWmVOTWFnNW1jREpadFhtakRlUkhxeWZueWdTVmV6YTluYjJOUzFJb1FVbmZNM2ZCZUEwPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDM5NTI5CWZpbGU6T3BlblJvb20tMC43LjMwLXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zMApqbWF6YWRTVWVkell0MDVCa0pFdFNqZTdnSkZXSWtVTTNybEN5bVl5cXRLRlAvdTZQcTdNbkZWNndxMUJvNDhVM2Nwb1NaNkVmeGdKZWV0ZWZFN3ZEdz09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.31/OpenRoom-0.7.31-windows-x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbWpraUl2azJFSWdjMkF0Smpqbisra3JxbEJZcVhGZlMzWDhsdThCbUJLK2twRHlHcHMzcjZxcFl1WDROc0VmUFFBYlF3NEg1Z1FLdUdXRVltUmRvZ1FjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDYxMjg2CWZpbGU6T3BlblJvb20tMC43LjMxLXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zMQpUZXRLZDhxc3YyQXcwdkZOeGhEVVBzMUt1bkhPN2ZnS3l6TTMzTHkrSE41bDVhZEFzdUlZSGdVMTRmR05QeERnQkttUUNWQ3dBTkRvejJkTHFWZWJDUT09Cg=="
     }
   }
 }
