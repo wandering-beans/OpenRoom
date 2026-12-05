@@ -48,7 +48,14 @@ jobs:
             expected=$(jq -er --arg name "$formula" '.packages[] | select(.name == $name) | .version' licenses/manifest.json)
             prefix=$(brew --prefix "$formula")
             if [[ -d "$prefix" && "$(basename "$(cd "$prefix" && pwd -P)")" != "$expected" ]]; then
+              # The runner's curl loads zstd through opt even while brew downloads its replacement.
+              if [[ "$formula" == zstd ]]; then
+                cp -R "$(cd "$prefix" && pwd -P)" "$RUNNER_TEMP/bootstrap-zstd"
+              fi
               brew uninstall --force --ignore-dependencies "$formula"
+              if [[ "$formula" == zstd ]]; then
+                ln -s "$RUNNER_TEMP/bootstrap-zstd" "$prefix"
+              fi
             fi
           done
       - run: brew install aom inih jpeg-turbo libheif pkgconf cmake ninja gtkmm3 fftw libiptcdata lensfun exiv2 little-cms2 libomp librsvg fmt libraw glib zstd
