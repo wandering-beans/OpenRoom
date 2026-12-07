@@ -111,9 +111,16 @@ export function createDevelopTools({
     else if (tool) sections[0].scrollIntoView({block:'nearest'});
   }}><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
     {tool === '' ? <><path d="M2 5h4m4 0h12M2 12h12m4 0h4M2 19h6m4 0h10" /><circle cx="8" cy="5" r="2" /><circle cx="16" cy="12" r="2" /><circle cx="10" cy="19" r="2" /></>
-      : tool === 'crop' ? <><path d="M6 2v16h16M2 6h16v16" /><path d="m9 15 13-13" opacity=".65" /></>
-      : tool === 'repair' ? <><path d="M5 12 12 5a5 5 0 0 1 7 7l-7 7a5 5 0 0 1-7-7Z"/><path d="m9 8 7 7m-9-4 6 6"/></>
-      : <><circle cx="12" cy="12" r="9.5" strokeDasharray="1.3 2.6" /><circle cx="12" cy="12" r="6.4" /><path d="m6.5 15 8.5-8.5m-5 11 7.5-7.5" opacity=".65" /></>}
+      : tool === 'crop' ? <g strokeWidth="2" strokeLinecap="square">
+          <path d="M6 2.5V18h15.5M2.5 6H3M9 6h9v9M18 21v.5" />
+        </g>
+      : tool === 'repair' ? <>
+          <path d="m4 13 9.6-9.6a1.8 1.8 0 0 1 2.5 0l4.5 4.5a1.8 1.8 0 0 1 0 2.5L12 19H8.5L4 14.5a1.1 1.1 0 0 1 0-1.5Z" />
+          <path d="m4 13 4-4 7 7-3 3H8.5L4 14.5a1.1 1.1 0 0 1 0-1.5Z" fill="currentColor" />
+          <g fill="currentColor" stroke="none"><circle cx="16.5" cy="19.5" r="1.15" /><circle cx="20.5" cy="18" r=".85" /></g>
+        </>
+      : <path d="M4.2 9C4.2 5.6 7.2 3.1 10.4 4c2.5.8 2.6 3.4 5.5 3.7 3 .3 5 2.1 4.5 5.4-.8 5.1-5 7.3-9.5 6.8C5.5 19.4 3.3 15.6 4.2 9Z"
+          pathLength="48" strokeWidth="2" strokeDasharray="3 3" />}
   </svg></button>));
   const groups: Record<string, SettingKey[]> = {
     basic: [
