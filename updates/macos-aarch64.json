@@ -1,11 +1,11 @@
 {
-  "version": "0.7.31",
-  "notes": "ライブラリの「読み込み…」で、写真を1枚または複数枚選べるようになりました。フォルダー全体を読み込むこともできます。同じ写真を両方の方法で読み込んでも重複せず、星評価や現像設定は引き継がれます。\n\nこの版でカタログを開くと形式が更新され、0.7.30以前の版では開けなくなります。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
+  "version": "0.7.32",
+  "notes": "切り抜き後にマスクや修復ブラシを開いたとき、元の構図に戻ったり、回転・反転した写真で補正位置がずれたりする不具合を修正しました。\n\nRAWの等倍表示では、画面に見える範囲を優先して描画します。スライダーを動かしている間はプレビューを再利用し、操作後に高画質表示へ切り替えます。\n\nアプリを開き直すと、前回表示していた写真と画面を復元します。星評価を変更して写真が絞り込み対象から外れたときは、隣の写真に移ります。モノクロから別のプリセットへの切り替えも修正しました。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
   "minimum_macos": "26.0",
   "platforms": {
     "darwin-aarch64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.31/OpenRoom-0.7.31-macos-arm64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTako4RXNXcFFUNllVNVYvdHVscmEzeUtEUmMxK1h1WHlhakxhemh6RXBvcmlBQmZlVGpyY1lvanM2bCtvYXU5bHZrSHV6RGxvelg5ZG8ya013Nm5ySURsUVRqN1pkNVFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDYwNTc3CWZpbGU6T3BlblJvb20tMC43LjMxLW1hY29zLWFybTY0LmFwcC50YXIuZ3oJdmVyc2lvbjowLjcuMzEKSWJGWjhrNXZFc2ZoLzdITGU0SE9aM09ReHJSbUowc0svQnBCb1BBbjZaZG5sNnhxNm5lbzIzN2IrV1UxOXNJazM0OHVHaUJFQzZGNElnajhnWXBZQ1E9PQo="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.32/OpenRoom-0.7.32-macos-arm64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTako4RXNXcFFUNlppMFN6clR2ZTlpRUVXYlgyN0xnTU9nNXUyRmNZQlV2MEhVUXhmMHJJM1FxNXVMaXdFM2tJOG8zNzgvMDNOZzdyMlJZNkI4b3Q3NU5td1dLVm5FeVE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjE4MTA1CWZpbGU6T3BlblJvb20tMC43LjMyLW1hY29zLWFybTY0LmFwcC50YXIuZ3oJdmVyc2lvbjowLjcuMzIKRkxZTEVVa0JMSHd4dHFyQWRQT01SUzBHOHB3d0wxaStwanFhN3QzUHA5VFNEanJwei9kczRGK2hwdC8zeERHUUVzckhPZkd1L0kva0pBRGZscjk3QUE9PQo="
     }
   }
 }

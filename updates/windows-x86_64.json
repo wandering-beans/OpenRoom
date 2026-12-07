@@ -1,10 +1,10 @@
 {
-  "version": "0.7.31",
-  "notes": "ライブラリの「読み込み…」で、写真を1枚または複数枚選べるようになりました。フォルダー全体を読み込むこともできます。同じ写真を両方の方法で読み込んでも重複せず、星評価や現像設定は引き継がれます。\n\nこの版でカタログを開くと形式が更新され、0.7.30以前の版では開けなくなります。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
+  "version": "0.7.32",
+  "notes": "切り抜き後にマスクや修復ブラシを開いたとき、元の構図に戻ったり、回転・反転した写真で補正位置がずれたりする不具合を修正しました。\n\nRAWの等倍表示では、画面に見える範囲を優先して描画します。スライダーを動かしている間はプレビューを再利用し、操作後に高画質表示へ切り替えます。\n\nアプリを開き直すと、前回表示していた写真と画面を復元します。星評価を変更して写真が絞り込み対象から外れたときは、隣の写真に移ります。モノクロから別のプリセットへの切り替えも修正しました。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.31/OpenRoom-0.7.31-windows-x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbWpraUl2azJFSWdjMkF0Smpqbisra3JxbEJZcVhGZlMzWDhsdThCbUJLK2twRHlHcHMzcjZxcFl1WDROc0VmUFFBYlF3NEg1Z1FLdUdXRVltUmRvZ1FjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDYxMjg2CWZpbGU6T3BlblJvb20tMC43LjMxLXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zMQpUZXRLZDhxc3YyQXcwdkZOeGhEVVBzMUt1bkhPN2ZnS3l6TTMzTHkrSE41bDVhZEFzdUlZSGdVMTRmR05QeERnQkttUUNWQ3dBTkRvejJkTHFWZWJDUT09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.32/OpenRoom-0.7.32-windows-x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbXFpRVpJQ0p4K0krVlhRK3hRN0lCNWVjNjB5Q3kyOHVYYkg1R3dJazFDVSsvRjAwUDQ0dGVYYUY4clBTQzg4dWJuM25heThyVUVqYVdJc3VxWjVUTVFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjE4MzEzCWZpbGU6T3BlblJvb20tMC43LjMyLXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zMgpwWFkydlRJeGZjekhIUHJvOU12WU9sUEJSZXcxakt4Y2JWNHhzQ2hrQ0UwQVpOYnV5Y1NNVlRrVXluazdwckZQWmV4cmFVbDNFWWZKQnErRmZ3cWJDQT09Cg=="
     }
   }
 }
