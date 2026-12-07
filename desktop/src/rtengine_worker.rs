@@ -33,6 +33,8 @@ struct Request {
     region: Option<[u32; 4]>,
     #[serde(default)]
     shared_draft: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_file: Option<PathBuf>,
     source: PathBuf,
     bound: u32,
     settings: Settings,
@@ -50,6 +52,7 @@ struct Header {
 enum Response {
     Prepared(Box<WorkingImage>),
     Rendered(RenderedImage, Box<BaseInfo>),
+    Written(RenderInfo, Box<BaseInfo>),
 }
 type Frame = Result<Response>;
 
@@ -137,8 +140,12 @@ fn read_frame(reader: &mut impl BufRead) -> Frame {
             .map(|base| Response::Prepared(Box::new(base)));
     };
     let pixels = u64::from(info.width) * u64::from(info.height);
+    ensure!(pixels > 0 && pixels <= 64_000_000, "Invalid rtengine frame dimensions");
+    if header.bytes == 0 {
+        return Ok(Response::Written(info, Box::new(base)));
+    }
     ensure!(
-        pixels > 0 && pixels <= 64_000_000 && header.bytes as u64 == pixels * 4,
+        header.bytes as u64 == pixels * 4,
         "Invalid rtengine frame dimensions"
     );
     let mut bytes = vec![0; header.bytes];
@@ -335,6 +342,7 @@ pub fn render(
             library: Some(false),
             camera_saturation: working.info.camera_saturation,
             region: None,
+            display_file: None,
             shared_draft: false,
             prepare: false,
             source,
@@ -345,9 +353,10 @@ pub fn render(
         },
         Some(working),
         cancelled,
+        cancelled,
     )? {
         Response::Rendered(frame, _) => Ok(frame),
-        Response::Prepared(_) => anyhow::bail!("Unexpected prepared frame"),
+        _ => anyhow::bail!("Expected rendered frame"),
     }
 }
 
@@ -366,6 +375,7 @@ pub fn prepare(
             library: Some(false),
             camera_saturation,
             region: None,
+            display_file: None,
             shared_draft: false,
             prepare: true,
             source: source.clone(),
@@ -376,6 +386,7 @@ pub fn prepare(
         },
         None,
         cancelled,
+        cancelled,
     )? {
         Response::Prepared(base) => {
             ensure!(
@@ -384,7 +395,7 @@ pub fn prepare(
             );
             Ok(*base)
         }
-        Response::Rendered(_, _) => anyhow::bail!("Unexpected rendered frame"),
+        _ => anyhow::bail!("Expected prepared frame"),
     }
 }
 
@@ -392,6 +403,7 @@ fn request(
     request: &mut Request,
     working: Option<&WorkingImage>,
     cancelled: &(dyn Fn() -> bool + Sync),
+    interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Frame {
     let slot = if request.bound == 384 {
         &INTERACTIVE
@@ -400,8 +412,9 @@ fn request(
     };
     let mut worker = lock_workers(slot, cancelled)?;
     worker.select(&request.source, request.bound);
-    let result = exchange(&mut worker.current, false, request, working, cancelled);
+    let result = exchange(&mut worker.current, false, request, working, interrupt);
     worker.used(slot);
+    ensure!(!cancelled(), "現像対象が変更されました。");
     result
 }
 
@@ -491,6 +504,7 @@ fn raw_request(source: PathBuf, bound: u32, camera_saturation: Option<f32>, sett
     Request {
         library: Some(false),
         region: None,
+        display_file: None,
         shared_draft: false,
         camera_saturation,
         prepare: false,
@@ -534,11 +548,12 @@ pub(super) fn raw_preview(
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(RenderedImage, BaseInfo)> {
-    raw_view(source, bound, camera_saturation, settings, None, false, cancelled)
+    raw_view(source, bound, camera_saturation, settings, None, false, cancelled, cancelled)
 }
 
 pub(super) fn raw_view(source: &Path, bound: u32, camera_saturation: Option<f32>, settings: &Settings,
     region: Option<[u32; 4]>, interactive: bool, cancelled: &(dyn Fn() -> bool + Sync),
+    interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<(RenderedImage, BaseInfo)> {
     let mut input = raw_request(source.canonicalize()?, bound, camera_saturation, settings);
     input.region = region;
@@ -547,12 +562,28 @@ pub(super) fn raw_view(source: &Path, bound: u32, camera_saturation: Option<f32>
         input.shared_draft = true;
         ensure!(!cancelled(), "現像対象が変更されました。");
         // Drain this small response even when a newer gesture arrives, keeping the decoded sensor.
-        let frame = exchange(&mut workers.current, false, &mut input, None, &|| false)?;
+        let frame = exchange(&mut workers.current, false, &mut input, None, interrupt)?;
         workers.used(&FULL);
         ensure!(!cancelled(), "現像対象が変更されました。");
         return raw_result(frame, &input.source);
     }
-    raw_result(request(&mut input, None, cancelled)?, &input.source)
+    // Drain an in-flight display edit so the next gesture can reuse the decoded RAW.
+    raw_result(request(&mut input, None, cancelled, interrupt)?, &input.source)
+}
+
+// Write a large settled frame straight into the foreground job's private directory.
+// Only metadata crosses the worker pipe; the parent validates and publishes the file.
+pub(super) fn write_raw_display(
+    source: &Path, bound: u32, gain: Option<f32>, settings: &Settings, output: PathBuf,
+    cancelled: &(dyn Fn() -> bool + Sync), interrupt: &(dyn Fn() -> bool + Sync),
+) -> Result<(RenderInfo, BaseInfo)> {
+    let mut input = raw_request(source.canonicalize()?, bound, gain, settings);
+    input.display_file = Some(output);
+    let Response::Written(info, base) = request(&mut input, None, cancelled, interrupt)? else {
+        anyhow::bail!("Expected a staged RAW display image");
+    };
+    ensure!(base.native_source.as_ref() == Some(&input.source), "Unexpected RAW source");
+    Ok((info, *base))
 }
 
 fn raw_result(response: Response, source: &Path) -> Result<(RenderedImage, BaseInfo)> {
@@ -561,7 +592,7 @@ fn raw_result(response: Response, source: &Path) -> Result<(RenderedImage, BaseI
             ensure!(base.native_source.as_deref() == Some(source), "Unexpected RAW source");
             Ok((frame, *base))
         }
-        Response::Prepared(_) => anyhow::bail!("Expected rendered RAW frame"),
+        _ => anyhow::bail!("Expected rendered RAW frame"),
     }
 }
 
@@ -771,6 +802,19 @@ pub fn run(import: bool) -> Result<()> {
             };
             Ok(Some((frame, renderer.working().info.clone())))
         });
+        let result = result.and_then(|rendered| {
+            rendered.map(|(frame, base)| -> Result<_> {
+                let bytes = if let Some(path) = &request.display_file {
+                    ensure!(!import && !request.prepare && request.region.is_none() && matches!(request.bound, 0 | 4096)
+                        && base.raw.is_some(), "Invalid RAW display file request");
+                    advanced_explorer_media::write_display_preview(path, &frame.image)?;
+                    Vec::new()
+                } else {
+                    frame.image.into_raw()
+                };
+                Ok((frame.info, base, bytes))
+            }).transpose()
+        });
         let (header, bytes) = match result {
             Ok(None) => {
                 let base = resident.as_ref().unwrap().1.working();
@@ -788,14 +832,14 @@ pub fn run(import: bool) -> Result<()> {
                 output.flush()?;
                 continue;
             }
-            Ok(Some((frame, base))) => (
+            Ok(Some((info, base, bytes))) => (
                 Header {
                     base: Some(base),
-                    bytes: frame.image.as_raw().len(),
-                    info: Some(frame.info),
+                    bytes: bytes.len(),
+                    info: Some(info),
                     error: None,
                 },
-                frame.image.into_raw(),
+                bytes,
             ),
             Err(error) => (
                 Header {
@@ -863,6 +907,50 @@ mod tests {
             first.image
         );
     }
+    #[test]
+    #[ignore = "requires AE_TEST_EXECUTABLE and AE_PREVIEW_PHOTO pointing to a RAW"]
+    fn staged_display_matches_piped_pixels_and_histogram() {
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
+        let settings = Settings { shadows: 21., raw_temperature: Some(4900.), ..Default::default() };
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("frame.png");
+        let (expected, _) = raw_preview(&source, 4096, Some(1.1), &settings, &|| false).unwrap();
+        let (info, _) = write_raw_display(&source, 4096, Some(1.1), &settings, output.clone(), &|| false, &|| false).unwrap();
+        assert_eq!(info.histogram, expected.info.histogram);
+        assert!(image::open(&output).unwrap().into_rgba8() == expected.image);
+        assert!(write_raw_display(&source, 4096, Some(1.1), &settings, output.clone(), &|| false, &|| false).is_err());
+        assert!(image::open(output).unwrap().into_rgba8() == expected.image);
+    }
+
+    #[test]
+    #[ignore = "requires AE_TEST_EXECUTABLE and AE_PREVIEW_PHOTO pointing to a RAW"]
+    fn superseded_edit_keeps_the_decoder_until_selection_changes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
+        let settings = Settings::default();
+        let render = || raw_preview(&source, 1600, Some(1.1), &settings, &|| false).unwrap().0.image;
+        let expected = render();
+        let pid = || FULL.lock().unwrap().current.as_ref().map(|worker| worker.child.id());
+        let original = pid().unwrap();
+        let stale = AtomicBool::new(false);
+        let edited = Settings { raw_temperature: Some(5000.), ..settings.clone() };
+        // Supersede the edit after it has acquired the worker and started the exchange.
+        let result = raw_view(&source, 1600, Some(1.1), &edited, None, false,
+            &|| stale.load(Ordering::SeqCst), &|| { stale.store(true, Ordering::SeqCst); false });
+        assert!(result.is_err());
+        assert_eq!(pid(), Some(original));
+        let started = Instant::now();
+        assert!(render() == expected);
+        let reused = started.elapsed();
+
+        assert!(raw_view(&source, 1600, Some(1.1), &edited, None, false, &|| false, &|| true).is_err());
+        assert_eq!(pid(), None);
+        let started = Instant::now();
+        assert!(render() == expected);
+        println!("Next 1600px frame after retaining the RAW decoder: {reused:?}, after restarting: {:?}", started.elapsed());
+    }
+
     #[test]
     #[ignore = "requires AE_TEST_EXECUTABLE, AE_PREVIEW_PHOTO and one idle minute"]
     fn idle_raw_worker_exits_and_resumes_with_identical_pixels() {

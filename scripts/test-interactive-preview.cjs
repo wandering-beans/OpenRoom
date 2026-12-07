@@ -19,6 +19,14 @@ module.exports = async function testInteractivePreview(page) {
   await page.waitForTimeout(100);
   assert.ok((await page.locator('#full-image').getAttribute('src')).includes('develop-1-0-1600'),
     'warming the drag worker must not replace the displayed high-quality preview');
+  // The initial fast preview must not cap later Fit renders on a large display.
+  const initialViewport = page.viewportSize();
+  await page.setViewportSize({width: 3000, height: 2500});
+  await page.click('#develop-before');
+  await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('-4096'));
+  await page.setViewportSize(initialViewport);
+  await page.click('#develop-before');
+  await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('-1600'));
   // Input arrives faster than the renderer. Hold each frame so the ordering is deterministic.
   const dragStart = await page.evaluate(() => {
     window.holdDevelopPreview = true;
@@ -63,15 +71,19 @@ module.exports = async function testInteractivePreview(page) {
     const during = await page.locator('#full-image').boundingBox();
     assert.ok(Math.abs(before.width-during.width) < 1 && Math.abs(before.height-during.height) < 1,
       'interactive preview must preserve fitted size and 100% zoom');
-    assert.ok(await page.evaluate(() => calls.slice(gestureCallStart).filter(c=>c.command==='develop_preview').every(c=>c.args.bound===384)),
-      'element blur during a pointer drag must not start a high-quality render');
+    await page.waitForFunction(bound => document.getElementById('full-image').src.includes(`develop-1-0.5-${bound}`), bound);
+    assert.ok(await page.evaluate(() => !calls.slice(gestureCallStart).some(c => c.command === 'save_develop')),
+      'restoring sharp pixels while the pointer is held must not commit the gesture');
     await page.evaluate(() => {
       const slider = document.getElementById('develop-exposure');
       slider.value = '0.75'; slider.dispatchEvent(new Event('input', {bubbles:true}));
-      window.dispatchEvent(new PointerEvent('pointerup', {pointerId:7}));
     });
+    await page.waitForFunction(() => document.getElementById('full-image').src.includes('-0.75-384'));
     await page.waitForFunction(bound => document.getElementById('full-image').src.includes(`develop-1-0.75-${bound}`), bound);
+    await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointerup', {pointerId:7})));
     await page.waitForFunction(() => calls.some(c => c.command === 'save_develop' && c.args.settings.exposure === 0.75));
+    assert.equal(await page.evaluate(bound => calls.slice(gestureCallStart).filter(c => c.command === 'develop_preview'
+      && c.args.settings.exposure === .75 && c.args.bound === bound).length, bound), 1, 'release must reuse the settled frame');
     assert.equal(Number(await page.inputValue('#develop-exposure')), 0.75);
   }
   // A slow full-resolution request must not hold up a new drag or replace its newer image.
@@ -185,5 +197,22 @@ module.exports = async function testInteractivePreview(page) {
   await page.click('#toggle-filmstrip');
   await page.waitForFunction(() => [...document.querySelectorAll('.film-tile')].length > 8 &&
     [...document.querySelectorAll('.film-tile')].every(tile => tile.querySelector('img')?.naturalWidth));
+  // At 100% the visible RAW tile must use the same rounded edge as the saved crop.
+  await page.goto(new URL('/', page.url()).href);
+  await page.evaluate(async () => {
+    window.rawFixture = true;
+    const {settings, revision} = await __TAURI__.core.invoke('get_develop', {id:1});
+    settings.crop = [.12331, .17411, .09331, .04231];
+    settings.crop_from_end = [true, true];
+    await __TAURI__.core.invoke('save_develop', {id:1, settings, expectedRevision:revision,
+      steps:[{settings, label:'Crop'}], undo:[]});
+  });
+  await page.click('#module-develop');
+  await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-')
+    && document.querySelector('#develop-status').textContent === '保存済み');
+  await page.click('#navigator-100');
+  await page.waitForFunction(() => calls.some(c => c.command === 'develop_preview' && c.args.region));
+  const region = await page.evaluate(() => calls.find(c => c.command === 'develop_preview' && c.args.region).args.region);
+  assert.deepEqual(region, [494, 1045, 373, 254], '4000 × 6000 RAW crop rounded from the right and bottom edges');
   console.log('Interactive preview: lightweight drag, final quality, stable zoom, and superseded render checks passed.');
 };

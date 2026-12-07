@@ -138,7 +138,7 @@ pub fn render_raw_display(
     let (mut base, matched) = prepare_raw_adjusted(source, 1600, &adjustments(settings, true, 1.), gain)?;
     let info = base.info.clone();
     finish_raw_stage(&mut base, matched);
-    let frame = crate::render_working(std::borrow::Cow::Owned(base), &remaining(settings, true), &|| false, false)?;
+    let frame = crate::render_working(std::borrow::Cow::Owned(base), &remaining(settings, true), &|| false, None)?;
     Ok((frame, info))
 }
 
@@ -173,9 +173,74 @@ impl RawPreviewStage {
         let key = (source.to_owned(), metadata.len(), metadata.modified()?, bound);
         // Native RAW detail scale is calculated from sensor dimensions inside the engine.
         let adjustments = adjustments(settings, true, 1.);
-        if cached.as_ref().is_none_or(|stage| stage.key != key || stage.adjustments != adjustments
-            || stage.region != region || stage.shared_draft != shared_draft
-            || gain.is_some_and(|g| stage.info.camera_saturation != Some(g))) {
+        // Requests use oriented source pixels. Spatial filters need neighboring pixels
+        // inside the real crop, with the same edge clamping as a full render.
+        let requested = region;
+        let halo = u32::from(settings.texture != 0.) * crate::blur_halo(crate::TEXTURE_SIGMA)
+            + u32::from(settings.clarity != 0.) * crate::blur_halo(crate::CLARITY_SIGMA);
+        let region = if let Some(rect) = requested.filter(|_| halo > 0) {
+            let dimensions = cached.as_ref().filter(|s| (s.key.0.as_path(), s.key.1, s.key.2) == (source, key.1, key.2))
+                .map(|s| (s.info.source_width, s.info.source_height));
+            let (width, height) = match dimensions {
+                Some(size) => size,
+                None => {
+                    let (sample, _) = prepare_raw_view(source, 0, &adjustments, gain, Some([rect[0], rect[1], 1, 1]), false)?;
+                    (sample.info.source_width, sample.info.source_height)
+                }
+            };
+            let [cx, cy, cw, ch] = crate::crop_rect(settings, width, height);
+            validate_region(rect, [cx, cy, cw, ch])?;
+            let [x, y, w, h] = rect;
+            let left = x.saturating_sub(halo).max(cx);
+            let top = y.saturating_sub(halo).max(cy);
+            Some([left, top, (x + w + halo).min(cx + cw) - left, (y + h + halo).min(cy + ch) - top])
+        } else { requested };
+        let matching = cached.as_ref().filter(|stage| stage.key == key && stage.adjustments == adjustments
+            && stage.shared_draft == shared_draft && gain.is_none_or(|g| stage.info.camera_saturation == Some(g)));
+        let finish = |base: &WorkingImage, info: BaseInfo| -> Result<_> {
+            use std::borrow::Cow;
+            let mut downstream = remaining(settings, true);
+            let mut working = Cow::Borrowed(base);
+            let mut view = None;
+            if let Some(rect @ [x, y, w, h]) = requested {
+                let crop = crate::crop_rect(settings, info.source_width, info.source_height);
+                validate_region(rect, crop)?;
+                view = Some([x - crop[0], y - crop[1], crop[2], crop[3]]);
+                downstream.crop = [0., 0., 1., 1.];
+                if halo > 0 {
+                    let [left, top, _, _] = region.unwrap();
+                    let detail = crate::detail(base.pixels.clone(), &downstream, 1., &|| false)?;
+                    working = Cow::Owned(WorkingImage {
+                        pixels: image::imageops::crop_imm(&detail, x - left, y - top, w, h).to_image(),
+                        info: BaseInfo { width: w, height: h, ..base.info.clone() },
+                    });
+                    downstream.texture = 0.;
+                    downstream.clarity = 0.;
+                }
+            }
+            let mut frame = crate::render_working(working, &downstream, &|| false, view)?;
+            frame.info.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
+            let info = if requested.is_some() { BaseInfo { width: frame.info.width, height: frame.info.height, ..info } } else { info };
+            Ok((frame, info))
+        };
+        // A viewport followed by a full render is common at 100%. Keep the full linear
+        // stage for the next frame when only downstream controls (tone, grading) changed.
+        if let Some([x, y, w, h]) = region
+            && let Some(full) = matching.filter(|s| s.region.is_none())
+        {
+            let (width, height) = full.base.pixels.dimensions();
+            ensure!(w > 0 && h > 0 && w <= width && h <= height && x <= width - w && y <= height - h,
+                "Invalid RAW preview region");
+            let mut info = full.info.clone();
+            info.width = w;
+            info.height = h;
+            let base = WorkingImage {
+                pixels: image::imageops::crop_imm(&full.base.pixels, x, y, w, h).to_image(),
+                info: BaseInfo { width: w, height: h, ..full.base.info.clone() },
+            };
+            return finish(&base, info);
+        }
+        if matching.is_none_or(|stage| stage.region != region) {
             *cached = None;
             let (mut base, matched) = prepare_raw_view(source, bound, &adjustments, gain, region, shared_draft)?;
             let info = base.info.clone();
@@ -183,10 +248,14 @@ impl RawPreviewStage {
             *cached = Some(Self { key, adjustments, base, info, region, shared_draft });
         }
         let stage = cached.as_ref().unwrap();
-        let mut frame = crate::render_working(std::borrow::Cow::Borrowed(&stage.base), &remaining(settings, true), &|| false, region.is_some())?;
-        frame.info.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
-        Ok((frame, stage.info.clone()))
+        finish(&stage.base, stage.info.clone())
     }
+}
+
+fn validate_region([x, y, w, h]: [u32; 4], [left, top, width, height]: [u32; 4]) -> Result<()> {
+    ensure!(w > 0 && h > 0 && w <= width && h <= height && x >= left && y >= top
+        && x - left <= width - w && y - top <= height - h, "Invalid RAW preview region");
+    Ok(())
 }
 
 pub fn prepare_export(source: &Path, settings: &Settings, gain: Option<f32>) -> Result<WorkingImage> {
@@ -241,7 +310,7 @@ fn prepare_raw_view(source: &Path, bound: u32, adjustments: &Adjustments, gain: 
     };
     let mut pixels = rendered.pixels;
     if bound > 0 {
-        pixels = resize_linear(pixels, bound)?;
+        pixels = crate::downsample(&pixels, bound, true)?.unwrap_or(pixels);
     }
     let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     let camera_matched = rendered.camera_matched;
@@ -435,8 +504,32 @@ mod tests {
             let (full, _) = RawPreviewStage::render(&mut stage, &source, 0, &settings, base.camera_saturation).unwrap();
             assert!(tile.image == image::imageops::crop_imm(&full.image, x, y, w, h).to_image());
             assert_eq!(full.info.histogram, crate::histogram(&full.image));
+            let full_stage = stage.as_ref().unwrap().base.pixels.as_ptr();
+            let changed = Settings { shadows: -25., highlights: 30., ..settings };
+            let (cached_tile, _) = RawPreviewStage::render_view(&mut stage, &source, 0, &changed, base.camera_saturation, Some([x,y,w,h]), false).unwrap();
+            assert_eq!(stage.as_ref().unwrap().base.pixels.as_ptr(), full_stage);
+            assert!(stage.as_ref().unwrap().region.is_none());
+            assert!(RawPreviewStage::render_view(&mut stage, &source, 0, &changed, base.camera_saturation, Some([u32::MAX,y,w,h]), false).is_err());
+            let (native_tile, _) = RawPreviewStage::render_view(&mut None, &source, 0, &changed, base.camera_saturation, Some([x,y,w,h]), false).unwrap();
+            assert!(native_tile.image == cached_tile.image);
+            assert_eq!(native_tile.info.histogram, cached_tile.info.histogram);
         }
-        assert!(!Settings { clarity: 20., ..neutral.clone() }.can_render_region());
+        let cropped = Settings { crop: [0.23,0.17,0.31,0.28], crop_from_end: [true, true], vignette: -53., raw_temperature: Some(5000.), ..neutral.clone() };
+        let [left,top,cw,ch] = crate::crop_rect(&cropped, base.source_width, base.source_height);
+        for detail in [false,true] {
+            let settings = Settings { clarity: if detail { 37. } else { 0. }, texture: if detail { -23. } else { 0. }, ..cropped.clone() };
+            let (full, _) = RawPreviewStage::render(&mut stage, &source, 0, &settings, base.camera_saturation).unwrap();
+            assert_eq!(full.image.dimensions(), (cw,ch));
+            for (x,y) in [(0,0), (cw/3,ch/3), (cw-201,ch-151)] {
+                let rect = Some([left+x,top+y,201,151]);
+                let expected = image::imageops::crop_imm(&full.image,x,y,201,151).to_image();
+                for cache in [&mut stage, &mut None] {
+                    let (tile, _) = RawPreviewStage::render_view(cache, &source, 0, &settings, base.camera_saturation, rect, false).unwrap();
+                    assert!(tile.image == expected, "cropped tile at ({x},{y}), detail={detail}");
+                    assert_eq!(tile.info.histogram, crate::histogram(&expected));
+                }
+            }
+        }
         assert!(!Settings { flip_h: true, ..neutral }.can_render_region());
     }
 
@@ -463,6 +556,19 @@ mod tests {
                 assert_eq!(frame.info.histogram, expected.info.histogram);
                 assert_eq!(info.camera_saturation, gain);
             }
+        }
+    }
+
+    #[test]
+    fn opaque_raw_resize_matches_the_alpha_aware_path() {
+        let pixels = image::Rgba32FImage::from_fn(103, 79, |x, y| {
+            let v = (x * 7 + y * 11) as f32 / 600.;
+            image::Rgba([v - 0.2, v * 1.5, 1. - v, 1.])
+        });
+        for bound in [1, 19, 82, 102] {
+            let expected = crate::downsample_linear(&pixels, bound).unwrap().unwrap();
+            let actual = crate::downsample(&pixels, bound, true).unwrap().unwrap();
+            assert!(actual == expected, "RAW resize changed at bound {bound}");
         }
     }
 

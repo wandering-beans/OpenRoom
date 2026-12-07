@@ -560,22 +560,21 @@ export function createDevelopTools({
     return true;
   }
   function colorAt(p: Point): [number, number, number] {
-    const image = $("full-image"),
-      canvas = document.createElement("canvas");
-    canvas.width = image.naturalWidth;
-    canvas.height = image.naturalHeight;
+    const full = $("full-image"), tile = $("develop-region");
+    const bounds = full.getBoundingClientRect(), region = tile.getBoundingClientRect();
+    const x = bounds.left + p[0]*bounds.width, y = bounds.top + p[1]*bounds.height;
+    const useTile = !tile.hidden && tile.complete && tile.naturalWidth > 0 &&
+      x >= region.left && x < region.right && y >= region.top && y < region.bottom;
+    const image = useTile ? tile : full;
+    const position = useTile ? [(x-region.left)/region.width, (y-region.top)/region.height] : p;
+    const sx = Math.min(image.naturalWidth-1, Math.max(0, Math.floor(position[0]*image.naturalWidth)));
+    const sy = Math.min(image.naturalHeight-1, Math.max(0, Math.floor(position[1]*image.naturalHeight)));
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
     const ctx = context2d(canvas);
-    ctx.drawImage(image, 0, 0);
-    return [
-      ...ctx.getImageData(
-        Math.min(canvas.width - 1, Math.floor(p[0] * canvas.width)),
-        Math.min(canvas.height - 1, Math.floor(p[1] * canvas.height)),
-        1,
-        1,
-      ).data,
-    ]
-      .slice(0, 3)
-      .map((v) => v / 255) as [number, number, number];
+    ctx.drawImage(image, sx, sy, 1, 1, 0, 0, 1, 1);
+    const [r,g,b] = ctx.getImageData(0,0,1,1).data;
+    return [r/255,g/255,b/255];
   }
   svg.onpointerdown = (event) => {
     const settings = get()?.settings;

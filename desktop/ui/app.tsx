@@ -5,7 +5,7 @@ import { bindWarningBanner } from './components/WarningBanner';
 import { PhotoTile, PhotoRotationButtons, FolderTree, Properties, displayFolderPath, folderLabel, type FolderNode, type ThumbnailLoader } from './components/Library';
 import type { ReactNode, CSSProperties } from 'react';
 import type { CatalogRemoval, Commands, FolderSelection, TrashPlan } from './backend';
-import type { Detail, Photo, Root, Cursor, Preview, PhotoMetadata, ViewMode, Module, Focus, Query, UiState, PreviewProgress, ScanProgress, Recipe } from './models';
+import type { Detail, Photo, Root, Cursor, Preview, PhotoMetadata, ViewMode, Module, Focus, Query, UiState, PreviewProgress, ScanProgress, Recipe, PreviewRegion, Settings, DevelopedPreview } from './models';
 interface Anchor extends Focus { clientX: number; clientY: number }
 interface ThumbnailJob { item: Photo; key: string; token: number; alive(): boolean; visible(): boolean; complete(result: Preview): void; failed(error: unknown): void; repair: boolean }
 import { element as $ } from './dom';
@@ -93,8 +93,75 @@ async function setPhotoAttributes(attributes: Partial<Pick<Photo, 'rating' | 'fl
 let visibleDevelopSource = new PreviewSource();
 const comparisonSource = new PreviewSource();
 let regionSource = new PreviewSource();
-let sourceSize: {width: number; height: number} | null = null;
+let nativeCrop: PreviewRegion | null = null;
+let sourcePixels = 0;
+let visibleTile: PreviewRegion | null = null;
+let panTimer: ReturnType<typeof setTimeout> | undefined;
+function previewCrop(result: DevelopedPreview, recipe: Settings): PreviewRegion | null {
+  if (!result.base.raw || recipe.quarter_turns || recipe.flip_h || recipe.flip_v || recipe.constrain_crop
+      || recipe.angle || recipe.perspective_h || recipe.perspective_v || recipe.scale !== 100 || recipe.aspect
+      || recipe.offset_x || recipe.offset_y || recipe.distortion) return null;
+  const {source_width: w, source_height: h} = result.base;
+  // Match the RAW renderer's f32 crop rounding at exact pixel boundaries.
+  if (recipe.crop[2] === 1 && recipe.crop[3] === 1 && !recipe.crop[0] && !recipe.crop[1]) return [0,0,w,h];
+  function axis(index: 0 | 1, size: number) {
+    const f32 = Math.fround, fromEnd = recipe.crop_from_end?.[index];
+    const start = f32(recipe.crop[index]), extent = f32(recipe.crop[index + 2]);
+    const edge = f32((fromEnd ? f32(f32(1 - start) - extent) : start) * size);
+    const rounded = Math.round(edge);
+    const margin = Math.max(0, Math.min(size - 1,
+      fromEnd && Math.abs(edge - rounded) < size * 2 ** -23 ? rounded : Math.floor(edge)));
+    const length = Math.min(size - margin, Math.max(1, Math.round(f32(extent * size))));
+    return [fromEnd ? size - length - margin : margin, length];
+  }
+  const [x, width] = axis(0, w), [y, height] = axis(1, h);
+  return [x, y, width, height];
+}
+function visibleSourceRect(padded = false): PreviewRegion | undefined {
+  if (!zoom || !nativeCrop || $('full-image').hidden) return;
+  const [cx,cy,w,h] = nativeCrop;
+  const photo = $('full-image').getBoundingClientRect(), area = $('image-area'), view = area.getBoundingClientRect();
+  if (!photo.width || !photo.height) return;
+  const left = Math.max(0, Math.floor((view.left + area.clientLeft - photo.left) * w / photo.width));
+  const top = Math.max(0, Math.floor((view.top + area.clientTop - photo.top) * h / photo.height));
+  const right = Math.min(w, Math.ceil((view.left + area.clientLeft + area.clientWidth - photo.left) * w / photo.width));
+  const bottom = Math.min(h, Math.ceil((view.top + area.clientTop + area.clientHeight - photo.top) * h / photo.height));
+  const width = right-left, height = bottom-top;
+  // Even the entire crop can be a small fraction of the RAW sensor.
+  if (width <= 0 || height <= 0 || width*height > 12_000_000 || width*height >= sourcePixels/2) return;
+  if (padded) {
+    const pad = Math.min(192, Math.ceil(Math.max(width,height)/8));
+    const x = Math.max(0,left-pad), y = Math.max(0,top-pad);
+    const pw = Math.min(w,right+pad)-x, ph = Math.min(h,bottom+pad)-y;
+    if (pw*ph <= 12_000_000) return [cx+x,cy+y,pw,ph];
+  }
+  return [cx+left,cy+top,width,height];
+}
+function placeTile(rect: PreviewRegion) {
+  if (!nativeCrop) return;
+  const area = $('image-area'), photo = $('full-image').getBoundingClientRect(), view = area.getBoundingClientRect();
+  const [cx,cy,w,h] = nativeCrop;
+  Object.assign($('develop-region').style, {
+    left: `${area.scrollLeft + photo.left - view.left - area.clientLeft + (rect[0]-cx)*photo.width/w}px`,
+    top: `${area.scrollTop + photo.top - view.top - area.clientTop + (rect[1]-cy)*photo.height/h}px`,
+    width: `${rect[2]*photo.width/w}px`, height: `${rect[3]*photo.height/h}px`,
+  });
+}
+function checkTileCoverage() {
+  if (!visibleTile || !zoom) return;
+  const rect = visibleSourceRect();
+  const [x,y,w,h] = visibleTile;
+  if (rect && rect[0] >= x && rect[1] >= y && rect[0]+rect[2] <= x+w && rect[1]+rect[3] <= y+h) {
+    clearTimeout(panTimer);
+    panTimer = undefined;
+  } else if (!panTimer) {
+    panTimer = setTimeout(() => { panTimer = undefined; develop.refreshViewport(); }, 45);
+  }
+}
 function clearDevelopRegion() {
+  visibleTile = null;
+  clearTimeout(panTimer);
+  panTimer = undefined;
   const image = $('develop-region');
   if (!image.hidden) { image.hidden = true; image.removeAttribute('src'); }
   regionSource.clear();
@@ -107,41 +174,25 @@ const develop = createDevelop({
   },
   invoke, error: showError,
   clearRegion: clearDevelopRegion,
-  viewport() {
-    if (!zoom || !sourceSize || currentPreview?.render_width !== sourceSize.width || $('full-image').hidden) return;
-    const photo = $('full-image').getBoundingClientRect(), area = $('image-area');
-    if (!photo.width || !photo.height) return;
-    const view = area.getBoundingClientRect();
-    const sx = sourceSize.width / photo.width, sy = sourceSize.height / photo.height;
-    const left = Math.max(0, Math.floor((view.left - photo.left) * sx));
-    const top = Math.max(0, Math.floor((view.top - photo.top) * sy));
-    const right = Math.min(sourceSize.width, Math.ceil((view.left + area.clientWidth - photo.left) * sx));
-    const bottom = Math.min(sourceSize.height, Math.ceil((view.top + area.clientHeight - photo.top) * sy));
-    const width = right - left, height = bottom - top;
-    if (width > 0 && height > 0 && width * height <= 12_000_000 && width * height < sourceSize.width * sourceSize.height / 2)
-      return [left, top, width, height];
-  },
+  viewport: () => visibleSourceRect(true),
   async showRegion(result, current) {
     const rect = result.region;
-    if (!rect || rect[2] !== result.info.width || rect[3] !== result.info.height) return;
+    if (!rect || rect[2] !== result.info.width || rect[3] !== result.info.height) return false;
     const candidate = new PreviewSource();
     try {
       const decoded = new Image();
       decoded.src = candidate.get(result);
       await decoded.decode();
-      if (!current() || !zoom || $('full-image').hidden) return;
-      const area = $('image-area'), photo = $('full-image').getBoundingClientRect(), view = area.getBoundingClientRect();
-      const sx = photo.width / result.base.source_width, sy = photo.height / result.base.source_height;
+      if (!current() || !zoom || !nativeCrop || $('full-image').hidden) return false;
       const image = $('develop-region');
-      Object.assign(image.style, {
-        left: `${area.scrollLeft + photo.left - view.left - area.clientLeft + rect[0] * sx}px`,
-        top: `${area.scrollTop + photo.top - view.top - area.clientTop + rect[1] * sy}px`,
-        width: `${rect[2] * sx}px`, height: `${rect[3] * sy}px`,
-      });
       clearDevelopRegion();
+      visibleTile = rect;
+      placeTile(rect);
       regionSource = candidate;
       image.src = decoded.src;
       image.hidden = false;
+      checkTileCoverage();
+      return true;
     } finally { if (regionSource !== candidate) candidate.clear(); }
   },
   fitPreviewBound(size, renderedBound = 1600) {
@@ -173,7 +224,7 @@ const develop = createDevelop({
     applyZoom();
   },
   placeholder(item, current) {
-    sourceSize = null;
+    nativeCrop = null;
     const key = item && itemKey(item);
     const image = $('full-image');
     image.onload = image.onerror = null;
@@ -219,7 +270,7 @@ const develop = createDevelop({
     image.alt = item.name;
     $('view-message').hidden = true;
   },
-  async show(result, interactive, current) {
+  async show(result, interactive, current, recipe, keepTile) {
     const candidate = new PreviewSource();
     const src = candidate.get(result);
     const decoded = new Image();
@@ -227,8 +278,9 @@ const develop = createDevelop({
     decoded.src = src;
     try { await decoded.decode(); } catch (error) { candidate.clear(); throw error; }
     if (!current()) { candidate.clear(); return false; }
-    clearDevelopRegion();
-    sourceSize = {width: result.base.source_width, height: result.base.source_height};
+    if (!keepTile) clearDevelopRegion();
+    nativeCrop = previewCrop(result, recipe);
+    sourcePixels = result.base.source_width * result.base.source_height;
     visibleDevelopSource.clear();
     visibleDevelopSource = candidate;
     // Changing preview resolution must not shrink a photo viewed at 100% while dragging.
@@ -1389,8 +1441,8 @@ async function showLarge(item: Photo, bound: number, token: number, viewVersion:
   };
   setPreviewImage(result, itemKey(item));
 }
-async function highQuality() {
-  if (develop.active) develop.highQuality();
+async function highQuality(whole = false) {
+  if (develop.active) develop.highQuality(whole);
 }
 function setPreviewImage(preview: Preview, libraryKey: string | null = null) {
   libraryImageKey = libraryKey;
@@ -1451,9 +1503,13 @@ function loupeViewport() {
   return {width, height};
 }
 function applyZoom() {
-  clearDevelopRegion();
+  if (!zoom) clearDevelopRegion();
   zoomAnchor = null;
   const image = $('full-image');
+  if (develop.active && nativeCrop && currentPreview) {
+    image.width = zoom ? nativeCrop[2] : currentPreview.render_width;
+    image.height = zoom ? nativeCrop[3] : currentPreview.render_height;
+  }
   image.classList.toggle('can-pan', Boolean(zoom) && viewMode === 'loupe');
   const {width, height} = loupeViewport();
   // Leave room to center any photo point even when the stored preview is narrower than the viewport.
@@ -1469,6 +1525,7 @@ function applyZoom() {
   if (!zoom) {
     $('navigator-viewport').hidden = true;
   }
+  if (visibleTile) { placeTile(visibleTile); checkTileCoverage(); }
   if (!review.comparing) updateZoomControls(zoom);
 }
 function updateZoomControls(value: number) {
@@ -1510,7 +1567,8 @@ function pinchZoom(factor: number, clientX: number, clientY: number) {
   if (viewMode !== 'loupe' || image.hidden || !Number.isFinite(factor) || factor <= 0) return;
   const before = image.getBoundingClientRect();
   if (!before.width || !before.height) return;
-  const scale = before.width / Number(image.getAttribute('width'));
+  const originalWidth = develop.active && nativeCrop ? nativeCrop[2] : Number(image.getAttribute('width'));
+  const scale = before.width / originalWidth;
   const next = Math.min(4, Math.max(Math.min(.05, scale), scale * factor));
   if (next === scale) return;
   const x = (clientX - before.left) / before.width;
@@ -1518,6 +1576,10 @@ function pinchZoom(factor: number, clientX: number, clientY: number) {
   zoom = next;
   applyZoom();
   positionZoomAnchor({ x, y, clientX, clientY });
+  if (develop.active && nativeCrop && !visibleTile && image.naturalWidth !== nativeCrop[2]) {
+    clearTimeout(panTimer);
+    panTimer = setTimeout(() => { if (develop.active && zoom && !visibleTile) develop.highQuality(); }, 100);
+  }
 }
 if (/^Win/.test(navigator.platform)) {
   // WebView2 enables browser zoom shortcuts together with touchpad pinches.
@@ -1662,7 +1724,7 @@ $('compare-view').onclick = () => setViewMode('compare');
 $('survey-view').onclick = () => setViewMode('survey');
 $('film-previous').onclick = () => navigate(-1);
 $('film-next').onclick = () => navigate(1);
-$('high-quality').onclick = () => develop.active ? highQuality() : setModule('develop');
+$('high-quality').onclick = () => develop.active ? highQuality(true) : setModule('develop');
 $('zoom-in').onclick = () => { if (review.comparing) review.zoomBy(1.5); else chooseZoom(Math.min(4, zoom ? zoom * 1.5 : 1)); highQuality(); };
 $('zoom-out').onclick = () => { if (review.comparing) review.zoomBy(1 / 1.5); else chooseZoom(zoom > .3 ? zoom / 1.5 : 0); };
 $('navigator-fit').onclick = () => chooseZoom(0);
@@ -1753,7 +1815,7 @@ new ResizeObserver(scheduleDraw).observe($('workspace'));
 new ResizeObserver(applyZoom).observe($('image-area'));
 const navigatorObserver = new ResizeObserver(updateNavigatorViewport);
 for (const id of ['full-image', 'navigator-image', 'image-area']) navigatorObserver.observe($(id));
-$('image-area').addEventListener('scroll', updateNavigatorViewport, { passive: true });
+$('image-area').addEventListener('scroll', () => { updateNavigatorViewport(); checkTileCoverage(); }, { passive: true });
 $('navigator-image').addEventListener('load', updateNavigatorViewport);
 
 async function pastePhotoSettings() {

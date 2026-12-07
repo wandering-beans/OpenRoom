@@ -320,6 +320,10 @@ pub fn resize_linear(pixels: Rgba32FImage, bound: u32) -> Result<Rgba32FImage> {
 
 /// Borrow the linear source and allocate an output only when downsampling is needed.
 pub fn downsample_linear(pixels: &Rgba32FImage, bound: u32) -> Result<Option<Rgba32FImage>> {
+    downsample(pixels, bound, false)
+}
+
+fn downsample(pixels: &Rgba32FImage, bound: u32, opaque_raw: bool) -> Result<Option<Rgba32FImage>> {
     ensure!((1..=4096).contains(&bound), "Invalid resize bound");
     let longest = pixels.width().max(pixels.height());
     if longest <= bound {
@@ -332,7 +336,12 @@ pub fn downsample_linear(pixels: &Rgba32FImage, bound: u32) -> Result<Option<Rgb
     let options = fast_image_resize::ResizeOptions::new().resize_alg(
         fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Lanczos3),
     );
-    fast_image_resize::Resizer::new().resize(pixels, &mut destination, &options)?;
+    // Native RAW alpha is exactly one. Skip the full-size premultiplied copy,
+    // retaining the usual normalization by the filtered alpha after Lanczos.
+    fast_image_resize::Resizer::new().resize(pixels, &mut destination, &options.use_alpha(!opaque_raw))?;
+    if opaque_raw {
+        fast_image_resize::MulDiv::new().divide_alpha_inplace(&mut destination)?;
+    }
     Ok(Some(destination))
 }
 
@@ -414,6 +423,25 @@ fn geometry_mapping(
     })
 }
 
+fn crop_rect(settings: &Settings, canvas_width: u32, canvas_height: u32) -> [u32; 4] {
+    if settings.crop == [0., 0., 1., 1.] { return [0, 0, canvas_width, canvas_height]; }
+    let [x, y, width, height] = settings.crop;
+    // Keep the same source pixels when rotation or mirroring reverses the rounded edge.
+    let axis = |start: f32, extent: f32, limit: u32, from_end: bool| {
+        let margin = if from_end { 1. - start - extent } else { start };
+        let edge = margin * limit as f32;
+        let edge = if from_end && (edge - edge.round()).abs() < limit as f32 * f32::EPSILON {
+            edge.round()
+        } else { edge.floor() };
+        let margin = (edge as u32).min(limit - 1);
+        let size = ((extent * limit as f32).round() as u32).clamp(1, limit - margin);
+        (if from_end { limit - size - margin } else { margin }, size)
+    };
+    let (x, width) = axis(x, width, canvas_width, settings.crop_from_end[0]);
+    let (y, height) = axis(y, height, canvas_height, settings.crop_from_end[1]);
+    [x, y, width, height]
+}
+
 fn geometry<'a>(mut source: Cow<'a, Rgba32FImage>, settings: &Settings) -> Cow<'a, Rgba32FImage> {
     let (sw, sh) = source.dimensions();
     let (canvas_width, canvas_height) = if matches!(settings.quarter_turns, 1 | 3) {
@@ -421,25 +449,7 @@ fn geometry<'a>(mut source: Cow<'a, Rgba32FImage>, settings: &Settings) -> Cow<'
     } else {
         (sw, sh)
     };
-    let (x, y, width, height) = if settings.crop == [0., 0., 1., 1.] {
-        (0, 0, canvas_width, canvas_height)
-    } else {
-        let [x, y, width, height] = settings.crop;
-        // Keep the same source pixels when rotation or mirroring reverses the rounded edge.
-        let axis = |start: f32, extent: f32, limit: u32, from_end: bool| {
-            let margin = if from_end { 1. - start - extent } else { start };
-            let edge = margin * limit as f32;
-            let edge = if from_end && (edge - edge.round()).abs() < limit as f32 * f32::EPSILON {
-                edge.round()
-            } else { edge.floor() };
-            let margin = (edge as u32).min(limit - 1);
-            let size = ((extent * limit as f32).round() as u32).clamp(1, limit - margin);
-            (if from_end { limit - size - margin } else { margin }, size)
-        };
-        let (x, width) = axis(x, width, canvas_width, settings.crop_from_end[0]);
-        let (y, height) = axis(y, height, canvas_height, settings.crop_from_end[1]);
-        (x, y, width, height)
-    };
+    let [x, y, width, height] = crop_rect(settings, canvas_width, canvas_height);
     let mapping = geometry_mapping(settings, canvas_width as f32, canvas_height as f32);
     if mapping.is_none() && (width, height) != (canvas_width, canvas_height) {
         // Reverse the flips and integer rotation to copy just the retained source rectangle.
@@ -489,6 +499,13 @@ fn geometry<'a>(mut source: Cow<'a, Rgba32FImage>, settings: &Settings) -> Cow<'
     pixels
 }
 
+const TEXTURE_SIGMA: f32 = 4.;
+const CLARITY_SIGMA: f32 = 12.;
+
+fn blur_halo(sigma: f32) -> u32 {
+    (sigma * 4.).ceil() as u32 + 2
+}
+
 fn blur(
     image: &DynamicImage,
     sigma: f32,
@@ -503,7 +520,7 @@ fn blur(
     let row_len = width as usize * 4;
     // Overlap covers image 0.25's finite Gaussian support (less than 4*sigma+2).
     // Only the centers are copied, so stripe seams and image-edge clamping stay identical.
-    let halo = (sigma * 4.).ceil() as usize + 2;
+    let halo = blur_halo(sigma) as usize;
     let mut output = Rgba32FImage::new(width, height);
     // Keep at most four Gaussian scratch images alive, even in an eight-thread export.
     let rows_per_job = if rayon::current_num_threads() > 4 {
@@ -549,13 +566,13 @@ fn detail(
         (
             settings.texture / 100. * 0.7,
             // Texture targets medium detail; subpixel kernels disappear in fit previews.
-            (4. * scale).max(0.7),
+            (TEXTURE_SIGMA * scale).max(0.7),
             0.,
             0.55,
         ),
         (
             settings.clarity / 100. * 0.6,
-            (12. * scale).max(1.),
+            (CLARITY_SIGMA * scale).max(1.),
             0.,
             0.55,
         ),
@@ -823,6 +840,7 @@ fn finish_color(
         false
     };
     if !gpu_applied {
+        let [left, top, canvas_w, canvas_h] = transform.preview_view.unwrap_or([0, 0, width, height]);
         pixels
             .as_mut()
             .par_chunks_mut(width as usize * 4)
@@ -833,8 +851,8 @@ fn finish_color(
                     let rgb = transform.apply(
                         [pixel[0], pixel[1], pixel[2]],
                         settings,
-                        (x as f32 + 0.5) / width as f32,
-                        (y as f32 + 0.5) / height as f32,
+                        ((left + x as u32) as f32 + 0.5) / canvas_w as f32,
+                        ((top + y as u32) as f32 + 0.5) / canvas_h as f32,
                     );
                     pixel[..3].copy_from_slice(&rgb);
                 }
@@ -912,17 +930,15 @@ pub fn render(
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RenderedImage> {
-    render_working(Cow::Borrowed(working), settings, cancelled, false)
+    render_working(Cow::Borrowed(working), settings, cancelled, None)
 }
 
 fn render_working(
-    working: Cow<'_, WorkingImage>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync), is_region: bool,
+    working: Cow<'_, WorkingImage>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync), view: Option<[u32; 4]>,
 ) -> Result<RenderedImage> {
     let start = Instant::now();
     let (image, histogram, mask_crop) = process_with(true, working, settings, cancelled, |pixels, transform, settings, info| {
-        if is_region {
-            transform.gpu_reference_pixels = Some(u64::from(info.source_width) * u64::from(info.source_height));
-        }
+        transform.preview_view = view;
         finish_preview(pixels, transform, settings, info, cancelled)
     })?;
     let info = RenderInfo {
@@ -948,22 +964,27 @@ fn finish_preview(
         ensure!(!cancelled(), "現像対象が変更されました。");
         return Ok((image, bins, None));
     }
-    #[cfg(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal"), all(target_os = "linux", feature = "vulkan")))]
+    // If the packed Direct3D/Metal pass failed, do one CPU pass directly into RGBA8.
+    // Retain the explicit float benchmark and Vulkan's float-only GPU path.
+    #[cfg(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal")))]
+    let use_cpu = std::env::var_os("AE_BENCH_FLOAT_PREVIEW").is_none() || !transform.gpu_supported(&pixels);
+    #[cfg(all(target_os = "linux", feature = "vulkan"))]
     let use_cpu = !transform.gpu_supported(&pixels);
     #[cfg(not(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal"), all(target_os = "linux", feature = "vulkan"))))]
     let use_cpu = true;
     if use_cpu && settings.film_look.is_none() && !settings.constrain_crop {
         // Write display bytes directly. The editable float source can stay borrowed.
         let (width, height) = pixels.dimensions();
+        let [left, top, canvas_w, canvas_h] = transform.preview_view.unwrap_or([0, 0, width, height]);
         let stride = width as usize * 4;
         let mut image = RgbaImage::new(width, height);
         let bins = image.as_mut().par_chunks_mut(stride).enumerate().with_min_len(8)
             .try_fold(empty_histogram, |mut bins, (y, row)| -> Result<_> {
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 let input = &pixels.as_raw()[y * stride..(y + 1) * stride];
-                let ny = (y as f32 + 0.5) / height as f32;
+                let ny = ((top + y as u32) as f32 + 0.5) / canvas_h as f32;
                 for (x, (src, dst)) in input.chunks_exact(4).zip(row.chunks_exact_mut(4)).enumerate() {
-                    let rgb = transform.apply([src[0], src[1], src[2]], settings, (x as f32 + 0.5) / width as f32, ny);
+                    let rgb = transform.apply([src[0], src[1], src[2]], settings, ((left + x as u32) as f32 + 0.5) / canvas_w as f32, ny);
                     dst[..3].copy_from_slice(&rgb.map(preview_byte));
                     dst[3] = preview_byte(src[3]);
                     if dst[3] != 0 {

@@ -178,56 +178,64 @@ extern "C" bool openroom_d3d_color(
     auto& shader = rgba ? gpu.pack : gpu.shader;
     if (!gpu.initializeColor(transfer, transferBytes)
         || !gpu.ensureShader(rgba ? Kernel::Pack : Kernel::Color, source, sourceBytes, shader)) return false;
-    // Retain only display-sized buffers; exports must release their large allocations.
-    ImageBuffers full, fullPacked;
-    const bool retain = pixelBytes <= 32 * 1024 * 1024;
-    ImageBuffers& image = retain ? gpu.preview : full;
-    ImageBuffers& packed = retain ? gpu.packed : fullPacked;
-    const UINT packedBytes = static_cast<UINT>(pixelBytes / 4);
+    // A 50 MP RGBA32F upload and its packed result would reserve over 1 GB at once.
+    // Stream packed previews through display-sized buffers, including the staging copy.
+    constexpr UINT displayBytes = 32 * 1024 * 1024;
+    const UINT capacity = rgba ? std::min(static_cast<UINT>(pixelBytes), displayBytes) : static_cast<UINT>(pixelBytes);
+    ImageBuffers full;
+    ImageBuffers& image = capacity <= displayBytes ? gpu.preview : full;
+    ImageBuffers& packed = gpu.packed;
+    const UINT packedBytes = capacity / 4;
     constexpr UINT histogramBytes = 768 * sizeof(UINT);
-    if (rgba) {
-        if (!gpu.allocate(packed, packedBytes + histogramBytes, sizeof(UINT))) return false;
-    }
-    if (!gpu.allocate(image, static_cast<UINT>(pixelBytes), 4 * sizeof(float))) return false;
+    if (rgba && !gpu.allocate(packed, packedBytes + histogramBytes, sizeof(UINT))) return false;
+    if (!gpu.allocate(image, capacity, 4 * sizeof(float))) return false;
     auto& resultBuffer = rgba ? packed : image;
     if (!gpu.ensureReadback(resultBuffer)) return false;
     ComPtr<ID3D11Buffer> toneBuffer, curveBuffer;
     ComPtr<ID3D11ShaderResourceView> toneView, curveView;
     if (!gpu.table(tone, toneBytes, toneBuffer, toneView)
         || !gpu.table(curves, curveBytes, curveBuffer, curveView)) return false;
-    gpu.context->UpdateSubresource(image.image.Get(), 0, nullptr, input, 0, 0);
-    gpu.context->UpdateSubresource(gpu.parameters.Get(), 0, nullptr, parameters, 0, 0);
     ID3D11ShaderResourceView* views[] = {toneView.Get(), curveView.Get(), gpu.transferView.Get()};
     ID3D11Buffer* constants[] = {gpu.parameters.Get()};
-    ID3D11UnorderedAccessView* output[] = {image.view.Get()};
-    gpu.context->CSSetConstantBuffers(0, 1, constants);
-    gpu.context->CSSetShaderResources(0, 3, views);
-    gpu.context->CSSetUnorderedAccessViews(0, 1, output, nullptr);
-    const UINT groups = static_cast<UINT>((pixelBytes / 16 + 255) / 256);
-    if (rgba) {
-        const UINT zeros[768] = {};
-        const D3D11_BOX tail = {packedBytes, 0, 0, packedBytes + histogramBytes, 1, 1};
-        gpu.context->UpdateSubresource(packed.image.Get(), 0, &tail, zeros, 0, 0);
-        ID3D11UnorderedAccessView* packedView = packed.view.Get();
-        gpu.context->CSSetUnorderedAccessViews(1, 1, &packedView, nullptr);
+    ID3D11UnorderedAccessView* output[] = {image.view.Get(), rgba ? packed.view.Get() : nullptr};
+    UINT tileParameters[31 * 4];
+    std::memcpy(tileParameters, parameters, sizeof(tileParameters));
+    UINT totals[768] = {};
+    const UINT zeros[768] = {};
+    for (UINT offset = 0; offset < pixelBytes; offset += capacity) {
+        const UINT bytes = std::min(capacity, static_cast<UINT>(pixelBytes) - offset);
+        const D3D11_BOX tile = {0, 0, 0, bytes, 1, 1};
+        gpu.context->UpdateSubresource(image.image.Get(), 0, &tile, input + offset / sizeof(float), 0, 0);
+        // dimensions_flags.w carries the global pixel index for masks, grain and vignette.
+        tileParameters[3] = offset / 16;
+        gpu.context->UpdateSubresource(gpu.parameters.Get(), 0, nullptr, tileParameters, 0, 0);
+        if (rgba) {
+            const D3D11_BOX tail = {packedBytes, 0, 0, packedBytes + histogramBytes, 1, 1};
+            gpu.context->UpdateSubresource(packed.image.Get(), 0, &tail, zeros, 0, 0);
+        }
+        gpu.context->CSSetConstantBuffers(0, 1, constants);
+        gpu.context->CSSetShaderResources(0, 3, views);
+        gpu.context->CSSetUnorderedAccessViews(0, 2, output, nullptr);
+        gpu.context->CSSetShader(shader.Get(), nullptr, 0);
+        const UINT groups = (bytes / 16 + 255) / 256;
+        gpu.context->Dispatch(std::min(groups, 65535u), (groups + 65534) / 65535, 1);
+        ID3D11UnorderedAccessView* emptyOutput[] = {nullptr, nullptr};
+        ID3D11ShaderResourceView* emptyViews[] = {nullptr, nullptr, nullptr};
+        gpu.context->CSSetUnorderedAccessViews(0, 2, emptyOutput, nullptr);
+        gpu.context->CSSetShaderResources(0, 3, emptyViews);
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (!gpu.mapResult(resultBuffer, mapped)) return false;
+        if (rgba) {
+            const auto* data = static_cast<const unsigned char*>(mapped.pData);
+            std::memcpy(rgba + offset / 4, data, bytes / 4);
+            const auto* bins = reinterpret_cast<const UINT*>(data + packedBytes);
+            for (UINT i = 0; i < 768; ++i) totals[i] += bins[i];
+        } else {
+            std::memcpy(pixels, mapped.pData, bytes);
+        }
+        gpu.context->Unmap(resultBuffer.readback.Get(), 0);
     }
-    gpu.context->CSSetShader(shader.Get(), nullptr, 0);
-    gpu.context->Dispatch(std::min(groups, 65535u), (groups + 65534) / 65535, 1);
-    // Unbind transient resources so the context does not retain full-resolution buffers.
-    ID3D11UnorderedAccessView* emptyOutput[] = {nullptr, nullptr};
-    ID3D11ShaderResourceView* emptyViews[] = {nullptr, nullptr, nullptr};
-    gpu.context->CSSetUnorderedAccessViews(0, 2, emptyOutput, nullptr);
-    gpu.context->CSSetShaderResources(0, 3, emptyViews);
-    D3D11_MAPPED_SUBRESOURCE mapped = {};
-    if (!gpu.mapResult(resultBuffer, mapped)) return false;
-    if (rgba) {
-        const auto bytes = static_cast<const unsigned char*>(mapped.pData);
-        std::memcpy(rgba, bytes, packedBytes);
-        std::memcpy(histogram, bytes + packedBytes, histogramBytes);
-    } else {
-        std::memcpy(pixels, mapped.pData, pixelBytes);
-    }
-    gpu.context->Unmap(resultBuffer.readback.Get(), 0);
+    if (rgba) std::memcpy(histogram, totals, histogramBytes);
     return true;
 }
 

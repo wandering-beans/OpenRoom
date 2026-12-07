@@ -92,7 +92,7 @@ export interface Commands {
   recipe_thumbnail: { args: { id: number; settings: Settings; bound?: number }; result: DevelopedPreview };
   warm_develop_preview: { args: { id: number; settings: Settings }; result: void };
   stored_develop_preview: { args: { id: number; revision: number; navigation?: boolean }; result: Preview | null };
-  cancel_develop_preview: { args: undefined; result: void };
+  cancel_develop_preview: { args: {gesture?: boolean}; result: void };
   set_develop_prefetch: { args: { ids: number[] }; result: void };
   develop_workflow: { args: { request: WorkflowRequest }; result: SavedRecipe[] | number | null };
   preset_file: { args: { write: boolean; value: SettingsPatch | null }; result: SettingsPatch | null };

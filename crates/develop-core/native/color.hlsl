@@ -197,6 +197,10 @@ bool correct_pixel(inout float4 pixel, uint index) {
     }
     if (flags & 512u) rgb += p.grading[3].rgb;
     float x = (float(index%width)+0.5f)/float(width), y=(float(index/width)+0.5f)/float(height);
+    if (flags & (1u << 17)) {
+        x = (float(index % width) + p.mask_crop.x + 0.5f) / p.mask_crop.z;
+        y = (float(index / width) + p.mask_crop.y + 0.5f) / p.mask_crop.w;
+    }
     if (p.vignette.x != 0.f) {
         float radius = sqrt((x*2.f-1.f)*(x*2.f-1.f)+(y*2.f-1.f)*(y*2.f-1.f))/sqrt(2.f);
         float start = p.vignette.y/100.f*0.8f, feather=max(p.vignette.z/100.f*(1.f-start),0.01f);
