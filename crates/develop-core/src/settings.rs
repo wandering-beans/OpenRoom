@@ -156,13 +156,12 @@ impl Settings {
             || self.offset_x != 0. || self.offset_y != 0.
     }
 
-    /// A tile can be processed independently only when output coordinates and neighborhoods
-    /// have no effect on the remaining color pipeline. Native lens and detail filters handle
-    /// their own full-frame dependencies before delivering a tile.
+    /// The viewport path maps axis-aligned crops and vignettes to output coordinates
+    /// and supplies neighbors for texture and clarity. Other transforms need a full frame.
     pub fn can_render_region(&self) -> bool {
-        self.crop == [0., 0., 1., 1.] && self.quarter_turns == 0 && !self.flip_h && !self.flip_v
+        self.quarter_turns == 0 && !self.flip_h && !self.flip_v
             && !self.has_geometry_transform() && !self.constrain_crop
-            && self.texture == 0. && self.clarity == 0. && self.vignette == 0. && self.grain == 0.
+            && self.grain == 0.
             && self.repairs.iter().all(|spot| spot.opacity == 0.)
             && self.film_look.is_none() && !self.masks.iter().any(|mask| mask.affects_pixels())
     }

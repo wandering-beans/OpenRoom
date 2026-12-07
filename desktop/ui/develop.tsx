@@ -53,9 +53,9 @@ export function createDevelop({
   invoke, show, viewport, showRegion, clearRegion, placeholder, showStored, selectedKey, compare, saved, synced, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
 }: {
   invoke: Invoke;
-  show(result: DevelopedPreview, interactive: boolean, current: () => boolean): Promise<boolean>;
+  show(result: DevelopedPreview, interactive: boolean, current: () => boolean, recipe: Settings, keepTile?: boolean): Promise<boolean>;
   viewport(): PreviewRegion | undefined;
-  showRegion(result: DevelopedPreview, current: () => boolean): Promise<void>;
+  showRegion(result: DevelopedPreview, current: () => boolean): Promise<boolean>;
   clearRegion(): void;
   placeholder(item: Photo | null, current: () => boolean): void;
   showStored(item: Photo, revision: number, current: () => boolean): Promise<void>;
@@ -78,8 +78,12 @@ export function createDevelop({
   let pendingSync: (() => Promise<void>) | undefined;
   let undo: Settings[] = [], redo: Settings[] = [], clipboard: SettingsPatch | null = null, gesture: Settings | null = null, gestureOwner: HTMLElement | null = null;
   let gestureFields: SettingKey[] | undefined;
-  let interacting = false;
-  let interactivePrepared = false;
+  let interacting = false, refiningGesture = false;
+  let refineTimer: ReturnType<typeof setTimeout> | undefined;
+  let interactivePrepared = false, showingDraft = false;
+  let requestWhole = false;
+  let lastDraft: {recipe: Settings; result: Promise<DevelopedPreview>} | null = null;
+  let overviewRecipe: Settings | null = null, tiled = false;
   let pendingStep: {label: string} | null = null, historyRows: HistoryRow[] = [], historyToken = 0;
   const chooseCopySettings = createCopySettings();
   const chooseDenoise = createAiDenoise(invoke);
@@ -122,7 +126,7 @@ export function createDevelop({
     ++renderToken;
     clearTimeout(saveTimer);
     if (running && running.bound !== 384) {
-      invoke('cancel_develop_preview').catch(error);
+      invoke('cancel_develop_preview', {gesture:true}).catch(error);
       running = false;
     }
   }
@@ -218,12 +222,13 @@ export function createDevelop({
   }
   function finishGesture() {
     clearTimeout(gestureTimer);
+    clearTimeout(refineTimer);
     if (gesture && settings) remember(gesture, undefined, gestureFields);
     gesture = null; gestureOwner = null; gestureFields = undefined;
     if (interacting) {
       interacting = false;
-      if (running && running.bound === 384) running = false;
-      schedule();
+      if (!refiningGesture || (running && running.bound === 384)) requestSettledFrame();
+      refiningGesture = false;
       if (dirty()) saveTimer = setTimeout(save, 600);
     }
   }
@@ -267,7 +272,22 @@ export function createDevelop({
     tools.sync();
     buttons();
   }
+  function requestSettledFrame() {
+    if (running && running.bound === 384) running = false;
+    schedule();
+  }
   function changed(controlKeys?: string[]) {
+    if (refiningGesture) {
+      refiningGesture = false;
+      if (!running || running.bound !== 384) {
+        ++renderToken;
+        clearRegion();
+        if (running) {
+          running = false;
+          invoke('cancel_develop_preview', {gesture:true}).catch(error);
+        }
+      }
+    }
     before = false;
     if (!conflict) {
       saveFailed = false;
@@ -281,7 +301,19 @@ export function createDevelop({
     } else sync();
     // A drag may produce input faster than a frame can render. Present its drafts in
     // order and coalesce pending inputs. Typed numbers supersede the previous value.
-    schedule(interacting && !(gestureOwner instanceof HTMLInputElement && gestureOwner.type === 'number'));
+    const continuous = interacting && !(gestureOwner instanceof HTMLInputElement && gestureOwner.type === 'number');
+    schedule(continuous);
+    clearTimeout(refineTimer);
+    if (continuous && gestureOwner) {
+      refineTimer = setTimeout(() => {
+        if (!active || !interacting) return;
+        refiningGesture = true;
+        // Let a slow drag frame appear while held. Releasing the pointer can
+        // always start final quality immediately, even if the draft is still busy.
+        if (running && running.bound === 384) pending = true;
+        else requestSettledFrame();
+      }, 120);
+    }
   }
   function edit(change: (settings: Settings) => void, label?: string) {
     if (!settings || leaving || exporting) return;
@@ -388,9 +420,9 @@ export function createDevelop({
   </div>));
   createView($('develop-grading')).render(<ColorGrading ref={controlRef('grading-wheels')}
     values={() => (settings?.grading ?? Array.from({length: 4}, () => [0, 0, 0])).map(value => [...value])}
-    blocked={() => !settings || loading || leaving || exporting} begin={beginGesture} finish={finishGesture}
+    blocked={() => !settings || loading || leaving || exporting} begin={owner => beginGesture(owner, ['grading'])} finish={finishGesture}
     beginPointer={(owner, zone) => {
-      beginGesture(owner);
+      beginGesture(owner, ['grading']);
       const start = gesture, model = settings, saved = baseline, token = epoch;
       const initialUndo = undo.slice(), initialRedo = redo, initialStep = pendingStep;
       // A double-click includes two single clicks. Undo the reset as one gesture.
@@ -483,20 +515,38 @@ export function createDevelop({
   let comparisonFrame: {settings: Settings; requested: number; size: number; result: DevelopedPreview} | null = null;
   async function render() {
     if (!active || !item || !settings || running || !pending) return;
-    const finalBound = bound === 'fit' ? fitPreviewBound() : bound;
-    const previewBound = interacting ? 384 : finalBound, gestureRender = interacting;
+    const gestureRender = interacting && !refiningGesture;
+    // Drafts need no layout measurement. Open new photos quickly and size later edits to the display.
+    let previewBound: number = 384;
+    if (!gestureRender) {
+      previewBound = bound === 'fit' || (bound === 1600 && interactivePrepared) ? fitPreviewBound() : bound;
+    }
+    const whole = requestWhole;
+    requestWhole = false;
     const flight = {bound: previewBound, viewport: false};
     running = flight; pending = false;
     const token = renderToken, selection = epoch, key = selectedKey(), id = item.id;
-    const current = () => running === flight && active && selection === epoch && token === renderToken && key === selectedKey();
+    const sameEdit = () => active && selection === epoch && token === renderToken && key === selectedKey();
+    const current = () => running === flight && sameEdit();
+    function draft(recipe: Settings, reuse = true) {
+      if (reuse && lastDraft && equal(lastDraft.recipe, recipe)) return lastDraft.result;
+      const entry = {recipe, result: invoke('develop_preview', {id, settings:recipe, bound:384})};
+      lastDraft = entry;
+      void entry.result.catch(() => { if (lastDraft === entry) lastDraft = null; });
+      return entry.result;
+    }
     function nextSize(result: DevelopedPreview, size: number) {
       // A crop may leave too few pixels for Fit. Stop once the original is exhausted.
       if (bound !== 'fit' || (size !== 1600 && size !== 4096)
           || Math.max(result.base.source_width, result.base.source_height) <= size) return size;
       return fitPreviewBound(result.info, size);
     }
-    async function display(recipe: Settings, result: DevelopedPreview) {
-      if (!current() || !await show(result, gestureRender, current) || !current()) return false;
+    async function display(recipe: Settings, result: DevelopedPreview, preserveSize = false, keepTile = false) {
+      const valid = keepTile ? () => sameEdit() && tiled : current;
+      if (!valid() || !await show(result, gestureRender || preserveSize, valid, recipe, keepTile) || !valid()) return false;
+      overviewRecipe = recipe;
+      if (!keepTile) tiled = false;
+      showingDraft = gestureRender;
       tools.rememberSurround(recipe, result);
       tools.displayed(recipe);
       histogram(result);
@@ -504,17 +554,43 @@ export function createDevelop({
     }
     async function preview(recipe: Settings, size: number, main = false) {
       const args = {id, settings: recipe, bound: size};
-      const region = main && size === 0 && rawInfo && !before && !tools.comparison() ? viewport() : undefined;
+      let region = main && size === 0 && !whole && rawInfo && !before && !tools.comparison() ? viewport() : undefined;
       let result: DevelopedPreview;
       if (region) {
         flight.viewport = true;
-        const first = await invoke('develop_preview', {...args, region}).catch(() => null);
-        if (!current()) throw new Error('Preview cancelled');
-        if (first && !first.region) return {result: first, size};
-        if (first) await showRegion(first, current).catch(() => {});
-        if (!current()) throw new Error('Preview cancelled');
+        // The overview supplies current colors while panning and a whole-photo histogram.
+        // A finished drag draft or a prior pan usually already supplies it.
+        if (!overviewRecipe || !equal(recipe.crop, overviewRecipe.crop)) {
+          const overview = await draft(recipe);
+          if (!await display(recipe, overview, true)) throw new Error('Preview cancelled');
+          region = viewport();
+        }
+        if (region) {
+          const first = await invoke('develop_preview', {...args, region}).catch(() => null);
+          if (!current()) throw new Error('Preview cancelled');
+          if (first && !first.region) return {result:first, size};
+          if (first && await showRegion(first, current).catch(() => false)) {
+            tiled = true;
+            if (!overviewRecipe || !equal(recipe, overviewRecipe)) {
+              // A slow whole-photo draft must never delay sharp pixels or the next pan.
+              void draft(recipe).then(overview => display(recipe, overview, true, true)).catch(() => {});
+            }
+            return {result:first, size};
+          }
+          if (!current()) throw new Error('Preview cancelled');
+        }
       }
-      result = await invoke('develop_preview', args);
+      if (main && size === 0 && !region && showingDraft) {
+        // When the whole original is requested without a visible RAW tile, restore
+        // screen detail first. Keep the selected zoom while the original is rendering.
+        const displayBound = fitPreviewBound() || 1600;
+        const intermediate = await invoke('develop_preview', {...args, bound: displayBound}).catch(() => null);
+        if (!current()) throw new Error('Preview cancelled');
+        const full = invoke('develop_preview', args);
+        [result] = await Promise.all([full, intermediate && display(recipe, intermediate, true).catch(() => false)]);
+      } else {
+        result = size === 384 ? await draft(recipe, !gestureRender) : await invoke('develop_preview', args);
+      }
       while (current()) {
         const next = nextSize(result, size);
         if (next === size) break;
@@ -538,20 +614,24 @@ export function createDevelop({
       const source = tools.missingSurround(recipe);
       const frame = await preview(recipe, previewBound, true);
       const {result} = frame;
+      if (result.region) {
+        if (current() && !saveFailed) status(interacting || dirty() ? t("編集中") : t("保存済み"));
+        return;
+      }
       if (await display(recipe, result) && current()) {
         if (!interactivePrepared) {
           interactivePrepared = true;
           if (!gestureRender) void invoke('warm_develop_preview', {id, settings:recipe}).catch(() => {});
         }
         const comparison=tools.comparison();
-        if (comparison && !interacting) {
+        if (comparison && !gestureRender) {
           let cached = comparisonFrame;
           if (!cached || !result.source_version || cached.result.source_version !== result.source_version
-              || cached.settings !== comparison.settings || cached.requested !== finalBound
+              || cached.settings !== comparison.settings || cached.requested !== previewBound
               || nextSize(cached.result, cached.size) !== cached.size) {
-            const other = equal(recipe, comparison.settings) ? frame : await preview(comparison.settings, finalBound);
+            const other = equal(recipe, comparison.settings) ? frame : await preview(comparison.settings, previewBound);
             if (!current()) return;
-            comparisonFrame = cached = {settings: comparison.settings, requested: finalBound, ...other};
+            comparisonFrame = cached = {settings: comparison.settings, requested: previewBound, ...other};
           }
           compare(cached.result, comparison.mode);
         } else if (!comparison) { comparisonFrame = null; compare(null); }
@@ -564,7 +644,7 @@ export function createDevelop({
         if (!saveFailed) status(before ? t("変更前を表示中") : interacting || dirty() ? t("編集中") : t("保存済み"));
       }
     } catch (failure) {
-      if (current() && !pending) { if (!saveFailed) status(t("現像プレビューを生成できません")); error(failure); }
+      if (current() && !pending) { refiningGesture = false; if (!saveFailed) status(t("現像プレビューを生成できません")); error(failure); }
     } finally {
       if (running === flight) {
         running = false;
@@ -574,14 +654,17 @@ export function createDevelop({
   }
   async function select(next: Photo | null | undefined) {
     clearRegion();
+    clearTimeout(refineTimer);
+    refiningGesture = false;
+    lastDraft = null; overviewRecipe = null; tiled = false; requestWhole = false;
     clearTimeout(gestureTimer);
     clearTimeout(saveTimer);
     const selection = ++epoch;
     clearTimeout(timer); timer = undefined;
     running = false;
     comparisonFrame = null;
-    ++renderToken; pending = false; interactivePrepared = false;
-    invoke('cancel_develop_preview').catch(error);
+    ++renderToken; pending = false; interactivePrepared = false; showingDraft = false;
+    invoke('cancel_develop_preview', {}).catch(error);
     tools.select(next?.id); compare(null);
     rawInfo = null;
     setLensProfiles([]);
@@ -877,7 +960,7 @@ export function createDevelop({
       $('develop-panel').hidden = !value;
       $('develop-history-panel').hidden = !value;
       if (value) await select(next);
-      else { tools.select(null); comparisonFrame = null; compare(null); ++epoch; ++renderToken; pending = false; invoke('cancel_develop_preview').catch(error); }
+      else { tools.select(null); comparisonFrame = null; compare(null); ++epoch; ++renderToken; pending = false; invoke('cancel_develop_preview', {}).catch(error); }
     },
     async allowChange() {
       if (exporting || leaving) return false;
@@ -887,15 +970,23 @@ export function createDevelop({
       try { return await save(); }
       finally { leaving = false; buttons(); }
     },
-    highQuality() { if (active && settings) { bound = 0; schedule(); } },
+    highQuality(whole = false) { if (active && settings) { bound = 0; requestWhole = whole; schedule(); } },
+    refreshViewport() {
+      if (active && settings && tiled && !interacting && !running) schedule(true);
+    },
     fitToView() {
+      if (tiled || (running && running.viewport)) {
+        bound = 'fit';
+        tiled = false;
+        if (running) {
+          running = false;
+          invoke('cancel_develop_preview', {gesture:true}).catch(error);
+        }
+        schedule();
+        return;
+      }
       if (bound !== 0) return;
       bound = 'fit';
-      if (running && running.viewport && fitPreviewBound() !== 0) {
-        running = false;
-        invoke('cancel_develop_preview').catch(error);
-        schedule();
-      }
     },
   };
 }

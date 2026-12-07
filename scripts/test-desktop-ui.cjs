@@ -526,6 +526,15 @@ async function run() {
     }
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.locator('#full-image:not([hidden])').waitFor();
+    if (process.env.AE_DEVELOP_ENDPOINT) {
+      if (process.env.AE_RESPONSE_BENCH) {
+        await require('./benchmark-slider-response.cjs').measure(page);
+        assert.deepEqual(failures, []);
+        return;
+      }
+      await require(process.env.AE_SAVE_BENCH ? './benchmark-autosave-ui.cjs' : './benchmark-develop-ui.cjs').measure(page);
+      return;
+    }
     await page.click('#add');
     const importDialog = page.getByRole('dialog', {name:'読み込み', exact:true});
     await importDialog.waitFor();
@@ -828,15 +837,6 @@ async function run() {
     if (process.argv.includes('--grading')) { await require('./test-color-grading.cjs')(page); assert.deepEqual(failures, []); return; }
     if (process.argv.includes('--alignment')) { await require('./test-ui-alignment.cjs')(page); assert.deepEqual(failures, []); return; }
     if (process.argv.includes('--slider-benchmark')) { await require('./benchmark-slider-controls.cjs')(page); assert.deepEqual(failures, []); return; }
-    if (process.env.AE_DEVELOP_ENDPOINT) {
-      if (process.env.AE_RESPONSE_BENCH) {
-        await require('./benchmark-slider-response.cjs').measure(page);
-        assert.deepEqual(failures, []);
-        return;
-      }
-      await require(process.env.AE_SAVE_BENCH ? './benchmark-autosave-ui.cjs' : './benchmark-develop-ui.cjs').measure(page);
-      return;
-    }
     const initialLayout = await page.evaluate(() => {
       const rect = id => { const box = document.getElementById(id).getBoundingClientRect(); return { x: box.x, y: box.y, width: box.width, height: box.height }; };
       return { header: rect('module-bar'), sidebar: rect('sidebar'), viewer: rect('viewer'), filmstrip: rect('filmstrip'), image: rect('full-image') };

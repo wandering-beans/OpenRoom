@@ -46,6 +46,7 @@ fn render_frame(
 pub struct DevelopState {
     prefetch: Arc<prefetch::Prefetch>,
     generation: Arc<AtomicUsize>,
+    selection_generation: Arc<AtomicUsize>,
     draft_generation: Arc<AtomicUsize>,
     reference_generation: Arc<AtomicUsize>,
     jobs: Arc<tokio::sync::Semaphore>,
@@ -54,6 +55,10 @@ pub struct DevelopState {
 }
 impl DevelopState {
     fn cancel(&self) {
+        self.selection_generation.fetch_add(1, Ordering::SeqCst);
+        self.cancel_pending();
+    }
+    fn cancel_pending(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.draft_generation.fetch_add(1, Ordering::SeqCst);
         self.reference_generation.fetch_add(1, Ordering::SeqCst);
@@ -72,6 +77,7 @@ impl DevelopState {
         Ok(Self {
             prefetch: Arc::new(prefetch::Prefetch::default()),
             generation: Arc::new(AtomicUsize::new(0)),
+            selection_generation: Arc::new(AtomicUsize::new(0)),
             draft_generation: Arc::new(AtomicUsize::new(0)),
             reference_generation: Arc::new(AtomicUsize::new(0)),
             jobs: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -209,8 +215,12 @@ pub async fn history_settings(
     .await
 }
 #[tauri::command]
-pub fn cancel_develop_preview(develop: State<'_, DevelopState>) {
-    develop.cancel();
+pub fn cancel_develop_preview(develop: State<'_, DevelopState>, gesture: Option<bool>) {
+    if gesture == Some(true) {
+        develop.cancel_pending();
+    } else {
+        develop.cancel();
+    }
 }
 #[derive(Clone, Serialize, serde::Deserialize)]
 pub struct DevelopedPreview {
@@ -519,10 +529,11 @@ fn raw_frame(
     region: Option<[u32; 4]>,
     interactive: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
+    interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<(engine::RenderedImage, BaseInfo)> {
     let matched = request.camera_match();
     let (frame, base) = crate::rtengine_worker::raw_view(
-        &request.source, bound, matched.as_ref().and_then(|m| m.gain), settings, region, interactive, cancelled,
+        &request.source, bound, matched.as_ref().and_then(|m| m.gain), settings, region, interactive, cancelled, interrupt,
     )?;
     if let Some(matched) = matched {
         matched.remember(&request.db, request.id, &request.source, base.camera_saturation);
@@ -538,13 +549,14 @@ fn ready_frame(
     interactive: bool,
     resident: &Mutex<Option<Resident>>,
     cancelled: &(dyn Fn() -> bool + Sync),
+    _interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(engine::RenderedImage, BaseInfo)>> {
     #[cfg(desktop_rtengine)]
     if uses_raw_worker(&request.source) {
         if bound == 1600 && !crate::rtengine_worker::display_ready(&request.source, cancelled)? {
             return Ok(None);
         }
-        return raw_frame(request, settings, bound, region, interactive, cancelled).map(Some);
+        return raw_frame(request, settings, bound, region, interactive, cancelled, _interrupt).map(Some);
     }
     let Some(base) = cached_base(request, bound, resident, true, cancelled)? else {
         return Ok(None);
@@ -579,6 +591,8 @@ async fn render_preview(
     let _foreground = state.library.updates.foreground();
     // Releasing a slider can start the final frame while its last draft is still rendering.
     let bound = match target { PreviewTarget::Display(bound) | PreviewTarget::RecipePreview(bound) => bound, PreviewTarget::Viewport(_) => 0 };
+    let selection = develop.selection_generation.clone();
+    let selected_version = selection.load(Ordering::SeqCst);
     let generation = match target {
         PreviewTarget::RecipePreview(1600) => &develop.reference_generation,
         _ if bound == 384 => &develop.draft_generation,
@@ -594,11 +608,12 @@ async fn render_preview(
         state.cache.clone(),
         state.renderer.clone(),
     );
+    let viewport_request = matches!(target, PreviewTarget::Viewport(_));
     let (request, hit) = work({
         let settings = settings.clone();
         move || {
             let request = request(db, cache, renderer, id, &settings, bound)?;
-            let hit = if bound == 384 { None } else { cached(&request) };
+            let hit = if bound == 384 || viewport_request { None } else { cached(&request) };
             Ok((request, hit))
         }
     })
@@ -680,6 +695,13 @@ async fn render_preview(
     };
     #[cfg(not(desktop_rtengine))]
     let region = None;
+    // An obsolete small display frame can finish in its worker, keeping the decoded RAW
+    // for the next edit. Full-image and reference renders still yield immediately.
+    let (interrupt_generation, interrupt_version) = if matches!(target, PreviewTarget::Display(384 | 1600 | 4096)) || region.is_some() {
+        (selection, selected_version)
+    } else {
+        (generation.clone(), version)
+    };
     if matches!(bound, 384 | 1600) || region.is_some() {
         let resident = develop.resident.clone();
         let pool = develop.pool.clone();
@@ -687,11 +709,13 @@ async fn render_preview(
         let generation = generation.clone();
         let settings = settings.clone();
         let library = state.library.clone();
+        let interrupt_generation = interrupt_generation.clone();
         let frame = work(move || {
             pool.install(|| {
                 let cancelled = || generation.load(Ordering::SeqCst) != version;
+                let interrupt = || interrupt_generation.load(Ordering::SeqCst) != interrupt_version;
                 let Some((rendered, mut info)) = ready_frame(&request, &settings, bound, region,
-                    matches!(target, PreviewTarget::Display(384)), &resident, &cancelled)? else {
+                    matches!(target, PreviewTarget::Display(384)), &resident, &cancelled, &interrupt)? else {
                     return Ok(None);
                 };
                 ensure!(!cancelled(), "現像対象が変更されました。");
@@ -766,22 +790,35 @@ async fn render_preview(
                     let base = load_base_into(&request, &staged_base, bound, &resident, true, &cancelled)?;
                     Ok((render_frame(&base, &settings, bound, &cancelled)?, base.info.clone()))
                 };
-                // Keep the neutral RAW pixels inside the worker that applies the edits.
+                let png = job.path().join("preview.png");
+                let write_frame = |(rendered, info): (engine::RenderedImage, BaseInfo)| -> Result<_> {
+                    ensure!(!cancelled(), "現像対象が変更されました。");
+                    if binary && matches!(bound, 0 | 4096) && info.raw.is_some() {
+                        advanced_explorer_media::write_display_preview(&png, &rendered.image)?;
+                    } else {
+                        advanced_explorer_media::write_preview(&png, &rendered.image)?;
+                    }
+                    Ok((rendered.info, info))
+                };
                 #[cfg(desktop_rtengine)]
-                let (rendered, mut info) = if matches!(bound, 0 | 1600 | 4096) && uses_raw_worker(&request.source) {
-                    raw_frame(&request, &settings, bound, None, false, &cancelled)?
+                let (frame_info, mut info) = if matches!(bound, 0 | 1600 | 4096) && uses_raw_worker(&request.source) {
+                    let interrupt = || interrupt_generation.load(Ordering::SeqCst) != interrupt_version;
+                    if binary && matches!(bound, 0 | 4096) {
+                        let matched = request.camera_match();
+                        let result = crate::rtengine_worker::write_raw_display(&request.source, bound,
+                            matched.as_ref().and_then(|m| m.gain), &settings, png.clone(), &cancelled, &interrupt)?;
+                        if let Some(matched) = matched {
+                            matched.remember(&request.db, request.id, &request.source, result.1.camera_saturation);
+                        }
+                        result
+                    } else {
+                        write_frame(raw_frame(&request, &settings, bound, None, false, &cancelled, &interrupt)?)?
+                    }
                 } else {
-                    from_base()?
+                    write_frame(from_base()?)?
                 };
                 #[cfg(not(desktop_rtengine))]
-                let (rendered, mut info) = from_base()?;
-                let png = job.path().join("preview.png");
-                ensure!(!cancelled(), "現像対象が変更されました。");
-                if binary && matches!(bound, 0 | 4096) && info.raw.is_some() {
-                    advanced_explorer_media::write_display_preview(&png, &rendered.image)?;
-                } else {
-                    advanced_explorer_media::write_preview(&png, &rendered.image)?;
-                }
+                let (frame_info, mut info) = write_frame(from_base()?)?;
                 engine::refresh_raw_profile(&mut info);
                 let frame = DevelopedPreview {
                     region: None,
@@ -789,7 +826,7 @@ async fn render_preview(
                     source_version: request.source_version(),
                     png: Vec::new(),
                     image_bytes: std::fs::metadata(&png)?.len(),
-                    info: rendered.info,
+                    info: frame_info,
                     base: info,
                 };
                 let metadata = job.path().join("preview.json");

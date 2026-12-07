@@ -133,7 +133,10 @@ impl ColorTransform {
         if !self.gpu_supported(pixels) {
             return false;
         }
-        let flags = mask_flags
+        // Local masks and independent preview tiles are mutually exclusive.
+        let mut mask = mask;
+        if let Some(view) = self.preview_view { mask.crop = view.map(|v| v as f32); }
+        let flags = (u32::from(self.preview_view.is_some()) << 17) | mask_flags
             | u32::from(self.has_tone)
             | (u32::from(self.raster_wb.is_some()) << 1)
             | (u32::from(settings.monochrome) << 2)
@@ -281,7 +284,7 @@ impl ColorTransform {
         // A region uses the same backend as its full image, including at rounding boundaries.
         // Standalone small previews are cheaper on CPU.
         static DISABLED: OnceLock<bool> = OnceLock::new();
-        self.gpu_reference_pixels.unwrap_or((pixels.len() / 4) as u64) >= 512 * 512 && self.raw.is_none()
+        self.preview_view.map_or((pixels.len() / 4) as u64, |v| u64::from(v[2]) * u64::from(v[3])) >= 512 * 512 && self.raw.is_none()
             && !*DISABLED.get_or_init(|| std::env::var("OPENROOM_DISABLE_GPU").as_deref() == Ok("1"))
     }
 }
@@ -299,7 +302,7 @@ mod tests {
             match x % 5 { 0 => 0., 1 => 0.5 / 255., 2 => f32::from_bits((0.5f32 / 255.).to_bits() - 1), 3 => 0.5, _ => 1. }
         ]));
         let original = input.clone();
-        for settings in [Settings::default(), Settings {contrast: 18., saturation: 22., ..Default::default()}] {
+        for settings in [Settings::default(), Settings {contrast: 18., saturation: 22., vignette: -45., ..Default::default()}] {
             let mut transform = ColorTransform::new(&settings);
             let mut reference = input.clone();
             assert!(transform.apply_gpu(&mut reference, &settings));
@@ -310,10 +313,20 @@ mod tests {
             assert_eq!(crate::histogram(&reference), bins);
             let tile = image::imageops::crop_imm(&input, 11, 23, 203, 151).to_image();
             assert!(transform.gpu_preview(&tile, &settings).is_none());
-            transform.gpu_reference_pixels = Some((input.len() / 4) as u64);
+            transform.preview_view = Some([11, 23, input.width(), input.height()]);
             let (tile, _) = transform.gpu_preview(&tile, &settings).expect("GPU viewport");
             assert_eq!(tile, image::imageops::crop_imm(&packed, 11, 23, 203, 151).to_image());
         }
+        // Cross a packed tile boundary in the middle of a row, with coordinate-sensitive color.
+        let settings = Settings { vignette: -51., grain: 12., ..Default::default() };
+        let transform = ColorTransform::new(&settings);
+        let input = Rgba32FImage::from_pixel(2051, 1027, Rgba([0.3, 0.2, 0.4, 1.]));
+        let mut reference = input.clone();
+        assert!(transform.apply_gpu(&mut reference, &settings));
+        let reference = crate::preview_pixels(&reference);
+        let (packed, bins) = transform.gpu_preview(&input, &settings).unwrap();
+        assert!(packed == reference);
+        assert_eq!(bins, crate::histogram(&reference));
         // A 4096-square original crosses Direct3D's 65535-group X limit by one group.
         let mut large = Rgba32FImage::from_pixel(4096, 4096, Rgba([0.2, 0.3, 0.4, 1.]));
         large.put_pixel(4095, 4095, Rgba([0.; 4]));

@@ -185,6 +185,13 @@ pub struct Rendered {
     pub auto_ca_supported: bool,
     pub lens_profiles: Vec<(String, u32)>,
 }
+// Reduce a block at a time so the compiler can validate several samples per instruction.
+fn finite_samples(samples: &[f32]) -> bool {
+    samples.chunks(256).all(|block| {
+        block.iter().fold(true, |finite, value| finite & value.is_finite())
+    })
+}
+
 impl Session {
     pub fn open(source: &Path, pixels: Option<&Rgba32FImage>, bound: u32) -> Result<Self> {
         init()?;
@@ -205,7 +212,7 @@ impl Session {
                 "Invalid native image dimensions"
             );
             ensure!(
-                pixels.as_raw().iter().all(|v| v.is_finite()),
+                finite_samples(pixels.as_raw()),
                 "Invalid native image samples"
             );
         }
@@ -292,7 +299,7 @@ impl Session {
             error()
         );
         ensure!(
-            samples.iter().all(|v| v.is_finite()),
+            finite_samples(&samples),
             "rtengine returned invalid floating-point samples"
         );
         let pixels = Rgba32FImage::from_raw(frame.width, frame.height, samples)
@@ -333,6 +340,17 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn validates_every_native_sample_including_the_last_partial_block() {
+        let mut samples = [f32::MAX; 513];
+        assert!(finite_samples(&samples));
+        for (i, value) in [(0, f32::NAN), (255, f32::INFINITY), (256, f32::NEG_INFINITY), (512, f32::NAN)] {
+            samples[i] = value;
+            assert!(!finite_samples(&samples));
+            samples[i] = 0.;
+        }
+    }
+
     #[test]
     fn lens_corrections_reduce_channel_misalignment_and_fringe_chroma() {
         fn chroma(pixels: &Rgba32FImage) -> f32 {

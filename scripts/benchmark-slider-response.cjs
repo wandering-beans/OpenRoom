@@ -8,7 +8,8 @@ async function measure(page) {
   if (process.argv.includes('--viewport-race')) return checkViewportRace(page);
   await page.waitForTimeout(2500);
   const results = [];
-  for (const field of ['exposure','exposure','raw_temperature','raw_tint','contrast']) {
+  for (const field of ['exposure','exposure','shadows','highlights','raw_temperature','raw_tint','contrast','grading-0-2']) {
+    if (field === 'grading-0-2') await page.click('#color-grading-panel > summary');
     const slider = page.locator(`#develop-${field}`);
     await slider.scrollIntoViewIfNeeded();
     const box = await slider.boundingBox();
@@ -45,7 +46,7 @@ async function measure(page) {
         frame_interval_median_ms:gaps[Math.floor(gaps.length/2)],frame_interval_p95_ms:gaps[Math.floor(gaps.length*.95)],
         release_to_last_frame_ms:Math.max(0,m.frames.at(-1)-released),input_duration_ms:released,
         final_value:Number(document.getElementById(`develop-${field}-value`).value),
-        final_rendered:requests.at(-1)?.args.settings[field], final_bound:requests.at(-1)?.args.bound,
+        final_rendered:field.split('-').reduce((value, key) => value?.[key], requests.at(-1)?.args.settings), final_bound:requests.at(-1)?.args.bound,
         bounds:requests.map(r=>r.args.bound),requests:requests.map(r=>({bound:r.args.bound,start:r.start-m.started,end:r.end-m.started,render_ms:r.render_ms})),events:m.events};
     }, {field,released});
     assert.ok(result.inputs>10, 'Native pointer drag must generate inputs');
@@ -59,11 +60,27 @@ module.exports={measure};
 
 // Requires the real RAW benchmark server. Hold a decoded viewport response across a change of zoom.
 async function checkViewportRace(page) {
+  const zoomStart = await page.evaluate(() => calls.length);
   await page.click('#navigator-100');
   await page.waitForFunction(() => {
-    const full = calls.filter(c => c.command === 'develop_preview' && c.args.bound === 0).at(-1);
-    return full?.end && document.getElementById('full-image').naturalWidth === full.width;
+    const image = document.getElementById('develop-region');
+    return !image.hidden && image.complete && image.naturalWidth > 0;
   });
+  await page.waitForTimeout(250);
+  assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'
+    && c.args.bound === 0 && !c.args.region), zoomStart), 'zoom must settle without a full-image render');
+  // Stay within the overscan, then pan far enough to need another original-resolution tile.
+  const panStart = await page.evaluate(() => {
+    const area = document.getElementById('image-area');
+    area.scrollLeft += 12;
+    return calls.length;
+  });
+  await page.waitForTimeout(150);
+  assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.args.region), panStart));
+  await page.evaluate(() => { document.getElementById('image-area').scrollLeft += 1500; });
+  await page.waitForFunction(start => calls.slice(start).some(c => c.command === 'develop_preview' && c.args.region && c.end)
+    && !realPreviewPending, panStart);
+  await page.waitForTimeout(100);
   await page.evaluate(() => {
     const native = window.__TAURI__.core.invoke;
     window.visibleTiles = 0;
@@ -90,4 +107,41 @@ async function checkViewportRace(page) {
   }, start);
   assert.equal(await page.evaluate(() => window.visibleTiles), 0);
   assert.ok(await page.locator('#develop-region').isHidden());
+  await page.click('#navigator-100');
+  await page.waitForFunction(() => {
+    const tile = document.getElementById('develop-region');
+    return !tile.hidden && tile.complete && tile.naturalWidth > 0;
+  });
+  const samples = await page.evaluate(() => {
+    const tile = document.getElementById('develop-region');
+    const rect = tile.getBoundingClientRect(), photo = document.getElementById('full-image').getBoundingClientRect();
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d', {willReadFrequently:true});
+    return [[0,0], [.5,.5], [.99,.99]].map(([u,v]) => {
+      const x = Math.floor(tile.naturalWidth*u), y = Math.floor(tile.naturalHeight*v);
+      ctx.drawImage(tile, x, y, 1, 1, 0, 0, 1, 1);
+      return {
+        u: (rect.left-photo.left + (x+.5)*rect.width/tile.naturalWidth)/photo.width,
+        v: (rect.top-photo.top + (y+.5)*rect.height/tile.naturalHeight)/photo.height,
+        rgba: Array.from(ctx.getImageData(0,0,1,1).data),
+      };
+    });
+  });
+  const wholeStart = await page.evaluate(() => calls.length);
+  await page.click('#high-quality');
+  await page.waitForFunction(start => {
+    const full = calls.slice(start).find(c => c.command === 'develop_preview' && c.args.bound === 0 && !c.args.region);
+    return full?.end && document.getElementById('full-image').naturalWidth === full.width &&
+      document.getElementById('develop-region').hidden;
+  }, wholeStart, {timeout:120000});
+  assert.ok(await page.evaluate(samples => {
+    const image = document.getElementById('full-image'), canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d', {willReadFrequently:true});
+    return samples.every(({u,v,rgba}) => {
+      ctx.drawImage(image, Math.floor(u*image.naturalWidth), Math.floor(v*image.naturalHeight), 1, 1, 0, 0, 1, 1);
+      return ctx.getImageData(0,0,1,1).data.every((value,i) => value === rgba[i]);
+    });
+  }, samples), 'each tile pixel must be placed at the corresponding whole-photo coordinate');
 }

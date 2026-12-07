@@ -19,6 +19,14 @@ module.exports = async function testInteractivePreview(page) {
   await page.waitForTimeout(100);
   assert.ok((await page.locator('#full-image').getAttribute('src')).includes('develop-1-0-1600'),
     'warming the drag worker must not replace the displayed high-quality preview');
+  // The initial fast preview must not cap later Fit renders on a large display.
+  const initialViewport = page.viewportSize();
+  await page.setViewportSize({width: 3000, height: 2500});
+  await page.click('#develop-before');
+  await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('-4096'));
+  await page.setViewportSize(initialViewport);
+  await page.click('#develop-before');
+  await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('-1600'));
   // Input arrives faster than the renderer. Hold each frame so the ordering is deterministic.
   const dragStart = await page.evaluate(() => {
     window.holdDevelopPreview = true;
@@ -63,15 +71,19 @@ module.exports = async function testInteractivePreview(page) {
     const during = await page.locator('#full-image').boundingBox();
     assert.ok(Math.abs(before.width-during.width) < 1 && Math.abs(before.height-during.height) < 1,
       'interactive preview must preserve fitted size and 100% zoom');
-    assert.ok(await page.evaluate(() => calls.slice(gestureCallStart).filter(c=>c.command==='develop_preview').every(c=>c.args.bound===384)),
-      'element blur during a pointer drag must not start a high-quality render');
+    await page.waitForFunction(bound => document.getElementById('full-image').src.includes(`develop-1-0.5-${bound}`), bound);
+    assert.ok(await page.evaluate(() => !calls.slice(gestureCallStart).some(c => c.command === 'save_develop')),
+      'restoring sharp pixels while the pointer is held must not commit the gesture');
     await page.evaluate(() => {
       const slider = document.getElementById('develop-exposure');
       slider.value = '0.75'; slider.dispatchEvent(new Event('input', {bubbles:true}));
-      window.dispatchEvent(new PointerEvent('pointerup', {pointerId:7}));
     });
+    await page.waitForFunction(() => document.getElementById('full-image').src.includes('-0.75-384'));
     await page.waitForFunction(bound => document.getElementById('full-image').src.includes(`develop-1-0.75-${bound}`), bound);
+    await page.evaluate(() => window.dispatchEvent(new PointerEvent('pointerup', {pointerId:7})));
     await page.waitForFunction(() => calls.some(c => c.command === 'save_develop' && c.args.settings.exposure === 0.75));
+    assert.equal(await page.evaluate(bound => calls.slice(gestureCallStart).filter(c => c.command === 'develop_preview'
+      && c.args.settings.exposure === .75 && c.args.bound === bound).length, bound), 1, 'release must reuse the settled frame');
     assert.equal(Number(await page.inputValue('#develop-exposure')), 0.75);
   }
   // A slow full-resolution request must not hold up a new drag or replace its newer image.
