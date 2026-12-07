@@ -159,6 +159,7 @@ function Range({
 
 export function createRepairTool(
   get: () => Settings | null,
+  viewReady: (s: Settings) => boolean,
   edit: Edit,
   interact: (fn: (s: Settings) => void) => void,
   end: () => void,
@@ -184,6 +185,7 @@ export function createRepairTool(
     const s = get();
     const spot = s?.repairs[index];
     if (!s || !spot) return;
+    if (!viewReady(s)) return;
     const source = sampleSource(spot, s, orient(spot.source, s, false));
     if (source[0] === spot.source[0] && source[1] === spot.source[1]) return;
     edit((current) => { current.repairs[index].source = source; }, t('参照元を選び直す'));

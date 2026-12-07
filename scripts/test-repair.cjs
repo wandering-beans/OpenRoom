@@ -120,4 +120,41 @@ module.exports = async function testRepair(page) {
   }, start);
   assert.deepEqual(draft, undo);
   assert.equal(draft[0].mode, 'clone', 'editing a restored recipe preserves earlier preview and save snapshots');
+
+  // Hold the full-frame render so the old cropped pixels stay on screen during tool switches.
+  await page.goto(new URL('/', page.url()).href);
+  await page.evaluate(async () => {
+    const invoke = window.__TAURI__.core.invoke;
+    const { settings, revision } = await invoke('get_develop', {id:1});
+    Object.assign(settings, {crop:[.1,.25,.5,.5], exposure:.5});
+    await invoke('save_develop', {id:1,settings,expectedRevision:revision,steps:[{settings,label:'crop'}],undo:[]});
+  });
+  await page.click('#module-develop');
+  await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-1-0.5-') &&
+    document.querySelector('#develop-status').textContent === '保存済み');
+  await page.evaluate(() => { window.holdDevelopPreview = true; });
+  await page.click('[data-tool="crop"]');
+  await page.waitForFunction(() => Boolean(window.releaseDevelopPreview));
+  const photo = await page.locator('#full-image').boundingBox();
+  const from = [photo.x + photo.width * .7, photo.y + photo.height * .3];
+  await page.mouse.move(...from); await page.mouse.down();
+  await page.mouse.move(from[0] + 32, from[1] + 24); await page.mouse.up();
+  assert.equal(Number(await page.inputValue('#develop-crop-0-value')), 10, 'a stale crop must not accept a new frame');
+  await page.click('[data-tool="repair"]');
+  await page.click('[data-tool="repair"]');
+  await page.mouse.click(...from);
+  await page.evaluate(() => { window.holdDevelopPreview = false; window.releaseDevelopPreview(); });
+  await page.waitForFunction(() => document.querySelector('#develop-status').textContent === '保存済み');
+  assert.equal(await overlay.locator('[data-handle="target"]').count(), 0, 'reselecting repair must not accept a point from the cropped frame');
+  await page.mouse.click(...from);
+  await waitCount(1);
+  await page.click('#develop-before');
+  await page.waitForFunction(() => document.querySelector('#develop-status').textContent === '変更前を表示中');
+  assert.equal(await overlay.isVisible(), false);
+  await page.click('[data-tool="brush"]');
+  await page.waitForFunction(() => document.querySelector('#develop-overlay').getAttribute('viewBox') === '0.1 0.25 0.5 0.5');
+  assert.equal(await page.getAttribute('#develop-before', 'aria-pressed'), 'false');
+  await page.mouse.click(...from);
+  await page.waitForFunction(() => calls.some(c => c.command === 'save_develop' && c.args.settings.masks.length === 1));
+
 };

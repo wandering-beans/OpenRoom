@@ -213,8 +213,7 @@ export function createDevelopTools({
   }
   const svg = $<SVGSVGElement>('develop-overlay');
   const overlayView = createView(svg);
-  const repair = createRepairTool(() => get().settings, edit, interact, finishGesture, () => setMode(''), redrawOverlay, status);
-  let waitingForRepairView = false;
+  const repair = createRepairTool(() => get().settings, toolViewReady, edit, interact, finishGesture, () => setMode(''), redrawOverlay, status);
   // Work in original coordinates so changing geometry later cannot move a repair off its blemish.
   const repairGeometry = {angle:0, perspective_h:0, perspective_v:0, scale:100, distortion:0, aspect:0, offset_x:0, offset_y:0};
   const warped = (s: Settings) => Object.entries(repairGeometry).some(([key,v]) => s[key as keyof typeof repairGeometry] !== v);
@@ -222,12 +221,18 @@ export function createDevelopTools({
   const maskMode = () => Boolean(mode) && !uncroppedTool(mode);
   let displayedCrop = fullCrop;
   let displayedRecipe: Settings | null = null;
-  const geometryKeys: SettingKey[] = ['constrain_crop', 'quarter_turns', 'flip_h', 'flip_v',
-    ...(Object.keys(repairGeometry) as (keyof typeof repairGeometry)[])];
-  function maskViewReady(settings: Settings) {
+  const warpKeys = Object.keys(repairGeometry) as (keyof typeof repairGeometry)[];
+  function toolViewReady(settings: Settings, tool = mode) {
+    // A pending render can leave a previous crop or orientation under the pointer.
     const frame = displayedRecipe;
-    return frame && settings.crop.every((n, i) => n === frame.crop[i])
-      && geometryKeys.every(key => settings[key] === frame[key]);
+    const uncropped = uncroppedTool(tool);
+    const crop = uncropped ? fullCrop : settings.crop;
+    const warp = tool === 'repair' ? repairGeometry : settings;
+    return frame !== null && crop.every((n, i) => n === frame.crop[i])
+      && frame.constrain_crop === (!uncropped && settings.constrain_crop)
+      && frame.quarter_turns === settings.quarter_turns && frame.flip_h === settings.flip_h && frame.flip_v === settings.flip_v
+      && frame.lens_profile === settings.lens_profile && frame.lens_model === settings.lens_model
+      && warpKeys.every(key => frame[key] === warp[key]);
   }
   svg.addEventListener('keydown', e => {
     if (mode !== 'repair' || drag || busy()) return;
@@ -278,7 +283,12 @@ export function createDevelopTools({
     });
     const crop = masking ? displayedCrop : fullCrop;
     svg.setAttribute("viewBox", crop.join(' '));
-    if (masking && !maskViewReady(state.settings)) { overlayView.render(null); return; }
+    const ready = toolViewReady(state.settings);
+    if (cropping) {
+      for (const id of ['crop-ratio', 'crop-orientation', 'crop-landscape', 'crop-portrait'] as const)
+        if ($(id).disabled === ready) $(id).disabled = !ready;
+    }
+    if (!ready && !angleAdjusting) { overlayView.render(null); return; }
     const canvasWidth = rect.width / crop[2], canvasHeight = rect.height / crop[3];
     svg.setAttribute("preserveAspectRatio", "none");
     const shape = (tag: string, attrs: Record<string, string | number>) => {
@@ -288,7 +298,7 @@ export function createDevelopTools({
       } else overlay.push(createElement(tag, {...properties, key: overlay.length}));
     };
     if (repairing) {
-      if (!waitingForRepairView) overlay.push(repair.overlay(state.settings,rect));
+      overlay.push(repair.overlay(state.settings,rect));
     } else if (cropping) {
       if (surround && displayedAngle && rect.width && rect.height) {
         // The renderer rotates and enlarges the photo to cover the unchanged output canvas.
@@ -541,7 +551,7 @@ export function createDevelopTools({
   svg.onpointerdown = (event) => {
     const settings = get()?.settings;
     if (!settings || !mode || busy() || drag || event.button !== 0 || !event.isPrimary) return;
-    if ((maskMode() && !maskViewReady(settings)) || (mode === 'repair' && waitingForRepairView)) return;
+    if (!toolViewReady(settings)) return;
     event.preventDefault();
     svg.focus({preventScroll:true});
     svg.setPointerCapture(event.pointerId);
@@ -673,6 +683,8 @@ export function createDevelopTools({
   };
   svg.onpointerup = (event) => {
     if (!drag || !svg.hasPointerCapture(event.pointerId)) return;
+    const settings = get().settings;
+    if (!settings || !toolViewReady(settings)) { cancelDrag(); return; }
     const value = drag;
     drag = null;
     if (value.pan) svg.style.cursor = 'grab';
@@ -721,12 +733,13 @@ export function createDevelopTools({
   svg.onlostpointercapture = () => {
     if (mode === 'repair' && drag) { repair.cancel(); drag = null; draw(); }
   };
-  svg.onpointercancel = () => {
+  function cancelDrag() {
     if (mode === 'repair') repair.cancel();
     if (drag?.pan) { photoOffset = drag.pan.offset; svg.style.cursor = 'grab'; }
     drag = null;
     draw();
-  };
+  }
+  svg.onpointercancel = cancelDrag;
   function previewSettings(value: Settings) {
     if (mode === 'repair') Object.assign(value, repairGeometry);
     if (uncroppedTool(mode)) {
@@ -741,7 +754,6 @@ export function createDevelopTools({
     const changedCropPreview = uncroppedTool(mode) !== uncroppedTool(value) && settings &&
       (settings.constrain_crop || settings.crop.some((component, index) => component !== (index < 2 ? 0 : 1)));
     const changedRepairView = settings && (mode === 'repair') !== (value === 'repair') && warped(settings);
-    waitingForRepairView = value === 'repair' && Boolean(changedCropPreview || changedRepairView);
     repair.cancel();
     const wasCropping = mode === 'crop' || mode === 'straighten';
     const hadComparison = Boolean($('compare-mode').value);
@@ -832,7 +844,8 @@ export function createDevelopTools({
   $('crop-auto').onclick = () => {
     const feedback = $('crop-feedback');
     const message = (text: string) => { feedback.textContent = text; feedback.hidden = false; };
-    if (busy() || rendering()) { message(t("描画が完了してから自動補正を実行してください。")); return; }
+    const settings = get().settings;
+    if (!settings || busy() || rendering() || !toolViewReady(settings)) { message(t("描画が完了してから自動補正を実行してください。")); return; }
     try {
       const image = $('full-image');
       if (!image.complete || !image.naturalWidth) return;
@@ -1288,6 +1301,7 @@ export function createDevelopTools({
     refresh();
   };
   return {
+    closeTool() { if (mode) setMode(''); },
     toggleRepair() { setMode(mode === 'repair' ? '' : 'repair'); },
     finishCrop() {
       if (!get().settings || drag || !['crop', 'straighten'].includes(mode)) return false;
@@ -1315,10 +1329,10 @@ export function createDevelopTools({
         surround = {recipe, frame:result};
       }
     },
-    displayed(recipe: Settings, info: DevelopedPreview['info']) {
-      displayedRecipe = recipe;
+    matchesDisplayedGeometry: (recipe: Settings) => toolViewReady(recipe, ''),
+    displayed(recipe: Settings, info: DevelopedPreview['info'], before: boolean) {
+      displayedRecipe = before ? null : recipe;
       displayedCrop = info.mask_crop ?? recipe.crop;
-      if (!warped(recipe) && !recipe.constrain_crop && recipe.crop[2] === 1 && recipe.crop[3] === 1) waitingForRepairView = false;
       displayedAngle = recipe.angle;
       if (recipe.masks.length && imageAspect() !== layerAspect) sync();
       else redrawOverlay();
@@ -1369,7 +1383,7 @@ export function createDevelopTools({
       displayedAngle = 0;
       displayedCrop = fullCrop; displayedRecipe = null;
       ratioLocked = true; $('crop-ratio').value = 'original';
-      repair.reset(); waitingForRepairView = false;
+      repair.reset();
       maskIndex = partIndex = -1;
       operation = 'add';
       mode = "";

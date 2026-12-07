@@ -64,7 +64,7 @@ module.exports = async function testCropPanel(page, url) {
   assert.equal(await page.locator('[data-crop-grid]').first().isVisible(), false);
   const overlay = await page.locator('#develop-overlay').boundingBox();
   await page.mouse.move(overlay.x + overlay.width / 2, overlay.y + overlay.height / 2);
-  assert.equal(await page.locator('[data-crop-grid]').first().isVisible(), true);
+  await page.locator('[data-crop-grid]').first().waitFor({state:'visible'});
   await page.selectOption('#crop-overlay', 'always');
   await page.fill('#develop-angle-value', '3.25'); await page.locator('#develop-angle-value').blur();
   await page.check('#constrain-crop');

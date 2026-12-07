@@ -98,7 +98,10 @@ export function createDevelop({
     $('develop-lens-model').replaceChildren(new Option(t('自動'), ''), ...profiles.map(([name]) => new Option(lensLabel(name), name)));
   }
   const tools = createDevelopTools({ invoke, error, edit, refresh:schedule, save, status, synced, selectedIds,
-    selectionChanged() { finishGesture(); sync(); },
+    selectionChanged() {
+      if (before) { before = false; schedule(); }
+      finishGesture(); sync();
+    },
     get:()=>({settings,defaults}),
     rendering: () => Boolean(running || pending || loading || interacting),
     finishGesture() { if (gestureOwner === null) finishGesture(); },
@@ -487,7 +490,7 @@ export function createDevelop({
     const previewBound = interacting ? 384 : finalBound, gestureRender = interacting;
     const flight = {bound: previewBound, viewport: false};
     running = flight; pending = false;
-    const token = renderToken, selection = epoch, key = selectedKey(), id = item.id;
+    const token = renderToken, selection = epoch, key = selectedKey(), id = item.id, showingBefore = before;
     const current = () => running === flight && active && selection === epoch && token === renderToken && key === selectedKey();
     function nextSize(result: DevelopedPreview, size: number) {
       // A crop may leave too few pixels for Fit. Stop once the original is exhausted.
@@ -498,13 +501,13 @@ export function createDevelop({
     async function display(recipe: Settings, result: DevelopedPreview) {
       if (!current() || !await show(result, gestureRender, current) || !current()) return false;
       tools.rememberSurround(recipe, result);
-      tools.displayed(recipe, result.info);
+      tools.displayed(recipe, result.info, showingBefore);
       histogram(result);
       return true;
     }
     async function preview(recipe: Settings, size: number, main = false) {
       const args = {id, settings: recipe, bound: size};
-      const region = main && size === 0 && rawInfo && !before && !tools.comparison() ? viewport() : undefined;
+      const region = main && size === 0 && rawInfo && !showingBefore && !tools.comparison() && tools.matchesDisplayedGeometry(recipe) ? viewport() : undefined;
       let result: DevelopedPreview;
       if (region) {
         flight.viewport = true;
@@ -559,7 +562,7 @@ export function createDevelop({
         if (source && !pending) {
           const context = await invoke('develop_preview', {id, settings: source, bound: 384}).catch(() => null);
           if (!current()) return;
-          if (context) { tools.rememberSurround(source, context); tools.displayed(recipe, result.info); }
+          if (context) { tools.rememberSurround(source, context); tools.displayed(recipe, result.info, showingBefore); }
         }
         if (!saveFailed) status(before ? t("変更前を表示中") : interacting || dirty() ? t("編集中") : t("保存済み"));
       }
@@ -818,7 +821,11 @@ export function createDevelop({
       try { await addedPhoto(copy); } catch (failure) { error(failure); }
     }
   };
-  $('develop-before').onclick = () => { if (!settings) return; before = !before; buttons(); schedule(); };
+  $('develop-before').onclick = () => {
+    if (!settings) return;
+    if (!before) tools.closeTool();
+    before = !before; buttons(); schedule();
+  };
   $('develop-lens-profile').onchange = () => edit(s => { s.lens_profile = $('develop-lens-profile').checked; }, t('レンズプロファイル補正'));
   $('develop-lens-model').onchange = () => edit(s => { s.lens_model = $('develop-lens-model').value || null; }, t('レンズプロファイル補正'));
   $('develop-ca-auto').onchange = () => { if (autoCaSupported) edit(s => { s.ca_auto = $('develop-ca-auto').checked; }, t('色収差補正')); };
