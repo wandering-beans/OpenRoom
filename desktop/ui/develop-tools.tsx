@@ -1,3 +1,4 @@
+import { isMonochromeFilm } from './models';
 import { createRepairTool } from './repair-tool';
 import { RecipeThumbnail } from './components/RecipeThumbnail';
 import { FilmBasePicker } from './components/FilmBasePicker';
@@ -1016,18 +1017,37 @@ export function createDevelopTools({
   ];
   let thumbRevision = 0;
   let pickingFilmBase = false;
+  function invertedMaster(settings: Settings) {
+    const points = settings.point_curves[0];
+    return points.length ? points[0][1] > points[points.length - 1][1] : settings.curves[0][0] > settings.curves[0][4];
+  }
   function recipeSettings(kind: ListKind, key: string, base: Settings, defaults: Settings) {
-    const result = copy(base);
     if (key === 'neutral') return copy(defaults);
-    if (key === 'mono') return Object.assign(result, {monochrome:true, contrast:20});
-    if (key === 'vivid') return Object.assign(result, {vibrance:25, contrast:12, sharpen:30});
-    if (key === 'negative') {
-      result.point_curves ??= [[], [], [], []];
-      result.point_curves[0] = [[0, 1], [1, 0]];
+    if (key === 'mono' || key === 'vivid' || key === 'negative') {
+      const result = copy(base);
+      // These built-ins replace one another's treatment while keeping independent photo edits.
+      result.monochrome = key === 'mono';
+      result.contrast = {mono:20, vivid:12, negative:defaults.contrast}[key];
+      result.vibrance = key === 'vivid' ? 25 : defaults.vibrance;
+      result.sharpen = key === 'vivid' ? 30 : defaults.sharpen;
+      if (!result.monochrome && isMonochromeFilm(result.film_look)) {
+        result.film_look = null;
+        result.film_grain = defaults.film_grain;
+      }
+      if (key === 'negative') {
+        result.point_curves[0] = [[0, 1], [1, 0]];
+      } else {
+        if (invertedMaster(result)) {
+          result.point_curves[0] = [];
+          // Empty points reveal the legacy master curve in older catalog recipes.
+          if (invertedMaster(result)) result.curves[0] = [...defaults.curves[0]];
+        }
+        result.film_base = null;
+      }
       return result;
     }
     const record = (kind === 'preset' ? presets : snapshots).find(r => String(r.id) === key)!;
-    return Object.assign(kind === 'preset' ? result : copy(defaults), JSON.parse(record.recipe));
+    return Object.assign(copy(kind === 'preset' ? base : defaults), JSON.parse(record.recipe));
   }
   function renderList(kind: ListKind) {
     const preset = kind === 'preset';
@@ -1059,7 +1079,7 @@ export function createDevelopTools({
             if (id !== currentId) return;
             selectedRow.preset = key;
             edit(s => {
-              if (base && !s.film_base) Object.assign(s, recipeSettings(kind, key, s, get().defaults!));
+              if (base && !s.film_base && !invertedMaster(s)) Object.assign(s, recipeSettings(kind, key, s, get().defaults!));
               s.film_base = base;
             }, t('ネガの下地補正'));
             close();

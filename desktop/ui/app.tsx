@@ -55,6 +55,7 @@ let pendingPhotoKey: string | null = null;
 let fullDrawPending = false;
 const gridTiles = {first: 0, end: 0, visibleStart: 0, visibleEnd: 0};
 const filmTiles = {first: 0, end: 0, visibleStart: 0, visibleEnd: 0};
+let revealFilmSelection = false;
 let gridViewportWidth = -1;
 const thumbnailJobs = new Set<ThumbnailJob>();
 let thumbnailWorkers = 0;
@@ -500,7 +501,7 @@ async function setModule(name: Module) {
   if (isDevelop) await setViewMode('loupe', true);
   await activation;
   updateDevelopPrefetch();
-  updatePanelButton('develop-panel');
+  updatePanelButton(isDevelop ? 'develop-panel' : 'library-inspector');
   if (!isDevelop) {
     if (items[selected]) showLibraryNavigator(items[selected]);
     await setViewMode('loupe', true);
@@ -531,6 +532,7 @@ async function switchCatalog(create: boolean) {
     const path = await invoke('choose_catalog', { create });
     if (path) {
       $('status').textContent = t("カタログを切り替えています：{0}", path);
+      rememberOpenPhoto();
       await invoke('restart_catalog'); restarting = true;
     }
   } catch (failure) {
@@ -628,7 +630,7 @@ function updateEmpty() {
   $('empty-description').textContent = roots.length ? t("検索条件を変えるか、フォルダを再読み込みしてください。") : t("原本を移動せず、写真をカタログで管理できます。");
   $('empty-add').hidden = roots.length > 0;
 }
-async function refresh(keepId: number | null = null, throwErrors = false) {
+async function refresh(keepId: number | null = null, throwErrors = false, restoreDevelop = false) {
   if (!await allowChange()) { restoreFilters(); return; }
   appliedFilters = filterState();
   const retainedSelection = keepId && review.active ? [...selectedPhotos] : [];
@@ -681,6 +683,7 @@ async function refresh(keepId: number | null = null, throwErrors = false) {
   }
   if (items.length) {
     const kept = items.findIndex(item => item.id === keepId);
+    if (restoreDevelop && kept >= 0 && !items[kept].missing) await setModule('develop');
     await selectPhoto(kept >= 0 ? kept : 0);
   }
   syncReview();
@@ -864,6 +867,10 @@ function drawGrid(scrollOnly = false) {
 function drawFilmstrip(scrollOnly = false) {
   const width = items.length * FILM_TILE_WIDTH;
   if (!scrollOnly) filmTrack.style.width = `${width}px`;
+  if (revealFilmSelection) {
+    revealFilmSelection = false;
+    if (selected >= 0) ensureFilmVisible();
+  }
   const visibleStart = Math.floor(filmstrip.scrollLeft / FILM_TILE_WIDTH);
   const visibleEnd = Math.ceil((filmstrip.scrollLeft + filmstrip.clientWidth) / FILM_TILE_WIDTH);
   if (hasMore && !loading && filmstrip.scrollLeft + filmstrip.clientWidth > width - 350) more();
@@ -873,6 +880,7 @@ function drawFilmstrip(scrollOnly = false) {
   filmView.render(tiles);
 }
 function ensureFilmVisible() {
+  if (filmstrip.hidden) { revealFilmSelection = true; return; }
   const left = selected * FILM_TILE_WIDTH;
   if (left < filmstrip.scrollLeft) filmstrip.scrollLeft = left;
   else if (left + FILM_TILE_WIDTH > filmstrip.scrollLeft + filmstrip.clientWidth) filmstrip.scrollLeft = left + FILM_TILE_WIDTH - filmstrip.clientWidth;
@@ -1590,7 +1598,7 @@ function togglePanel(id: string) {
 function updatePanelButton(id: string) {
   const button = $(id === 'sidebar' ? 'toggle-sidebar' : 'toggle-inspector');
   button.setAttribute('aria-expanded', String(!$(id).hidden));
-  button.textContent = $(id).hidden ? (id === 'sidebar' ? '▸' : '◂') : (id === 'sidebar' ? '◂' : '▸');
+  button.setAttribute('aria-controls', id);
 }
 $('ai-selection-clear').onclick = () => { aiIds = []; $('ai-selection').hidden = true; refresh(); };
 $('all').onclick = () => { allFoldersSelected = false; selectionTarget = 'photos'; aiIds = []; $('ai-selection').hidden = true; rootId = null; folderPath = null; $('title').textContent = t("すべての写真"); renderFolders(); refresh(); };
@@ -1627,9 +1635,9 @@ $('toggle-modulebar').onclick = () => {
 $('toggle-filters').onclick = () => toggleFilters();
 $('toggle-filmstrip').onclick = () => {
   filmstrip.hidden = !filmstrip.hidden;
+  $('filmstrip-bar').hidden = filmstrip.hidden;
   if (filmstrip.hidden) filmView.render(null);
   $('toggle-filmstrip').setAttribute('aria-expanded', String(!filmstrip.hidden));
-  $('toggle-filmstrip').textContent = filmstrip.hidden ? '▴' : '▾';
   scheduleDraw();
 };
 $('annotation-form').oninput = () => { if (metadataReady) metadataDirty = true; };
@@ -1854,8 +1862,27 @@ async function preparePreviews(rootId: number | null, pendingOnly: boolean, ids?
 document.querySelector('.search kbd')!.textContent = /Mac/.test(navigator.platform) ? '⌘ F' : 'Ctrl F';
 let catalogReady = false;
 let needsCatalog = false;
+let lastPhotoKey = '';
+function rememberOpenPhoto() {
+  if (!catalogReady) return;
+  const item = items[selected];
+  try {
+    if (item) localStorage.setItem(lastPhotoKey, JSON.stringify({id:item.id, module:develop.active ? 'develop' : 'library'}));
+    else localStorage.removeItem(lastPhotoKey);
+  } catch { /* Storage may be unavailable. Closing the app must still work. */ }
+}
+function lastOpenPhoto(): {id:number; module:Module} | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(lastPhotoKey) ?? 'null');
+    return Number.isSafeInteger(saved?.id) && saved.id > 0 && ['library', 'develop'].includes(saved.module) ? saved : null;
+  } catch { return null; }
+}
 try {
-  await listen('close-requested', async () => { if (needsCatalog || (!$('app-shell').inert && await allowChange())) invoke('close_window').catch(showError); });
+  await listen('close-requested', async () => {
+    if (!needsCatalog && ($('app-shell').inert || !await allowChange())) return;
+    rememberOpenPhoto();
+    await invoke('close_window').catch(showError);
+  });
   await invoke('arm_close_guard');
   await listen<ScanProgress>('scan-progress', event => {
     $('progress-text').textContent = t("{0}件を確認・{1}枚を登録", event.payload.visited.toLocaleString(), event.payload.indexed.toLocaleString());
@@ -1871,7 +1898,9 @@ try {
     $('catalog-location').title = catalogPath;
     $('catalog-name').textContent = catalogPath.split(/[\\/]/).at(-1)!.replace(/\.(openroom|db)$/i, '');
     $('catalog-name').title = catalogPath;
-    await loadFolders(); await refresh(null, true);
+    lastPhotoKey = 'openroom.lastPhoto:' + catalogPath;
+    const lastPhoto = lastOpenPhoto();
+    await loadFolders(); await refresh(lastPhoto?.id, true, lastPhoto?.module === 'develop');
     catalogReady = true;
     void preparePreviews(null, true);
   }
@@ -1918,6 +1947,7 @@ const preferences = createPreferences({
     if (metadataDirty) await saveAnnotation();
     if (metadataDirty) throw Error(t("保存できませんでした。編集内容を保持しています。"));
     if (!await develop.allowChange()) throw Error(t("現像設定を保存できません。画面の編集内容を保持しています。"));
+    rememberOpenPhoto();
   },
   async changeLanguage(value) {
     if (importBusy() || saving || rotating || confirmingChange || photoExport.busy || document.body.dataset.catalogBusy) throw Error(t("処理が終わってから言語を変更してください。"));
@@ -1926,6 +1956,7 @@ const preferences = createPreferences({
     if (metadataDirty) throw Error(t("保存できませんでした。編集内容を保持しています。"));
     if (!await develop.allowChange()) throw Error(t("現像設定を保存できません。画面の編集内容を保持しています。"));
     await invoke('set_language', {language:value});
+    rememberOpenPhoto();
     location.reload();
   },
 });

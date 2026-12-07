@@ -22,15 +22,27 @@ module.exports = async function testCatalogRemoval(page) {
       {key,ctrlKey:true,bubbles:true,cancelable:true})))),true);
   const drive = '\\\\?\\D:\\', share = '\\\\?\\UNC\\server\\photos\\';
   await page.evaluate(([drive,share]) => { window.folderChoices = [
-    {id:2,path:drive+'撮影A'}, {id:3,path:drive+'撮影B'},
-    {id:4,path:share+'撮影A'}, {id:5,path:share+'撮影B'}
+    {id:5,path:share+'撮影B'}, {id:4,path:share+'撮影A'},
+    {id:3,path:drive+'撮影B'}, {id:2,path:drive+'撮影A'}
   ]; }, [drive,share]);
   await page.evaluate(() => {
-    window.extraFolders = ['Trip\\Day', 'Trip/Day'].map(path => ({root_id:1, path, count:1}));
+    window.extraFolders = ['Trip\\Day', 'Trip/Day', 'Trip/撮影10', 'Trip/撮影2'].map(path => ({root_id:1, path, count:1}));
   });
   await page.click('#add-small');
   assert.equal(await page.locator('.folder-row[data-folder="Trip/Day"]').count(), 0, 'an unopened branch defers its descendant rows');
   await page.locator('.folder-row[data-folder="Trip"] .folder-toggle').click();
+  const topNames = page.locator('#roots > .folder-branch > .folder-row .folder-label span:last-child');
+  const driveNames = page.locator('.folder-row[data-root="2"][data-folder=""] .folder-label, .folder-row[data-root="3"][data-folder=""] .folder-label');
+  const tripNames = page.locator('.folder-row[data-folder^="Trip/撮影"] .folder-label');
+  async function checkFolderOrder() {
+    assert.deepEqual(await topNames.allTextContents(), ['D:\\', 'photo-library', 'photos']);
+    assert.deepEqual(await driveNames.allTextContents(), ['撮影A', '撮影B']);
+    assert.deepEqual(await tripNames.allTextContents(), ['撮影2', '撮影10']);
+  }
+  await checkFolderOrder();
+  await page.click('#module-develop');
+  await checkFolderOrder();
+  await page.click('#module-library');
   for (const name of ['Trip\\Day', 'Trip/Day']) {
     const row = page.locator('.folder-row').filter({has:page.locator('.folder-label', {hasText:name === 'Trip/Day' ? /^Day$/ : /^Trip\\Day$/})});
     await row.click({button:'right'});

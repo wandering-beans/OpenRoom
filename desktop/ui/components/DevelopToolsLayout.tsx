@@ -43,7 +43,11 @@ export function DevelopToolsLayout() {
       <details><summary>{t("詳細補正")}</summary><div id="local-detail" /></details>
       <div className="develop-actions"><button id="mask-reset">{t("補正をリセット")}</button><button id="mask-done">{t("閉じる")}</button></div>
     </div></details><section id="repair-tool-panel" className="panel" hidden><h3 className="adjustment-heading">{t("スポット修復")}</h3><div id="repair-controls" className="tool-options" /></section><RecipePanels />
-{createPortal(<details className="panel" open><summary>{t('マスク')}</summary><div className="tool-options"><button id="mask-new" aria-expanded="false">{t("新しいマスクを作成")}</button><div id="mask-types" className="mask-types" hidden>
+{createPortal(<details className="panel" open><summary>{t('マスク')}</summary><div className="tool-options"><button id="mask-new" aria-expanded="false">
+        <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <circle cx="14" cy="14" r="13" stroke="#929292" />
+          <path d="M8 14h12M14 8v12" stroke="currentColor" strokeWidth="2" />
+        </svg>{t("新しいマスクを作成")}</button><div id="mask-types" className="mask-types" hidden>
         {Object.entries(maskTools).map(([kind,label]) => <button key={kind} data-mask-type={kind}><MaskToolIcon kind={kind}/>{t(label)}</button>)}
       </div><div id="mask-layers" role="group" aria-label={t("マスクレイヤー")} />
       <label id="mask-overlay-row"><input id="mask-overlay" type="checkbox" defaultChecked />{t("オーバーレイを表示")}</label></div></details>, $('mask-palette'))}

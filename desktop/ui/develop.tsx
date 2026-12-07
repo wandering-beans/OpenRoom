@@ -5,7 +5,7 @@ import { AdjustmentSlider, type SliderHandle } from './components/AdjustmentSlid
 import { ColorGrading } from './components/ColorGrading';
 import type { ReactNode } from 'react';
 import type { Invoke } from './backend';
-import { filmLooks } from './models';
+import { filmLooks, isMonochromeFilm } from './models';
 import type { Recipe, Settings, SettingsPatch, SettingKey, NumericSetting, Photo, PhotoMetadata, DevelopedPreview, PreviewRegion, RawInfo, HistoryRow, ErrorHandler } from './models';
 type SliderPath = [NumericSetting] | ['local', string] | ['curves' | 'mixer' | 'grading', number, number] | ['crop', number];
 import { element as $ } from './dom';
@@ -830,9 +830,11 @@ export function createDevelop({
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-film-look]');
     if (!button || !settings) return;
     const id = (button.dataset.filmLook || null) as keyof typeof filmLooks | null;
-    if ((settings.film_look ?? null) === id) return;
+    const restoreColor = id !== null && !isMonochromeFilm(id) && settings.monochrome;
+    if (settings.film_look === id && !restoreColor) return;
     edit(s => {
       s.film_look = id;
+      if (restoreColor) s.monochrome = false;
       if (!id && defaults) s.film_grain = defaults.film_grain;
     }, t('フィルムルック：{0}', id ? filmLooks[id] : t('なし')));
   };

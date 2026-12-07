@@ -15,7 +15,7 @@ export function Workspace() {
   </header>
 
   <div className="workspace-shell">
-    <button id="toggle-sidebar" className="panel-edge" aria-label="左パネルを切り替え" aria-expanded="true">◂</button>
+    <button id="toggle-sidebar" className="panel-edge" aria-label="左パネルを切り替え" aria-controls="sidebar" aria-expanded="true" />
     <div id="workspace" className="workspace">
       <aside id="sidebar" className="sidebar" aria-label="ライブラリとフォルダ">
         <details id="navigator-panel" className="navigator panel" open>
@@ -142,12 +142,12 @@ export function Workspace() {
         <details className="panel"><summary>ファイル情報</summary><dl id="selection-details"></dl><button id="selection-reveal" className="reveal-button">保存場所を開く</button></details>
       </aside>
     </div>
-    <button id="toggle-inspector" className="panel-edge" aria-label="右パネルを切り替え" aria-expanded="false">◂</button>
+    <button id="toggle-inspector" className="panel-edge" aria-label="右パネルを切り替え" aria-controls="library-inspector" aria-expanded="false" />
   </div>
 
-  <div className="filmstrip-bar"><div className="filmstrip-navigation"><button id="film-grid" aria-label="グリッド表示に切り替え"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1" /><path d="M9 4v16M15 4v16M3 12h18" /></svg></button><button id="film-previous" aria-label="前の写真へ"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 5-7 7 7 7M3 12h18" /></svg></button><button id="film-next" aria-label="次の写真へ"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5 7 7-7 7M21 12H3" /></svg></button></div><h1 id="title">すべての写真</h1><span id="result-count">カタログを読み込み中</span><span id="selection-count"></span><span id="view-title"></span><label className="filmstrip-filter">フィルター：<select id="rating-filter" aria-label="評価で絞り込み"><option value="">フィルターオフ</option><option value="0">未評価</option><option value="1">★</option><option value="2">★★</option><option value="3">★★★</option><option value="4">★★★★</option><option value="5">★★★★★</option></select></label></div>
+  <div id="filmstrip-bar" className="filmstrip-bar"><div className="filmstrip-navigation"><button id="film-grid" aria-label="グリッド表示に切り替え"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1" /><path d="M9 4v16M15 4v16M3 12h18" /></svg></button><button id="film-previous" aria-label="前の写真へ"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m10 5-7 7 7 7M3 12h18" /></svg></button><button id="film-next" aria-label="次の写真へ"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 5 7 7-7 7M21 12H3" /></svg></button></div><h1 id="title">すべての写真</h1><span id="result-count">カタログを読み込み中</span><span id="selection-count"></span><span id="view-title"></span><label className="filmstrip-filter">フィルター：<select id="rating-filter" aria-label="評価で絞り込み"><option value="">フィルターオフ</option><option value="0">未評価</option><option value="1">★</option><option value="2">★★</option><option value="3">★★★</option><option value="4">★★★★</option><option value="5">★★★★★</option></select></label></div>
   <section id="filmstrip" aria-label="フィルムストリップ" tabIndex={0}><div id="filmstrip-track"></div></section>
-  <footer><span id="status">準備中</span><button id="toggle-filmstrip" aria-label="フィルムストリップを切り替え" aria-expanded="true">▾</button></footer>
+  <footer><span id="status">準備中</span><button id="toggle-filmstrip" className="panel-edge" aria-label="フィルムストリップを切り替え" aria-controls="filmstrip-bar filmstrip" aria-expanded="true" /></footer>
   <dialog id="import-dialog" aria-labelledby="import-title">
     <h2 id="import-title">読み込み</h2>
     <button id="import-photos" className="import-option">

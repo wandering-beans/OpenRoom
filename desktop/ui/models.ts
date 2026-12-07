@@ -25,6 +25,9 @@ export const filmLooks = {
   'ultramax-400-v3': 'Kodak ULTRAMAX 400',
   'gold-200-v2': 'Kodak GOLD 200',
 } as const;
+export function isMonochromeFilm(look: Settings['film_look']) {
+  return look?.startsWith('tri-x-400-v') ?? false;
+}
 type PriorVersion<T> = T extends `${infer Stock}-v${'2' | '3'}` ? `${Stock}-v1` : never;
 type LegacyFilmLook = PriorVersion<keyof typeof filmLooks> | 'tri-x-400-v2' | 'ultramax-400-v2' | 'portra-400-v2' | 'velvia-50-v2';
 

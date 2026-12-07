@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent, type KeyboardEvent } from 'react';
-import { t, metadataValue } from '../i18n';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type KeyboardEvent } from 'react';
+import { t, language, metadataValue } from '../i18n';
 import type { FolderSelection } from '../backend';
 import type { Photo, Preview, Root, PhotoMetadata } from '../models';
 
@@ -101,6 +101,7 @@ function matches(node: FolderNode, filter: string): boolean {
 }
 type RootTree = Pick<FolderProps, 'root' | 'node'>;
 type FolderControls = Omit<FolderProps, 'root' | 'node' | 'depth'>;
+const folderOrder = new Intl.Collator(language, { numeric: true });
 
 function folderMenuKey(event: KeyboardEvent, open: () => void) {
   if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
@@ -126,22 +127,22 @@ function parentPath(path: string) {
 }
 
 export function FolderTree({ trees, ...controls }: FolderControls & { trees: RootTree[] }) {
-  // Use the full parent path so equally named folders on separate drives stay separate.
-  const siblings = new Map<string, RootTree[]>();
-  for (const tree of trees) {
-    const parent = parentPath(tree.root.path);
-    if (!siblings.has(parent)) siblings.set(parent, []);
-    siblings.get(parent)!.push(tree);
-  }
-  return trees.map(tree => {
-    const parent = parentPath(tree.root.path);
-    const group = siblings.get(parent)!;
-    if (!parent || group.length === 1) {
-      return <FolderBranch key={`root:${tree.root.id}:${controls.filter}`} {...tree} {...controls} depth={0} />;
+  const rows = useMemo(() => {
+    const siblings = new Map<string | number, RootTree[]>();
+    for (const tree of trees) {
+      const key = parentPath(tree.root.path) || tree.root.id;
+      if (!siblings.has(key)) siblings.set(key, []);
+      siblings.get(key)!.push(tree);
     }
-    if (group[0] !== tree) return null;
-    return <ParentFolder key={`parent:${parent}:${controls.filter}`} path={parent} trees={group} {...controls} />;
-  });
+    return Array.from(siblings.values(), group => {
+      group.sort((a, b) => folderOrder.compare(a.node.name, b.node.name));
+      const path = group.length === 1 ? group[0].root.path : parentPath(group[0].root.path);
+      return { group, path, name: folderLabel(path) };
+    }).sort((a, b) => folderOrder.compare(a.name, b.name) || folderOrder.compare(a.path, b.path));
+  }, [trees]);
+  return rows.map(({ group, path }) => group.length === 1
+    ? <FolderBranch key={`root:${group[0].root.id}:${controls.filter}`} {...group[0]} {...controls} depth={0} />
+    : <ParentFolder key={`parent:${path}:${controls.filter}`} path={path} trees={group} {...controls} />);
 }
 
 function ParentFolder({ path, trees, filter, ...controls }: FolderControls & { path: string; trees: RootTree[] }) {
@@ -166,9 +167,10 @@ function FolderBranch({ root, node, depth, filter, rootId, folderPath, allSelect
   // Mount descendants on first expansion, then keep their expansion state on collapse.
   const [expanded, setExpanded] = useState<boolean | undefined>(
     depth === 0 || filter || (rootId === root.id && folderPath?.startsWith(node.path)) ? true : undefined);
+  const orderedChildren = useMemo(() => [...node.children.values()].sort((a, b) => folderOrder.compare(a.name, b.name)), [node]);
   if (!matches(node, filter)) return null;
   const childFilter = !filter || node.name.toLocaleLowerCase().includes(filter) ? '' : filter;
-  const children = [...node.children.values()].filter(child => matches(child, childFilter));
+  const children = orderedChildren.filter(child => matches(child, childFilter));
   const separator = root.path.startsWith('/') ? '/' : '\\';
   const fullPath = node.path ? root.path + (root.path.endsWith(separator) ? '' : separator) + node.path : root.path;
   const openMenu = (event: MouseEvent | KeyboardEvent) => menu({ kind: 'folder', root_id: root.id, path: node.path }, event);

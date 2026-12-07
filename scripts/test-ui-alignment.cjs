@@ -8,8 +8,48 @@ module.exports = async function testUiAlignment(page) {
   assert.equal(await weight('#library-inspector .panel > summary'), panelWeight);
   const subsectionWeight = await weight('.filter-heading strong');
   const selectedWeight = await weight('.folder-row.active');
+  async function checkPanelEdges() {
+    for (const [side, dx, dy] of [['sidebar', -1, 0], ['inspector', 1, 0], ['filmstrip', 0, 1]]) {
+      const button = page.locator('#toggle-' + side);
+      const wasClosed = await button.getAttribute('aria-expanded') === 'false';
+      if (wasClosed) await button.click();
+      const before = await page.locator('#viewer').boundingBox();
+      for (const expanded of [true, false]) {
+        assert.equal(await button.getAttribute('aria-expanded'), String(expanded));
+        const arrow = await button.evaluate(el => {
+          const m = new DOMMatrixReadOnly(getComputedStyle(el, '::before').transform);
+          return [Math.round(m.a), Math.round(m.b)];
+        });
+        const sign = expanded ? 1 : -1;
+        assert.ok(arrow[0] === dx * sign && arrow[1] === dy * sign, side + ' arrow direction');
+        for (const id of (await button.getAttribute('aria-controls')).split(' '))
+          assert.equal(await page.locator('#' + id).isVisible(), expanded);
+        if (!expanded) {
+          const after = await page.locator('#viewer').boundingBox();
+          assert.ok(dy ? after.height > before.height : after.width > before.width, side + ' releases photo space');
+        }
+        await button.click();
+      }
+      if (wasClosed) await button.click();
+    }
+  }
+  await checkPanelEdges();
+  await page.setViewportSize({width:900, height:600});
+  await page.click('#toggle-filmstrip');
+  for (let i = 1; i <= 14; i++) {
+    await page.keyboard.press('ArrowRight');
+    await page.waitForFunction(i => document.querySelector('#view-title').textContent.startsWith('photo-' + String(i).padStart(4,'0') + '.'), i);
+  }
+  await page.click('#toggle-filmstrip');
+  await page.locator('.film-tile').first().waitFor();
+  const selectedTile = await page.locator('.film-tile.active-photo').boundingBox();
+  const strip = await page.locator('#filmstrip').boundingBox();
+  assert.ok(selectedTile && selectedTile.x >= strip.x && selectedTile.x + selectedTile.width <= strip.x + strip.width,
+    'Opening the filmstrip after navigating must reveal the current photo');
   await page.click('#module-develop');
   await page.locator('#develop-controls:not([disabled])').waitFor();
+  await page.setViewportSize({width:900, height:600});
+  await checkPanelEdges();
   for (const selector of ['#navigator-panel h2', '#film-looks > summary', '.histogram-panel > summary', '#tone-curve-panel > summary']) {
     assert.equal(await weight(selector), panelWeight, selector);
   }
@@ -61,5 +101,18 @@ module.exports = async function testUiAlignment(page) {
     await page.setViewportSize({width, height: 1000});
     await centered('.crop-icon:has(svg)');
   }
-  console.log('UI alignment: concentric channel buttons, grading icons/handles and crop icons at 900/1320/2048px passed.');
+  await page.click('[data-tool="brush"]');
+  const createMask = page.getByRole('button', {name:'新しいマスクを作成', exact:true});
+  for (const zoom of [1, 1.25, 1.5, 2]) {
+    await createMask.evaluate((button, zoom) => { button.style.zoom = zoom; }, zoom);
+    const ring = await createMask.locator('circle').boundingBox();
+    const plus = await createMask.locator('path').boundingBox();
+    assert.ok(ring && plus && plus.width > 0 && plus.height > 0);
+    assert.ok(Math.abs(ring.x + ring.width / 2 - plus.x - plus.width / 2) < .1
+      && Math.abs(ring.y + ring.height / 2 - plus.y - plus.height / 2) < .1, `Mask plus must be centered at ${zoom}x`);
+  }
+  await createMask.evaluate(button => button.style.removeProperty('zoom'));
+  await createMask.click();
+  assert.equal(await createMask.getAttribute('aria-expanded'), 'true');
+  console.log('UI alignment passed for channels, grading, crop and the create-mask icon.');
 };

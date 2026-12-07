@@ -263,7 +263,7 @@ async function run() {
               const startupMode = new URL(location.href).searchParams.get('startup');
               if (startupMode === 'hold') await new Promise(resolve => { window.releaseStartup = resolve; });
               if (startupMode === 'fail') throw Error('Injected startup catalog failure');
-              return '/catalogs/catalog.db';
+              return new URL(location.href).searchParams.get('catalog') || '/catalogs/catalog.db';
             }
             if (command === 'save_catalog_copy') return '/backups/catalog-copy.openroom';
             if (command === 'choose_catalog') {
@@ -481,6 +481,14 @@ async function run() {
         event: { listen: async (name, callback) => { window.listeners[name] = callback; return () => {}; } },
       };
     }, {usePhoto:photoSize, developEndpoint:process.env.AE_DEVELOP_ENDPOINT, saveBenchmark: Boolean(process.env.AE_SAVE_BENCH)});
+    if (process.argv.includes('--preset-switch')) {
+      await require('./test-preset-switch.cjs')(page, `http://127.0.0.1:${server.address().port}`);
+      assert.deepEqual(failures, []); return;
+    }
+    if (process.argv.includes('--reopen-photo')) {
+      await require('./test-reopen-photo.cjs')(page, `http://127.0.0.1:${server.address().port}`);
+      assert.deepEqual(failures, []); return;
+    }
     if (process.argv.includes('--ai-denoise')) {
       await require('./test-ai-denoise.cjs')(page, `http://127.0.0.1:${server.address().port}`);
       assert.deepEqual(failures, []); return;
@@ -2550,6 +2558,8 @@ async function run() {
     await checkAdjustmentBadge('.film-tile.selected');
     await require('./test-copy-settings.cjs')(page);
     await require('./test-language-ui.cjs')(page, `http://127.0.0.1:${server.address().port}`);
+    // The language test restarts in Develop. The following flag tests start with a fresh library.
+    await page.evaluate(() => localStorage.removeItem('openroom.lastPhoto:/catalogs/catalog.db'));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.locator('.film-tile[title="photo-0000.jpg"] img').waitFor();
     await page.click('#photo-flags [data-flag="1"]');
@@ -2606,6 +2616,8 @@ async function run() {
     await require('./test-color-grading.cjs')(page);
     await require('./test-lens-correction.cjs')(page);
     await require('./test-catalog-removal.cjs')(page);
+    await require('./test-preset-switch.cjs')(page, `http://127.0.0.1:${server.address().port}`);
+    await require('./test-reopen-photo.cjs')(page, `http://127.0.0.1:${server.address().port}`);
     await require('./test-export-defaults.cjs')(page, `http://127.0.0.1:${server.address().port}`);
     await require('./test-slider-scroll.cjs')(page, `http://127.0.0.1:${server.address().port}`);
     await require('./test-pagination.cjs')(page, `http://127.0.0.1:${server.address().port}`);
