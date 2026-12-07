@@ -1,5 +1,5 @@
 //! Manual selections use normalized coordinates on the transformed, uncropped photo.
-use crate::{Settings, color::ColorTransform};
+use crate::{CanvasMap, MaskSpace, Settings, color::ColorTransform};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,8 @@ pub struct Mask {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shape {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<MaskSpace>,
     pub kind: String,
     pub operation: String,
     pub start: [f32; 2],
@@ -59,6 +61,68 @@ pub const LOCAL_KEYS: &[&str] = &[
     "noise_color",
 ];
 impl Mask {
+    pub(crate) fn anchor(&mut self, space: MaskSpace) {
+        for shape in &mut self.shapes {
+            if let Some(group) = &mut shape.group {
+                group.anchor(space);
+            } else if matches!(shape.kind.as_str(), "brush" | "radial" | "linear") {
+                shape.space.get_or_insert(space);
+            }
+        }
+    }
+
+    pub(crate) fn oriented(&self, current: MaskSpace, aspect: f32) -> std::borrow::Cow<'_, Self> {
+        let axes = current.original_axes();
+        if !self.any_space(&|s| s != current && s.original_axes() == axes) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut mask = self.clone();
+        mask.orient_shapes(current, axes, aspect);
+        std::borrow::Cow::Owned(mask)
+    }
+
+    fn orient_shapes(&mut self, current: MaskSpace, axes: MaskSpace, aspect: f32) {
+        for shape in &mut self.shapes {
+            if let Some(group) = &mut shape.group {
+                group.orient_shapes(current, axes, aspect);
+            }
+            let Some(saved) = shape.space else { continue };
+            if saved == current || saved.original_axes() != axes {
+                continue;
+            }
+            let map = |p| current.orient(saved.unorient(p));
+            let swap = (saved.quarter_turns ^ current.quarter_turns) & 1 != 0;
+            let radii = [shape.end[0] - shape.start[0], shape.end[1] - shape.start[1]];
+            shape.start = map(shape.start);
+            shape.end = map(shape.end);
+            if shape.kind == "radial" {
+                let [rx, ry] = if swap { [radii[1], radii[0]] } else { radii };
+                shape.end = [shape.start[0] + rx, shape.start[1] + ry];
+                if saved.flip_h ^ saved.flip_v ^ current.flip_h ^ current.flip_v {
+                    shape.rotation = -shape.rotation;
+                }
+            }
+            if shape.kind == "brush" {
+                for point in &mut shape.points {
+                    *point = map(*point);
+                }
+                if swap {
+                    shape.radius *= aspect;
+                }
+            }
+            shape.space = None;
+        }
+    }
+
+    pub(crate) fn needs_projection(&self, current: MaskSpace) -> bool {
+        self.any_space(&|s| s != current)
+    }
+
+    fn any_space(&self, predicate: &impl Fn(MaskSpace) -> bool) -> bool {
+        self.shapes.iter().any(|shape| shape.space.is_some_and(predicate)
+            || shape.group.as_ref().is_some_and(|group| group.any_space(predicate)))
+    }
+
     pub(crate) fn affects_pixels(&self) -> bool {
         self.enabled && self.amount > 0. && self.adjustments.values().any(|value| *value != 0.)
     }
@@ -105,6 +169,10 @@ impl Mask {
         );
         self.settings()?;
         for shape in &self.shapes {
+            ensure!(
+                shape.space.is_none_or(MaskSpace::valid),
+                "Invalid mask drawing geometry"
+            );
             ensure!(
                 ["brush", "linear", "radial", "color", "luminance", "group"]
                     .contains(&shape.kind.as_str()),
@@ -166,6 +234,27 @@ impl Mask {
         Ok(())
     }
     pub fn weights(&self, pixels: &image::Rgba32FImage, crop: [f32; 4], aspect: f32) -> Vec<f32> {
+        self.weights_in(pixels, crop, aspect, None)
+    }
+
+    pub(crate) fn canvas_weights(
+        &self,
+        pixels: &image::Rgba32FImage,
+        crop: [f32; 4],
+        current: MaskSpace,
+        canvas: (u32, u32),
+    ) -> Vec<f32> {
+        let (w, h) = (canvas.0 as f32, canvas.1 as f32);
+        self.weights_in(pixels, crop, w / h, Some((current, w, h)))
+    }
+
+    fn weights_in(
+        &self,
+        pixels: &image::Rgba32FImage,
+        crop: [f32; 4],
+        aspect: f32,
+        view: Option<(MaskSpace, f32, f32)>,
+    ) -> Vec<f32> {
         use rayon::prelude::*;
         let (width, height) = pixels.dimensions();
         let mut combined = vec![0f32; width as usize * height as usize];
@@ -177,11 +266,52 @@ impl Mask {
                 *total = shape.combine(*total, weight, index);
             };
             if let Some(group) = &shape.group {
-                let selection = group.weights(pixels, crop, aspect);
+                let selection = group.weights_in(pixels, crop, aspect, view);
                 combined
                     .par_iter_mut()
                     .zip(selection)
                     .for_each(|(total, weight)| combine(total, weight));
+            } else if let (Some(reference), Some((current, w, h))) = (shape.space, view)
+                && reference != current
+                && matches!(shape.kind.as_str(), "brush" | "radial" | "linear")
+            {
+                let screen = CanvasMap::new(current, w, h);
+                let drawing = if (reference.quarter_turns ^ current.quarter_turns) & 1 == 0 {
+                    CanvasMap::new(reference, w, h)
+                } else {
+                    CanvasMap::new(reference, h, w)
+                };
+                let strokes = shape.brush_regions(drawing.aspect);
+                combined
+                    .par_chunks_mut(width as usize)
+                    .enumerate()
+                    .for_each(|(y, row)| {
+                        let ny = crop[1] + (y as f32 + 0.5) / height as f32 * crop[3];
+                        for (x, total) in row.iter_mut().enumerate() {
+                            let nx = crop[0] + (x as f32 + 0.5) / width as f32 * crop[2];
+                            let weight = drawing.sample(screen.source([nx, ny]), |[dx, dy]| {
+                                if !dx.is_finite() || !dy.is_finite() {
+                                    0.
+                                } else if shape.kind == "brush" {
+                                    strokes
+                                        .iter()
+                                        .filter(|(bounds, _)| {
+                                            dx >= bounds[0]
+                                                && dy >= bounds[1]
+                                                && dx <= bounds[2]
+                                                && dy <= bounds[3]
+                                        })
+                                        .map(|(_, points)| {
+                                            shape.brush_weight(points, dx, dy, drawing.aspect)
+                                        })
+                                        .fold(0., f32::max)
+                                } else {
+                                    shape.weight(dx, dy, [0.; 3], drawing.aspect)
+                                }
+                            });
+                            combine(total, weight);
+                        }
+                    });
             } else if shape.kind == "brush" {
                 let mut weights = vec![0f32; combined.len()];
                 // Rasterize each segment only inside its brush footprint, rather than
@@ -275,6 +405,54 @@ fn fade(distance: f32, feather: f32) -> f32 {
     ((1. - distance) / feather.max(0.001)).clamp(0., 1.)
 }
 impl Shape {
+    fn brush_regions(&self, aspect: f32) -> Vec<([f32; 4], &[[f32; 2]])> {
+        // Bound groups of connected segments so a projected pixel skips distant strokes.
+        (0..self.points.len())
+            .step_by(16)
+            .map(|start| {
+                let points = &self.points[start..(start + 17).min(self.points.len())];
+                let (rx, ry) = (self.radius / aspect, self.radius);
+                let bounds = points.iter().fold(
+                    [
+                        f32::INFINITY,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                    ],
+                    |b, &[x, y]| {
+                        [
+                            b[0].min(x - rx),
+                            b[1].min(y - ry),
+                            b[2].max(x + rx),
+                            b[3].max(y + ry),
+                        ]
+                    },
+                );
+                (bounds, points)
+            })
+            .collect()
+    }
+    fn brush_weight(&self, points: &[[f32; 2]], x: f32, y: f32, aspect: f32) -> f32 {
+        let point = [x * aspect, y];
+        let mut distance = f32::INFINITY;
+        for (i, sample) in points.iter().enumerate() {
+            let a = [sample[0] * aspect, sample[1]];
+            let b = points
+                .get(i + 1)
+                .map(|v| [v[0] * aspect, v[1]])
+                .unwrap_or(a);
+            let delta = [b[0] - a[0], b[1] - a[1]];
+            let t = (((point[0] - a[0]) * delta[0] + (point[1] - a[1]) * delta[1])
+                / (delta[0] * delta[0] + delta[1] * delta[1]).max(1e-12))
+            .clamp(0., 1.);
+            distance = distance.min(
+                ((point[0] - a[0] - t * delta[0]).powi(2)
+                    + (point[1] - a[1] - t * delta[1]).powi(2))
+                .sqrt(),
+            );
+        }
+        fade(distance / self.radius, self.feather)
+    }
     fn combine(&self, accumulated: f32, weight: f32, index: usize) -> f32 {
         let base = if self.on_inverted {
             1. - accumulated
@@ -334,28 +512,7 @@ impl Shape {
                 ((light - self.range[0] + edge) / edge.max(0.001)).clamp(0., 1.)
                     * ((self.range[1] + edge - light) / edge.max(0.001)).clamp(0., 1.)
             }
-            _ => {
-                let point = [x * aspect, y];
-                let mut distance = f32::INFINITY;
-                for (i, sample) in self.points.iter().enumerate() {
-                    let a = [sample[0] * aspect, sample[1]];
-                    let b = self
-                        .points
-                        .get(i + 1)
-                        .map(|v| [v[0] * aspect, v[1]])
-                        .unwrap_or(a);
-                    let delta = [b[0] - a[0], b[1] - a[1]];
-                    let t = (((point[0] - a[0]) * delta[0] + (point[1] - a[1]) * delta[1])
-                        / (delta[0] * delta[0] + delta[1] * delta[1]).max(1e-12))
-                    .clamp(0., 1.);
-                    distance = distance.min(
-                        ((point[0] - a[0] - t * delta[0]).powi(2)
-                            + (point[1] - a[1] - t * delta[1]).powi(2))
-                        .sqrt(),
-                    );
-                }
-                fade(distance / self.radius, self.feather)
-            }
+            _ => self.brush_weight(&self.points, x, y, aspect),
         }
     }
 }
@@ -390,6 +547,7 @@ mod tests {
         });
         let crop = [0.1, 0.2, 0.7, 0.6];
         let shape = Shape {
+            space: None,
             rotation: 0.,
             on_inverted: false,
             group: None,

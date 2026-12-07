@@ -116,6 +116,13 @@ impl Catalog {
         label: &str,
         is_adjusted: impl Fn(&str) -> bool,
     ) -> Result<Vec<i64>> {
+        self.apply_develop_batch_with_reader(ids, patch, label, is_adjusted, |recipe| Ok(serde_json::from_str(recipe)?))
+    }
+
+    pub fn apply_develop_batch_with_reader(
+        &mut self, ids: &[i64], patch: &serde_json::Value, label: &str,
+        is_adjusted: impl Fn(&str) -> bool, read: impl Fn(&str) -> Result<serde_json::Value>,
+    ) -> Result<Vec<i64>> {
         ensure!(
             !ids.is_empty() && ids.len() <= 10000,
             "Select 1–10000 photos"
@@ -132,7 +139,7 @@ impl Catalog {
                 ensure!(seen.insert(*id), "Duplicate photo");
                 let (recipe, revision) = self.develop_recipe(*id)?;
                 let mut value: serde_json::Value =
-                    serde_json::from_str(recipe.as_deref().unwrap_or("{\"version\":1}"))?;
+                    read(recipe.as_deref().unwrap_or("{\"version\":1}"))?;
                 for (key, entry) in patch.as_object().unwrap() {
                     value[key] = entry.clone();
                 }

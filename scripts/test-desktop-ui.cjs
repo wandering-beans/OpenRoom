@@ -69,7 +69,7 @@ async function run() {
         point_curves:[[],[],[],[]], curves: Array.from({length:4}, () => [0,.25,.5,.75,1]), mixer: Array.from({length:8}, () => [0,0,0]),
         grading: Array.from({length:4}, () => [0,0,0]), grading_balance:0, grading_blending:50,
         sharpen:0, sharpen_radius:1, sharpen_detail:25, sharpen_masking:0, noise_luma:0, noise_color:0, lens_profile:true, lens_model:null, ca_auto:false, ca_red:0, ca_blue:0, defringe:false, defringe_radius:2, defringe_threshold:13,
-        crop:[0,0,1,1],quarter_turns:0,flip_h:false,flip_v:false,angle:0,perspective_h:0,perspective_v:0,scale:100,distortion:0,
+        crop:[0,0,1,1],quarter_turns:0,aspect_vertical:false,crop_from_end:[false,false],flip_h:false,flip_v:false,angle:0,perspective_h:0,perspective_v:0,scale:100,distortion:0,
         vignette:0,vignette_midpoint:50,vignette_feather:50,grain:0,grain_size:25,grain_roughness:50,
       };
       recipes.set(5, {settings:{...structuredClone(defaults), exposure:0.5}, revision:1});
@@ -2299,8 +2299,15 @@ async function run() {
       await page.waitForFunction(() => !document.querySelector('#photo-rotate-right').disabled && document.querySelector('#view-message').hidden);
       const recipe = await page.evaluate(id => __TAURI__.core.invoke('get_develop',{id}), rotationStart.id);
       assert.equal(recipe.settings.quarter_turns, turns);
-      assert.deepEqual({...recipe.settings, quarter_turns:rotationStart.recipe.settings.quarter_turns}, rotationStart.recipe.settings,
-        'library rotation must preserve all other adjustments');
+      const original = rotationStart.recipe.settings;
+      let expected = original.crop;
+      for (let i = 0; i < turns; i++) {
+        const [x,y,w,h] = expected;
+        expected = [1-y-h,x,h,w];
+      }
+      recipe.settings.crop.forEach((value,i) => closeTo(value, expected[i], 'library rotation keeps the cropped subject', 1e-6));
+      assert.deepEqual({...recipe.settings, crop:original.crop, crop_from_end:original.crop_from_end, quarter_turns:original.quarter_turns}, original,
+        'rotating a cropped photo preserves its other adjustments');
       assert.ok(recipe.undo.length <= 10);
     }
     assert.equal(await page.evaluate(start => calls.slice(start).some(c => c.command === 'search'), rotationStart.calls), false,

@@ -59,6 +59,7 @@ fn main() -> anyhow::Result<()> {
                     continue;
                 }
                 let shape = Shape {
+                    space: None,
                     rotation: 0.,
                     on_inverted: false,
                     group: None,

@@ -156,8 +156,7 @@ pub fn validate_ids(ids: &[i64], max: usize) -> Result<()> {
 }
 pub fn settings(catalog: &Catalog, id: i64) -> Result<(Settings, i64)> {
     let (recipe, revision) = catalog.develop_recipe(id)?;
-    let settings: Settings = serde_json::from_str(recipe.as_deref().unwrap_or("{}"))?;
-    settings.validate()?;
+    let settings = Settings::for_edit(recipe.as_deref().unwrap_or("{}"))?;
     Ok((settings, revision))
 }
 pub fn patched(settings: &Settings, patch: &Value) -> Result<Settings> {

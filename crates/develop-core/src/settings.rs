@@ -78,6 +78,8 @@ pub struct Settings {
     pub repairs: Vec<crate::repair::Spot>,
     /// Unexposed film sampled in sRGB, before the inversion curve.
     pub film_base: Option<[u8; 3]>,
+    pub aspect_vertical: bool,
+    pub crop_from_end: [bool; 2],
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -89,6 +91,8 @@ impl Default for Settings {
             film_base: None,
             masks: Vec::new(),
             aspect: 0.,
+            aspect_vertical: false,
+            crop_from_end: [false; 2],
             offset_x: 0.,
             offset_y: 0.,
             constrain_crop: false,
@@ -150,6 +154,19 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// Bind legacy manual selections to the saved photo before editing its geometry.
+    fn anchor_masks(&mut self) {
+        let space = crate::MaskSpace::from(&*self);
+        for mask in &mut self.masks { mask.anchor(space); }
+    }
+
+    pub fn for_edit(recipe: &str) -> Result<Self> {
+        let mut settings: Self = serde_json::from_str(recipe)?;
+        settings.validate()?;
+        settings.anchor_masks();
+        Ok(settings)
+    }
+
     pub(crate) fn has_geometry_transform(&self) -> bool {
         self.angle != 0. || self.perspective_h != 0. || self.perspective_v != 0.
             || self.scale != 100. || self.distortion != 0. || self.aspect != 0.
@@ -169,8 +186,13 @@ impl Settings {
 
     pub fn preview_cache_recipe(&self) -> Result<String> {
         let mut json = serde_json::to_string(self)?;
-        // Keep cache keys from before film-base correction and spot repair.
-        for suffix in [r#","film_base":null}"#, r#","repairs":[]}"#] {
+        // A mask anchored to this exact view renders identically to its legacy recipe.
+        if !self.masks.is_empty() {
+            let space = serde_json::to_string(&crate::MaskSpace::from(self))?;
+            json = json.replace(&format!(r#""space":{space},"kind":"#), r#""kind":"#);
+        }
+        // Preserve existing keys when newly added spatial settings have their defaults.
+        for suffix in [r#","crop_from_end":[false,false]}"#, r#","aspect_vertical":false}"#, r#","film_base":null}"#, r#","repairs":[]}"#] {
             if let Some(previous) = json.strip_suffix(suffix) {
                 json.truncate(previous.len());
                 json.push('}');

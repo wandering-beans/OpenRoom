@@ -884,6 +884,53 @@ fn local_edits_preserve_unselected_pixels_and_crop_coordinates() {
 }
 
 #[test]
+fn reopened_manual_masks_follow_the_pixels_through_rotation_and_mirroring() {
+    let base = fixture();
+    for kind in ["linear", "radial", "brush"] {
+        let mut original = Settings { flip_h: true, masks: vec![linear_mask()], ..Default::default() };
+        let shape = &mut original.masks[0].shapes[0];
+        shape.kind = kind.into();
+        shape.start = [0.3, 0.4];
+        shape.end = [0.6, 0.55];
+        shape.rotation = 0.4;
+        shape.points = vec![[0.2, 0.3], [0.45, 0.4]];
+        let mut saved = Settings::for_edit(&original.catalog_recipe().unwrap()).unwrap();
+        assert_eq!(saved.preview_cache_recipe().unwrap(), original.preview_cache_recipe().unwrap());
+        let reference = engine::render(&base, &original, &|| false).unwrap().image;
+        // A clockwise turn after a horizontal flip becomes a vertical flip on the rotated canvas.
+        saved.quarter_turns = 1;
+        saved.flip_h = false;
+        saved.flip_v = true;
+        let reopened = Settings::for_edit(&saved.catalog_recipe().unwrap()).unwrap();
+        let actual = engine::render(&base, &reopened, &|| false).unwrap().image;
+        let expected = image::imageops::rotate90(&reference);
+        assert_eq!(actual.dimensions(), expected.dimensions());
+        assert!(actual.as_raw().iter().zip(expected.as_raw()).all(|(a,b)| a.abs_diff(*b) <= 1), "{kind}");
+    }
+}
+
+#[test]
+fn mask_drawn_after_a_warp_follows_its_subject_when_the_warp_is_removed() {
+    let mut base = fixture();
+    base.pixels.fill(0.2);
+    for pixel in base.pixels.pixels_mut() { pixel[3] = 1.; }
+    let mut mask = linear_mask();
+    let brush = &mut mask.shapes[0];
+    brush.kind = "brush".into();
+    brush.points = vec![[0.7,0.6]];
+    brush.radius = 0.08;
+    let drawing = Settings { masks:vec![mask], scale:150., offset_x:10., ..Default::default() };
+    let mut saved = Settings::for_edit(&drawing.catalog_recipe().unwrap()).unwrap();
+    saved.scale = 100.;
+    saved.offset_x = 0.;
+    let after = engine::render(&base,&saved,&|| false).unwrap().image;
+    let before = engine::render(&base,&Settings::default(),&|| false).unwrap().image;
+    // Undoing the offset and 1.5x zoom puts the dab at (0.6, 0.5667).
+    assert!(after.get_pixel(24,17)[0] > before.get_pixel(24,17)[0]+10);
+    assert_eq!(after.get_pixel(28,18),before.get_pixel(28,18));
+}
+
+#[test]
 fn mask_layers_share_basic_adjustments_without_changing_unselected_pixels() {
     let base = fixture();
     let settings = Settings {

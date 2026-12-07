@@ -34,11 +34,11 @@ const groups: CopyGroup[] = [
     { label: '粒子', fields: ['grain', 'grain_size', 'grain_roughness'] },
   ] },
   { label: '変形', checked: false, options: [
-    { label: '手動変形', fields: ['perspective_h', 'perspective_v', 'scale', 'aspect', 'offset_x', 'offset_y', 'constrain_crop'] },
+    { label: '手動変形', fields: ['perspective_h', 'perspective_v', 'scale', 'aspect', 'aspect_vertical', 'offset_x', 'offset_y', 'constrain_crop'] },
   ] },
   { label: '切り抜き', checked: false, options: [
     { label: '角度・回転・反転', fields: ['angle', 'quarter_turns', 'flip_h', 'flip_v'] },
-    { label: '切り抜き範囲', fields: ['crop'] },
+    { label: '切り抜き範囲', fields: ['crop','crop_from_end'] },
   ] },
   { label: '修復', checked: false, options: [{ label: 'スポット修復', fields: ['repairs'] }] },
   { label: 'マスク', checked: false, options: [{ label: '部分補正', fields: ['masks'] }] },

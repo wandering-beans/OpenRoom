@@ -1,3 +1,4 @@
+import { rotatePhotoSettings, flipPhotoSettings, anchorMasks, maskSpace } from './mask-space';
 import { createAiDenoise } from "./components/AiDenoise";
 import { flushSync } from 'react-dom';
 import { createView } from './components/view';
@@ -173,6 +174,7 @@ export function createDevelop({
     else if (path.length === 2) settings.crop[path[1]] = value;
     else settings[path[0]] = value;
     if (path[0] === 'crop') {
+      settings.crop_from_end = [false,false];
       settings.crop[0] = Math.min(settings.crop[0], 1 - settings.crop[2]);
       settings.crop[1] = Math.min(settings.crop[1], 1 - settings.crop[3]);
     }
@@ -291,6 +293,7 @@ export function createDevelop({
     finishGesture();
     const previous = clone(settings);
     change(settings);
+    if (settings.masks.length) anchorMasks(settings.masks, maskSpace(settings));
     remember(previous, label); changed();
   }
   function gradingControls(zone: number) {
@@ -304,7 +307,7 @@ export function createDevelop({
     const editedFields: SettingKey[] = local ? ['masks'] : path[0] === 'curves' ? ['curves', 'point_curves']
       : path[0] === 'raw_temperature' || path[0] === 'raw_tint'
         ? ['raw_temperature', 'raw_tint', 'raster_temperature', 'raster_tint', 'raster_reference_temperature', 'temperature', 'tint']
-        : [path[0]];
+        : path[0] === 'crop' ? ['crop','crop_from_end'] : [path[0]];
     const directions: Record<string, string> = {
       raw_temperature: t("左：青く／右：黄色く"), raw_tint: t("左：緑へ／右：マゼンタへ"),
       exposure: t("左：暗く／右：明るく"), contrast: t("左：柔らかく／右：強く"),
@@ -831,8 +834,8 @@ export function createDevelop({
   $('develop-ca-auto').onchange = () => { if (autoCaSupported) edit(s => { s.ca_auto = $('develop-ca-auto').checked; }, t('色収差補正')); };
   $('develop-defringe').onchange = () => edit(s => { s.defringe = $('develop-defringe').checked; }, t('フリンジ除去'));
   $('develop-mono').onchange = event => edit(value => { value.monochrome = (event.target as HTMLInputElement).checked; });
-  for (const axis of ['h', 'v'] as const) $(`develop-flip-${axis}`).onchange = event => edit(value => { value[`flip_${axis}`] = (event.target as HTMLInputElement).checked; });
-  $('develop-rotate').onclick = () => edit(value => { value.quarter_turns = (value.quarter_turns + 1) % 4; });
+  for (const axis of ['h', 'v'] as const) $(`develop-flip-${axis}`).onchange = event => edit(value => { flipPhotoSettings(value, axis, (event.target as HTMLInputElement).checked); });
+  $('develop-rotate').onclick = () => edit(value => { rotatePhotoSettings(value, 1); });
   $('film-looks').onclick = event => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-film-look]');
     if (!button || !settings) return;
@@ -878,7 +881,7 @@ export function createDevelop({
     revealSidebar() { if (active) { revealHistory(); tools.loadVisibleLists(); } },
     copySettings,
     pasteSettings,
-    rotate(turns: number) { if (active && settings) edit(value => { value.quarter_turns = (value.quarter_turns + turns + 4) % 4; }); },
+    rotate(turns: number) { if (active && settings) edit(value => { rotatePhotoSettings(value, turns); }); },
     async activate(value: boolean, next: Photo | null) {
       active = value;
       $('develop-panel').hidden = !value;

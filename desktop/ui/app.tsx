@@ -1,3 +1,4 @@
+import { rotatePhotoSettings } from './mask-space';
 import { bindTouchPinch } from './touch-pinch';
 import { createView } from './components/view';
 import { bindWarningBanner } from './components/WarningBanner';
@@ -285,7 +286,7 @@ async function rotatePhoto(turns: number, item = items[selected]) {
   try {
     const recipe = await invoke('get_develop', {id:item.id});
     const settings = structuredClone(recipe.settings);
-    settings.quarter_turns = (settings.quarter_turns + turns + 4) % 4;
+    rotatePhotoSettings(settings, turns);
     await invoke('save_develop', {id:item.id, settings, expectedRevision:recipe.revision,
       steps:[{settings, label:turns === 1 ? t("時計回りに90度回転") : t("反時計回りに90度回転")}],
       undo:[...(recipe.undo || []), recipe.settings].slice(-10)});

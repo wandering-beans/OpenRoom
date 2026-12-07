@@ -1,3 +1,4 @@
+import { maskSpace, projection, type MaskSpace } from './mask-space';
 import { isMonochromeFilm } from './models';
 import { createRepairTool } from './repair-tool';
 import { RecipeThumbnail } from './components/RecipeThumbnail';
@@ -19,7 +20,7 @@ import { estimateStraighteningAngle } from "./straighten";
 import { brushOverlay, fullCrop, maskCoverage } from "./mask-preview";
 // Interaction tools share the same recipe edits and undo/save path as the sliders.
 
-function liveBrush(mask: Mask | undefined, stroke: Shape, width: number, height: number, crop: Crop) {
+function liveBrush(mask: Mask | undefined, stroke: Shape, width: number, height: number, crop: Crop, space: MaskSpace, pixels?: Point) {
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -35,7 +36,7 @@ function liveBrush(mask: Mask | undefined, stroke: Shape, width: number, height:
     image.data[i + 1] = 65;
     image.data[i + 2] = 40;
     image.data[i + 3] = Math.round(Math.round(coverage * 255) * .45);
-  }, crop);
+  }, crop, space, pixels);
   return {mask, crop, canvas, draw: append && (() => {
     append();
     if (right > left) context.putImageData(image, 0, 0, left, top, right - left, bottom - top);
@@ -77,9 +78,10 @@ export function createDevelopTools({
   const maskImages = new Map<string, string>();
   let layerSignature = '';
   function maskImage(mask: Pick<Mask, 'shapes' | 'invert'>, width: number, height: number, overlay = false, crop = fullCrop) {
-    const key = JSON.stringify([mask.shapes, mask.invert, width, height, overlay, crop]);
+    const space = maskSpace(get().settings!);
+    const key = JSON.stringify([mask.shapes, mask.invert, width, height, overlay, crop, space, displayedCanvas]);
     if (maskImages.has(key)) return maskImages.get(key)!;
-    const coverage = maskCoverage(mask, width, height, crop);
+    const coverage = maskCoverage(mask, width, height, crop, space, displayedCanvas);
     if (!coverage) return '';
     const canvas = document.createElement('canvas');
     canvas.width = width; canvas.height = height;
@@ -166,6 +168,7 @@ export function createDevelopTools({
     ],
     geometry: [
       "crop",
+      "crop_from_end",
       "angle",
       "quarter_turns",
       "flip_h",
@@ -175,6 +178,7 @@ export function createDevelopTools({
       "scale",
       "distortion",
       "aspect",
+      "aspect_vertical",
       "offset_x",
       "offset_y",
       "constrain_crop",
@@ -215,11 +219,12 @@ export function createDevelopTools({
   const overlayView = createView(svg);
   const repair = createRepairTool(() => get().settings, toolViewReady, edit, interact, finishGesture, () => setMode(''), redrawOverlay, status);
   // Work in original coordinates so changing geometry later cannot move a repair off its blemish.
-  const repairGeometry = {angle:0, perspective_h:0, perspective_v:0, scale:100, distortion:0, aspect:0, offset_x:0, offset_y:0};
+  const repairGeometry = {angle:0, perspective_h:0, perspective_v:0, scale:100, distortion:0, aspect:0, aspect_vertical:false, offset_x:0, offset_y:0};
   const warped = (s: Settings) => Object.entries(repairGeometry).some(([key,v]) => s[key as keyof typeof repairGeometry] !== v);
   const uncroppedTool = (tool: string) => tool === 'crop' || tool === 'straighten' || tool === 'repair';
   const maskMode = () => Boolean(mode) && !uncroppedTool(mode);
   let displayedCrop = fullCrop;
+  let displayedCanvas: Point | undefined;
   let displayedRecipe: Settings | null = null;
   const warpKeys = Object.keys(repairGeometry) as (keyof typeof repairGeometry)[];
   function toolViewReady(settings: Settings, tool = mode) {
@@ -229,10 +234,11 @@ export function createDevelopTools({
     const crop = uncropped ? fullCrop : settings.crop;
     const warp = tool === 'repair' ? repairGeometry : settings;
     return frame !== null && crop.every((n, i) => n === frame.crop[i])
+      && (uncropped || [0,1].every(i => crop[i+2] === 1 || Boolean(frame.crop_from_end?.[i]) === Boolean(settings.crop_from_end?.[i])))
       && frame.constrain_crop === (!uncropped && settings.constrain_crop)
       && frame.quarter_turns === settings.quarter_turns && frame.flip_h === settings.flip_h && frame.flip_v === settings.flip_v
       && frame.lens_profile === settings.lens_profile && frame.lens_model === settings.lens_model
-      && warpKeys.every(key => frame[key] === warp[key]);
+      && warpKeys.every(key => (frame[key] ?? repairGeometry[key]) === (warp[key] ?? repairGeometry[key]));
   }
   svg.addEventListener('keydown', e => {
     if (mode !== 'repair' || drag || busy()) return;
@@ -377,7 +383,7 @@ export function createDevelopTools({
         if (drag?.shape?.kind === 'brush') {
           let live = drag.overlay;
           if (!live || live.mask !== mask || live.crop !== crop || live.canvas.width !== w || live.canvas.height !== h)
-            drag.overlay = live = liveBrush(mask, drag.shape, w, h, crop);
+            drag.overlay = live = liveBrush(mask, drag.shape, w, h, crop, maskSpace(state.settings), displayedCanvas);
           if (live.draw) {
             live.draw();
             const canvas = live.canvas;
@@ -398,7 +404,26 @@ export function createDevelopTools({
           "stroke-width": 1.5,
           "vector-effect": "non-scaling-stroke",
         };
-        if (s.kind === "brush")
+        const map = projection(s, maskSpace(state.settings), canvasWidth, canvasHeight, displayedCanvas);
+        if (map && ['brush','linear','radial'].includes(s.kind)) {
+          let path: Point[];
+          if (s.kind === 'radial') {
+            const [cx,cy] = s.start, rx = Math.abs(s.end[0]-cx), ry = Math.abs(s.end[1]-cy);
+            const a = s.rotation ?? 0, aspect = map.width / map.height;
+            path = Array.from({length:97}, (_,i) => {
+              const t = i*Math.PI/48, u = rx*Math.cos(t), v = ry*Math.sin(t);
+              return [cx + Math.cos(a)*u - Math.sin(a)*v/aspect, cy + Math.sin(a)*u*aspect + Math.cos(a)*v];
+            });
+          } else if (s.kind === 'linear') {
+            path = Array.from({length:33}, (_,i) => [s.start[0]+(s.end[0]-s.start[0])*i/32,s.start[1]+(s.end[1]-s.start[1])*i/32]);
+          } else path = s.points;
+          let move = true;
+          const d = path.map(map.toView).map(([x,y]) => {
+            if (!Number.isFinite(x+y)) { move = true; return ''; }
+            const op = move ? 'M' : 'L'; move = false; return `${op}${x} ${y}`;
+          }).join(' ');
+          shape('path',{...attrs,d});
+        } else if (s.kind === "brush")
           shape("polyline", {
             ...attrs,
             points: s.points.map((p) => p.join(",")).join(" "),
@@ -427,11 +452,15 @@ export function createDevelopTools({
     if (masking && rect.width && rect.height) {
       const gradient = drag?.gradient ? drag.shape : state.settings.masks[maskIndex]?.shapes[partIndex];
       if (gradient && ['linear', 'radial'].includes(gradient.kind)) {
-        const handles = gradientHandles(gradient, canvasWidth, canvasHeight, crop);
+        const map = projection(gradient, maskSpace(state.settings), canvasWidth, canvasHeight, displayedCanvas);
+        const handles = gradientHandles(gradient, map?.width ?? canvasWidth, map?.height ?? canvasHeight, map ? fullCrop : crop);
+        if (map) for (const handle of handles) handle[1] = map.toView(handle[1]);
+        const center = map?.toView(gradient.start) ?? gradient.start;
         const rotation = handles.find(([key]) => key === 'rotate')?.[1];
-        if (rotation) shape('line', {x1:gradient.start[0], y1:gradient.start[1], x2:rotation[0], y2:rotation[1],
+        if (rotation && rotation.every(Number.isFinite) && center.every(Number.isFinite)) shape('line', {x1:center[0], y1:center[1], x2:rotation[0], y2:rotation[1],
           stroke:'#fffd', 'stroke-width':1, 'stroke-dasharray':'3 3', 'vector-effect':'non-scaling-stroke'});
         for (const [key, [cx, cy]] of handles) {
+          if (!Number.isFinite(cx+cy)) continue;
           shape('ellipse', {cx, cy, rx:10 / canvasWidth, ry:10 / canvasHeight, fill:'transparent',
             'data-gradient-handle':key, style:'cursor:grab'});
           shape('ellipse', {cx, cy, rx:4.5 / canvasWidth, ry:4.5 / canvasHeight,
@@ -591,6 +620,7 @@ export function createDevelopTools({
       }
       drag.shape = {
         kind: mode,
+        ...(['brush','linear','radial'].includes(mode) ? {space:maskSpace(settings)} : {}),
         operation: mask ? operation : 'add',
         ...(mask?.invert ? {on_inverted:true} : {}),
         start,
@@ -670,7 +700,12 @@ export function createDevelopTools({
     } else if (drag.gradient) {
       const {original, handle} = drag.gradient;
       const rect = svg.getBoundingClientRect();
-      drag.shape = editGradient(original, handle, drag.start, p, (rect.width / displayedCrop[2]) / (rect.height / displayedCrop[3]));
+      const w = rect.width / displayedCrop[2], h = rect.height / displayedCrop[3];
+      const map = projection(original, maskSpace(get().settings!), w, h, displayedCanvas);
+      const anchor = map && gradientHandles(original,map.width,map.height).find(([id]) => id === handle)?.[1];
+      const from = map?.toDrawing(drag.start,undefined,anchor) ?? drag.start, to = map?.toDrawing(p,undefined,from) ?? p;
+      if (from.every(Number.isFinite) && to.every(Number.isFinite))
+        drag.shape = editGradient(original, handle, from, to, map ? map.width / map.height : w / h);
     } else if (drag.shape) {
       drag.shape.end = p;
       if (mode === "brush" && drag.shape.points.length < 4096) {
@@ -696,6 +731,7 @@ export function createDevelopTools({
       if (value.crop![2] >= 0.01 && value.crop![3] >= 0.01)
         edit((s) => {
           s.crop = value.crop!;
+          s.crop_from_end = [false,false];
         }, t("切り抜き"));
     } else if (mode === "straighten") {
       const r = svg.getBoundingClientRect(),
@@ -807,6 +843,7 @@ export function createDevelopTools({
       // Preserve area and center where the image bounds and minimum crop size allow it.
       const nextHeight = Math.min(1, 1 / target, Math.max(.01, .01 / target, Math.sqrt(width * height / target)));
       const nextWidth = nextHeight * target;
+      settings.crop_from_end = [false,false];
       settings.crop = [
         Math.max(0, Math.min(1 - nextWidth, x + width / 2 - nextWidth / 2)),
         Math.max(0, Math.min(1 - nextHeight, y + height / 2 - nextHeight / 2)),
@@ -838,7 +875,7 @@ export function createDevelopTools({
   $('crop-straighten').onclick = () => setMode(mode === 'straighten' ? 'crop' : 'straighten');
   $('crop-reset').onclick = () => {
     ratioLocked = true; $('crop-ratio').value = 'original';
-    edit(s => { s.crop = [0, 0, 1, 1]; s.angle = 0; s.constrain_crop = false; }, t("切り抜きと角度をリセット"));
+    edit(s => { s.crop = [0, 0, 1, 1]; s.crop_from_end = [false,false]; s.angle = 0; s.constrain_crop = false; }, t("切り抜きと角度をリセット"));
     setMode('crop');
   };
   $('crop-auto').onclick = () => {
@@ -863,7 +900,7 @@ export function createDevelopTools({
   $("crop-clear").onclick = () =>
     edit((s) => {
       photoOffset = [0, 0];
-      s.crop = [0, 0, 1, 1];
+      s.crop = [0, 0, 1, 1]; s.crop_from_end = [false,false];
     }, t("切り抜き解除"));
   $("constrain-crop").onchange = (event) =>
     edit((s) => {
@@ -994,7 +1031,7 @@ export function createDevelopTools({
     const aspect = layerAspect = imageAspect();
     const thumbWidth = Math.max(1, Math.round(40 * Math.min(1, aspect)));
     const thumbHeight = Math.max(1, Math.round(40 * Math.min(1, 1 / aspect)));
-    const signature = JSON.stringify([maskIndex, partIndex, thumbWidth, thumbHeight,
+    const signature = JSON.stringify([maskIndex, partIndex, thumbWidth, thumbHeight, maskSpace(s),
       s.masks.map(mask => [mask.name, mask.enabled, mask.invert, mask.shapes])]);
     if (signature !== layerSignature) {
       layerSignature = signature;
@@ -1333,6 +1370,7 @@ export function createDevelopTools({
     displayed(recipe: Settings, info: DevelopedPreview['info'], before: boolean) {
       displayedRecipe = before ? null : recipe;
       displayedCrop = info.mask_crop ?? recipe.crop;
+      displayedCanvas = [info.width / displayedCrop[2],info.height / displayedCrop[3]];
       displayedAngle = recipe.angle;
       if (recipe.masks.length && imageAspect() !== layerAspect) sync();
       else redrawOverlay();
@@ -1362,6 +1400,8 @@ export function createDevelopTools({
     prepareAutoSync(previous: Settings, next: Settings) {
       if (manualSync || !$("auto-sync").checked) return;
       const keys = syncKeys.filter(key => JSON.stringify(previous[key]) !== JSON.stringify(next[key]));
+      for (const [field, companion] of [['crop','crop_from_end'], ['aspect','aspect_vertical']] as const)
+        if (keys.includes(field) && !keys.includes(companion)) keys.push(companion);
       if (!keys.length) return;
       const ids = selectedIds().filter(id => id !== currentId);
       return () => synchronize(next, ids, keys);
@@ -1381,7 +1421,7 @@ export function createDevelopTools({
       surroundSource.clear();
       surround = null;
       displayedAngle = 0;
-      displayedCrop = fullCrop; displayedRecipe = null;
+      displayedCrop = fullCrop; displayedCanvas = undefined; displayedRecipe = null;
       ratioLocked = true; $('crop-ratio').value = 'original';
       repair.reset();
       maskIndex = partIndex = -1;

@@ -94,20 +94,14 @@ pub async fn get_develop(state: State<'_, AppState>, id: i64) -> Reply<Recipe> {
     work(move || {
         let catalog = Catalog::open(db)?;
         let (json, revision) = catalog.develop_recipe(id)?;
-        let settings: Settings = json
-            .map(|value| serde_json::from_str(&value))
-            .transpose()?
-            .unwrap_or_default();
-        settings.validate()?;
+        let settings = Settings::for_edit(json.as_deref().unwrap_or("{}"))?;
         let undo = catalog
             .develop_history(id, None)?
             .into_iter()
             .skip(1)
             .take(10)
             .map(|row| {
-                Ok(serde_json::from_str::<Settings>(
-                    &catalog.history_recipe(id, row.id)?,
-                )?)
+                Settings::for_edit(&catalog.history_recipe(id, row.id)?)
             })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
@@ -201,10 +195,7 @@ pub async fn history_settings(
 ) -> Reply<Settings> {
     let db = state.db.clone();
     work(move || {
-        let settings: Settings =
-            serde_json::from_str(&Catalog::open(db)?.history_recipe(id, history_id)?)?;
-        settings.validate()?;
-        Ok(settings)
+        Settings::for_edit(&Catalog::open(db)?.history_recipe(id, history_id)?)
     })
     .await
 }

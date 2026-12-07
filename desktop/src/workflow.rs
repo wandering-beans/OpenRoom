@@ -88,8 +88,15 @@ pub async fn develop_workflow(state: State<'_, AppState>, request: Request) -> R
                 fields,
             } => {
                 let patch = patch(&settings, &fields)?;
-                let adjusted = catalog.apply_develop_batch_with_adjustments(
+                let adjusted = catalog.apply_develop_batch_with_reader(
                     &ids, &patch, "設定を同期", crate::library::adjusted_recipe(),
+                    |recipe| {
+                        let mut existing: Value = serde_json::from_str(recipe)?;
+                        if patch.get("masks").is_none() && existing["masks"].as_array().is_some_and(|m| !m.is_empty()) {
+                            existing["masks"] = serde_json::to_value(Settings::for_edit(recipe)?.masks)?;
+                        }
+                        Ok(existing)
+                    },
                 )?;
                 Ok(json!(adjusted))
             }

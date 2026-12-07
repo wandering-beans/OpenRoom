@@ -27,6 +27,9 @@ use image::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 pub use settings::Settings;
+mod mask_space;
+pub use mask_space::MaskSpace;
+use mask_space::CanvasMap;
 
 #[cfg(all(target_os = "linux", feature = "vulkan"))]
 pub fn has_vulkan_gpu() -> bool {
@@ -404,31 +407,10 @@ fn geometry_mapping(
     if !settings.has_geometry_transform() {
         return None;
     }
-    let (sine, cosine) = (-settings.angle.to_radians()).sin_cos();
-    // Cover the unchanged rectangular canvas with one uniform scale and one resampling.
-    let pixel_aspect = (width - 1.).max(1.) / (height - 1.).max(1.);
-    let rotation_scale = if settings.angle == 0. {
-        1.
-    } else {
-        (cosine.abs() + sine.abs() * pixel_aspect.max(1. / pixel_aspect)) * 1.000001
-    };
-    let aspect_scale = 2f32.powf(settings.aspect / 100.);
+    let map = CanvasMap::new(settings.into(), width, height);
     Some(move |x, y| {
-        let nx =
-            ((x + 0.5 - width * 0.5) / (width * 0.5) - settings.offset_x / 100.) / aspect_scale;
-        let ny = (y + 0.5 - height * 0.5) / (height * 0.5) - settings.offset_y / 100.;
-        let denominator =
-            1. + settings.perspective_h / 250. * nx + settings.perspective_v / 250. * ny;
-        let factor = (1. + settings.distortion / 200. * (nx * nx + ny * ny))
-            / (settings.scale / 100.)
-            / rotation_scale
-            / denominator;
-        let x = nx * width * 0.5 * factor;
-        let y = ny * height * 0.5 * factor;
-        (
-            cosine * x - sine * y + width * 0.5 - 0.5,
-            sine * x + cosine * y + height * 0.5 - 0.5,
-        )
+        let [sx, sy] = map.unwarp([(x + 0.5) / width, (y + 0.5) / height]);
+        (sx * width - 0.5, sy * height - 0.5)
     })
 }
 
@@ -443,10 +425,19 @@ fn geometry<'a>(mut source: Cow<'a, Rgba32FImage>, settings: &Settings) -> Cow<'
         (0, 0, canvas_width, canvas_height)
     } else {
         let [x, y, width, height] = settings.crop;
-        let x = (x * canvas_width as f32).floor() as u32;
-        let y = (y * canvas_height as f32).floor() as u32;
-        let width = ((width * canvas_width as f32).round() as u32).clamp(1, canvas_width - x);
-        let height = ((height * canvas_height as f32).round() as u32).clamp(1, canvas_height - y);
+        // Keep the same source pixels when rotation or mirroring reverses the rounded edge.
+        let axis = |start: f32, extent: f32, limit: u32, from_end: bool| {
+            let margin = if from_end { 1. - start - extent } else { start };
+            let edge = margin * limit as f32;
+            let edge = if from_end && (edge - edge.round()).abs() < limit as f32 * f32::EPSILON {
+                edge.round()
+            } else { edge.floor() };
+            let margin = (edge as u32).min(limit - 1);
+            let size = ((extent * limit as f32).round() as u32).clamp(1, limit - margin);
+            (if from_end { limit - size - margin } else { margin }, size)
+        };
+        let (x, width) = axis(x, width, canvas_width, settings.crop_from_end[0]);
+        let (y, height) = axis(y, height, canvas_height, settings.crop_from_end[1]);
         (x, y, width, height)
     };
     let mapping = geometry_mapping(settings, canvas_width as f32, canvas_height as f32);
@@ -737,6 +728,8 @@ fn process_with<T>(
     let mut pixels = spatial(pixels, &info, settings, cancelled)?;
     for mask in settings.masks.iter().filter(|mask| mask.affects_pixels()) {
         ensure!(!cancelled(), "現像対象が変更されました。");
+        let oriented = mask.oriented(settings.into(), aspect);
+        let mask = oriented.as_ref();
         let pixels = pixels.to_mut();
         let local = mask.settings()?;
         let local_transform = masks::transform(&local);
@@ -745,7 +738,7 @@ fn process_with<T>(
             all(target_os = "windows", feature = "direct3d"),
             all(target_os = "linux", feature = "vulkan")
         ))]
-        if use_gpu && !needs_detail(&local)
+        if use_gpu && !needs_detail(&local) && !mask.needs_projection(settings.into())
             && local_transform.apply_gpu_mask(pixels, &local, mask, settings.crop, aspect)
         {
             continue;
@@ -755,7 +748,8 @@ fn process_with<T>(
         } else {
             None
         };
-        let weights = mask.weights(pixels, settings.crop, aspect);
+        let canvas = if settings.quarter_turns % 2 == 0 { (width, height) } else { (height, width) };
+        let weights = mask.canvas_weights(pixels, settings.crop, settings.into(), canvas);
         let (width, height) = pixels.dimensions();
         pixels
             .as_mut()
@@ -1353,6 +1347,17 @@ mod regressions {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rotation_preserves_source_pixels_at_fractional_crop_edges() {
+        let source = Rgba32FImage::from_fn(119,73, |x,y| Rgba([x as f32, y as f32, 0., 1.]));
+        let original = Settings {crop:[0.136,0.172,0.512,0.489], ..Default::default()};
+        let [x,y,w,h] = original.crop;
+        let clockwise = Settings {crop:[1.-y-h,x,h,w], quarter_turns:1,
+            crop_from_end:[true,false], ..Default::default()};
+        let expected = imageops::rotate90(geometry(Cow::Borrowed(&source), &original).as_ref());
+        assert_eq!(geometry(Cow::Borrowed(&source), &clockwise).as_ref(), &expected);
     }
 
     #[test]
