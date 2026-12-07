@@ -113,6 +113,9 @@ module.exports = async function testUpdates(page, url) {
 
   await newStartup('?auto=held'); await ready();
   await page.waitForFunction(() => window.releaseUpdateCheck);
+  // The previous update saved the Develop session. Edit the memo in Library.
+  await page.click('#module-library');
+  await page.locator('#module-library[aria-current="page"]').waitFor();
   await page.evaluate(() => { document.body.dataset.catalogBusy='test'; window.releaseUpdateCheck(); });
   await page.locator('#auto-update-waiting').waitFor({state:'attached'});
   assert.equal(await count('install_app_update'), 0, 'busy catalog defers automatic installation');
