@@ -155,6 +155,9 @@ impl PreviewRenderer {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RenderInfo {
+    /// Visible rectangle in mask coordinates when transparent borders were trimmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_crop: Option<[f32; 4]>,
     pub width: u32,
     pub height: u32,
     pub histogram: [Vec<u32>; 3],
@@ -677,7 +680,7 @@ fn process(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Rgba32FImage> {
     process_with(use_gpu, working, settings, cancelled, |pixels, transform, settings, info| {
-        finish_color(pixels.into_owned(), transform, settings, info, use_gpu, cancelled)
+        finish_color(pixels.into_owned(), transform, settings, info, use_gpu, cancelled).map(|(image, _)| image)
     })
 }
 
@@ -808,7 +811,7 @@ fn finish_color(
     info: &BaseInfo,
     use_gpu: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<Rgba32FImage> {
+) -> Result<(Rgba32FImage, Option<[f32; 4]>)> {
     let (width, height) = pixels.dimensions();
     #[cfg(any(
         all(target_os = "macos", feature = "metal"),
@@ -848,6 +851,7 @@ fn finish_color(
     if let Some(look) = settings.film_look {
         look.apply(&mut pixels, info, settings, cancelled)?;
     }
+    let mut mask_crop = None;
     if settings.constrain_crop && !pixels.as_raw().par_chunks_exact(4).all(|pixel| pixel[3] >= 0.999) {
         // Fit the existing aspect ratio inside each opaque rectangle, including skewed borders.
         let (width, height) = pixels.dimensions();
@@ -896,10 +900,17 @@ fn finish_color(
             }
         }
         ensure!(best.0 > 0, "変形後に有効な画像領域がありません");
+        let [x, y, w, h] = settings.crop;
+        mask_crop = Some([
+            x + w * best.1 as f32 / width as f32,
+            y + h * best.2 as f32 / height as f32,
+            w * best.3 as f32 / width as f32,
+            h * best.4 as f32 / height as f32,
+        ]);
         pixels = imageops::crop_imm(&pixels, best.1, best.2, best.3, best.4).to_image();
     }
     ensure!(!cancelled(), "現像対象が変更されました。");
-    Ok(pixels)
+    Ok((pixels, mask_crop))
 }
 
 pub fn render(
@@ -914,13 +925,14 @@ fn render_working(
     working: Cow<'_, WorkingImage>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync), is_region: bool,
 ) -> Result<RenderedImage> {
     let start = Instant::now();
-    let (image, histogram) = process_with(true, working, settings, cancelled, |pixels, transform, settings, info| {
+    let (image, histogram, mask_crop) = process_with(true, working, settings, cancelled, |pixels, transform, settings, info| {
         if is_region {
             transform.gpu_reference_pixels = Some(u64::from(info.source_width) * u64::from(info.source_height));
         }
         finish_preview(pixels, transform, settings, info, cancelled)
     })?;
     let info = RenderInfo {
+        mask_crop,
         width: image.width(),
         height: image.height(),
         clipped_shadows: histogram.iter().map(|bins| u64::from(bins[0])).sum(),
@@ -936,11 +948,11 @@ fn finish_preview(
     settings: &Settings,
     info: &BaseInfo,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(RgbaImage, [Vec<u32>; 3])> {
+) -> Result<(RgbaImage, [Vec<u32>; 3], Option<[f32; 4]>)> {
     #[cfg(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal")))]
-    if settings.film_look.is_none() && !settings.constrain_crop && let Some(frame) = transform.gpu_preview(&pixels, settings) {
+    if settings.film_look.is_none() && !settings.constrain_crop && let Some((image, bins)) = transform.gpu_preview(&pixels, settings) {
         ensure!(!cancelled(), "現像対象が変更されました。");
-        return Ok(frame);
+        return Ok((image, bins, None));
     }
     #[cfg(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal"), all(target_os = "linux", feature = "vulkan")))]
     let use_cpu = !transform.gpu_supported(&pixels);
@@ -966,13 +978,13 @@ fn finish_preview(
                 }
                 Ok(bins)
             }).try_reduce(empty_histogram, |left, right| Ok(merge_histograms(left, right)))?;
-        return Ok((image, bins));
+        return Ok((image, bins, None));
     }
-    let processed = finish_color(pixels.into_owned(), transform, settings, info, true, cancelled)?;
+    let (processed, mask_crop) = finish_color(pixels.into_owned(), transform, settings, info, true, cancelled)?;
     let _stage = timing::start("preview-quantize-histogram");
     let image = preview_pixels(&processed);
     let bins = histogram(&image);
-    Ok((image, bins))
+    Ok((image, bins, mask_crop))
 }
 // Match image's float conversion, including its treatment of NaN and rounding.
 fn preview_byte(value: f32) -> u8 {

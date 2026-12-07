@@ -910,7 +910,7 @@ mod tests {
         }
         let frame = Header {
             base: Some(info.clone()),
-            info: Some(RenderInfo { width: 1, height: 1, histogram: Default::default(),
+            info: Some(RenderInfo { mask_crop: None, width: 1, height: 1, histogram: Default::default(),
                 clipped_shadows: 0, clipped_highlights: 0, elapsed_ms: 0. }),
             error: None,
             bytes: 4,
@@ -1010,6 +1010,7 @@ mod tests {
             assert!(read_frame(&mut std::io::Cursor::new(bytes)).is_err());
         }
         let info = RenderInfo {
+            mask_crop: None,
             width: 2,
             height: 1,
             histogram: std::array::from_fn(|_| vec![0; 256]),

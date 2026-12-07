@@ -498,7 +498,7 @@ export function createDevelop({
     async function display(recipe: Settings, result: DevelopedPreview) {
       if (!current() || !await show(result, gestureRender, current) || !current()) return false;
       tools.rememberSurround(recipe, result);
-      tools.displayed(recipe);
+      tools.displayed(recipe, result.info);
       histogram(result);
       return true;
     }
@@ -559,7 +559,7 @@ export function createDevelop({
         if (source && !pending) {
           const context = await invoke('develop_preview', {id, settings: source, bound: 384}).catch(() => null);
           if (!current()) return;
-          if (context) { tools.rememberSurround(source, context); tools.displayed(recipe); }
+          if (context) { tools.rememberSurround(source, context); tools.displayed(recipe, result.info); }
         }
         if (!saveFailed) status(before ? t("変更前を表示中") : interacting || dirty() ? t("編集中") : t("保存済み"));
       }

@@ -1906,6 +1906,21 @@ async function run() {
     await page.mouse.move(overlay.x+overlay.width*.5,overlay.y+overlay.height*.1);await page.mouse.down();
     await page.mouse.move(overlay.x+overlay.width*.5,overlay.y+overlay.height*.6,{steps:8});await page.mouse.up();
     await page.waitForFunction(()=>document.querySelectorAll('.mask-layer').length===1);
+    await page.waitForFunction(() => calls.some(c => c.command === 'develop_preview' && c.args.settings.masks.length));
+    const croppedMask = await page.evaluate(() => calls.filter(c => c.command === 'develop_preview' && c.args.settings.masks.length).at(-1)?.args.settings);
+    assert.ok(croppedMask && croppedMask.crop[2] < .8, 'mask preview must retain the selected crop');
+    const [cx, cy, cw, ch] = croppedMask.crop;
+    const gradient = croppedMask.masks[0].shapes[0];
+    for (const [i, expected] of [cx + .5 * cw, cy + .1 * ch, cx + .5 * cw, cy + .6 * ch].entries()) {
+      closeTo([...gradient.start, ...gradient.end][i], expected, 'mask coordinates follow the visible crop', .006);
+    }
+    assert.deepEqual(await page.locator('#develop-overlay').getAttribute('viewBox'), croppedMask.crop.join(' '));
+    await page.locator('.develop-toolstrip [data-tool="crop"]').click();
+    await page.waitForFunction(() => document.querySelector('#develop-overlay').getAttribute('viewBox') === '0 0 1 1');
+    await page.locator('.develop-toolstrip [data-tool="brush"]').click();
+    await page.waitForFunction(crop =>
+      document.querySelector('#develop-overlay').getAttribute('viewBox') === crop &&
+      document.querySelector('[data-gradient-handle="center"]'), croppedMask.crop.join(' '));
     await page.locator('.develop-toolstrip [data-tool="brush"]').click();
     await page.fill('#local-exposure-value','1.25');
     await page.locator('#develop-exposure').dispatchEvent('input');

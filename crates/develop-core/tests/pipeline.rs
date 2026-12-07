@@ -1087,6 +1087,21 @@ fn constrain_crop_removes_transparent_transform_borders() {
 }
 
 #[test]
+fn constrained_preview_reports_the_visible_mask_coordinates() {
+    let mut base = fixture();
+    base.pixels = Rgba32FImage::from_fn(40, 30, |x, y| {
+        let alpha = if (12..24).contains(&x) && (9..18).contains(&y) { 1. } else { 0. };
+        Rgba([0.25, 0.4, 0.5, alpha])
+    });
+    let settings = Settings { crop: [0.2, 0.2, 0.6, 0.6], constrain_crop: true, ..Default::default() };
+    let frame = engine::render(&base, &settings, &|| false).unwrap();
+    assert_eq!(frame.image.dimensions(), (12, 9));
+    for (actual, expected) in frame.info.mask_crop.unwrap().into_iter().zip([0.3, 0.3, 0.3, 0.3]) {
+        assert!((actual - expected).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn straightening_keeps_the_crop_dimensions_and_fills_every_corner() {
     for (width, height) in [(80, 120), (120, 80), (80, 80)] {
         let mut base = fixture();

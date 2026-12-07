@@ -295,6 +295,10 @@ fn request(
         .image
         .with_extension(format!("{version}-{bound}.tif"));
     let mut hash = std::collections::hash_map::DefaultHasher::new();
+    if settings.constrain_crop {
+        // Older frames did not record which transparent borders were trimmed.
+        "mask-crop-v1".hash(&mut hash);
+    }
     // Render changes must invalidate thumbnails and previews, while retaining decoded bases.
     (
         version,

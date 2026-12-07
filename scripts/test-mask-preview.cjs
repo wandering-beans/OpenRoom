@@ -44,6 +44,18 @@ const path = require('node:path');
       assert.deepEqual(pixels,maskCoverage({shapes:[ellipse,stroke],invert},40,24));
     }
   }
+  // An offset, non-square crop must match the same pixels in the full overlay.
+  const crop = [.25, .25, .5, .375];
+  const stroke = {...brush, points:[[.3,.3],[.65,.5]]};
+  const croppedMask = {shapes:[ellipse, {...shape,kind:'group',group:{shapes:[stroke]}}]};
+  const full = maskCoverage(croppedMask, 96, 64);
+  const cropped = maskCoverage(croppedMask, 48, 24, crop);
+  const live = new Float32Array(48*24);
+  brushOverlay({shapes:[ellipse]}, stroke, 48, 24, (i,v) => {live[i]=v;}, crop)();
+  for (let y=0; y<24; y++) for (let x=0; x<48; x++) {
+    assert.ok(Math.abs(full[(16+y)*96+24+x]-cropped[y*48+x]) < 1e-6);
+    assert.ok(Math.abs(live[y*48+x]-cropped[y*48+x]) < 1e-6);
+  }
   const dot = {...shape,kind:'brush',points:[[.5,.5]],radius:.2,feather:0};
   const pixels = maskCoverage({shapes:[dot]}, 80, 40);
   const horizontal = [...pixels.slice(20*80,21*80)].filter(v=>v>0).length;

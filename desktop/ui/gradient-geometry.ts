@@ -1,9 +1,9 @@
-import type { Point, Shape } from './models';
+import type { Crop, Point, Shape } from './models';
 
 export type GradientHandle = 'center' | 'start' | 'end' | 'left' | 'right' | 'top' | 'bottom' | 'rotate';
 const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, value));
 
-export function gradientHandles(shape: Shape, width: number, height: number): [GradientHandle, Point][] {
+export function gradientHandles(shape: Shape, width: number, height: number, [left, top, w, h]: Crop = [0, 0, 1, 1]): [GradientHandle, Point][] {
   const [cx, cy] = shape.start, [ex, ey] = shape.end;
   if (shape.kind === 'linear') return [
     ['start', shape.start], ['end', shape.end], ['center', [(cx + ex) / 2, (cy + ey) / 2]],
@@ -17,8 +17,8 @@ export function gradientHandles(shape: Shape, width: number, height: number): [G
     ['left', point(-dx, 0), point(-dx - 22, 0)], ['right', point(dx, 0), point(dx + 22, 0)],
   ];
   // Keep the rotation control reachable when its usual edge is outside the photo.
-  const visible = sides.find(([, , [x, y]]) => x * width >= 8 && (1 - x) * width >= 8 && y * height >= 8 && (1 - y) * height >= 8);
-  const rotation: Point = visible?.[2] ?? [cx + (cx < .5 ? 22 : -22) / width, cy];
+  const visible = sides.find(([, , [x, y]]) => (x - left) * width >= 8 && (left + w - x) * width >= 8 && (y - top) * height >= 8 && (top + h - y) * height >= 8);
+  const rotation: Point = visible?.[2] ?? [cx + (cx < left + w / 2 ? 22 : -22) / width, cy];
   return [...sides.map(([side, pos]): [GradientHandle, Point] => [side, pos]), ['rotate', rotation], ['center', shape.start]];
 }
 
