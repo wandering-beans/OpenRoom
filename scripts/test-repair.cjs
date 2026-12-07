@@ -49,7 +49,37 @@ module.exports = async function testRepair(page) {
   await page.mouse.move(...at(0.4, 0.68), { steps: 10 });
   await page.mouse.up();
   await waitCount(2);
-  assert.ok((await read())[1].stroke.length > 1);
+  const scratch = (await read())[1];
+  assert.ok(scratch.stroke.length > 1);
+  function checkHorizontalSource(spot) {
+    const dx = Math.abs(spot.source[0] - spot.target[0]) * rect.width;
+    const dy = Math.abs(spot.source[1] - spot.target[1]) * rect.height;
+    const length = spot.stroke.at(-1)[0] * rect.width;
+    assert.ok(Math.hypot(Math.max(0, dx - length), dy) >= 2 * spot.radius * Math.min(rect.width, rect.height) - 1,
+      'the source brush must not copy the horizontal scratch back onto itself');
+    for (const offset of [[0, 0], ...spot.stroke]) {
+      for (let axis = 0; axis < 2; axis++) {
+        const margin = spot.radius * Math.min(rect.width, rect.height) / [rect.width, rect.height][axis];
+        assert.ok(spot.source[axis] + offset[axis] >= margin - 1e-6 &&
+          spot.source[axis] + offset[axis] <= 1 - margin + 1e-6, 'the translated source brush stays in the photo');
+      }
+    }
+  }
+  checkHorizontalSource(scratch);
+  assert.equal(await overlay.locator('polyline[stroke-dasharray]').count(), 1);
+  await panel.getByRole('button', { name: '参照元を選び直す' }).click();
+  await page.waitForFunction(previous => {
+    const spot = calls.filter(c => c.command === 'save_develop').at(-1).args.settings.repairs[1];
+    return JSON.stringify(spot.source) !== JSON.stringify(previous);
+  }, scratch.source);
+  const replacement = (await read())[1];
+  checkHorizontalSource(replacement);
+  assert.deepEqual({ ...replacement, source: scratch.source }, scratch);
+  await page.click('#develop-undo');
+  await page.waitForFunction(previous => {
+    const spot = calls.filter(c => c.command === 'save_develop').at(-1).args.settings.repairs[1];
+    return JSON.stringify(spot.source) === JSON.stringify(previous);
+  }, scratch.source);
   await overlay.focus();
   await page.keyboard.press('Backspace');
   await waitCount(1);

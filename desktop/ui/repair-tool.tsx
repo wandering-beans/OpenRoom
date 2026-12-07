@@ -27,53 +27,93 @@ function orient([x, y]: Point, s: Settings, inverse: boolean): Point {
   return [x, y];
 }
 
-function sampleNear(target: Point, rx: number, ry: number): Point {
-  const candidates: Point[] = [];
-  for (let i = 0; i < 12; i++) {
-    const a = (i * Math.PI) / 6;
-    const x = target[0] + 2.4 * rx * Math.cos(a),
-      y = target[1] + 2.4 * ry * Math.sin(a);
-    if (x >= rx && x <= 1 - rx && y >= ry && y <= 1 - ry) candidates.push([x, y]);
-  }
-  if (!candidates.length) return [target[0] < 0.5 ? 1 - rx : rx, target[1] < 0.5 ? 1 - ry : ry];
-  // Compare the perimeter on a small preview. The blemish in the center should not influence the choice.
+function previewPixels() {
   const image = $('full-image');
-  if (!image.naturalWidth) return candidates[0];
+  if (!image.naturalWidth) return null;
   const canvas = document.createElement('canvas');
   const scale = 256 / Math.max(image.naturalWidth, image.naturalHeight);
   canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
   canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return candidates[0];
+  if (!ctx) return null;
   let data: Uint8ClampedArray;
   try {
     ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
     data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
   } catch {
-    return candidates[0];
+    return null;
   }
   function index(x: number, y: number) {
     const col = Math.max(0, Math.min(canvas.width - 1, Math.floor(x * canvas.width)));
     const row = Math.max(0, Math.min(canvas.height - 1, Math.floor(y * canvas.height)));
     return 4 * (row * canvas.width + col);
   }
-  let best = candidates[0],
-    min = Infinity;
-  for (const candidate of candidates) {
-    let score = 0;
-    for (let i = 0; i < 16; i++) {
-      const x = rx * Math.cos((i * Math.PI) / 8),
-        y = ry * Math.sin((i * Math.PI) / 8);
-      const a = index(target[0] + x, target[1] + y),
-        b = index(candidate[0] + x, candidate[1] + y);
-      for (let c = 0; c < 3; c++) score += (data[a + c] - data[b + c]) ** 2;
-    }
-    if (score < min) {
-      min = score;
-      best = candidate;
+  return { data, index };
+}
+
+function sampleSource(spot: RepairSpot, s: Settings, previous?: Point): Point {
+  const rect = $('develop-overlay').getBoundingClientRect();
+  if (!rect.width || !rect.height) return spot.source;
+  const radius = spot.radius * Math.min(rect.width, rect.height);
+  const rx = radius / rect.width, ry = radius / rect.height;
+  const target = orient(spot.target, s, false);
+  const path = [target, ...(spot.stroke ?? []).map(([x, y]) =>
+    orient([spot.target[0] + x, spot.target[1] + y], s, false))];
+  const xs = path.map(p => p[0]), ys = path.map(p => p[1]);
+  // A stroke that spans a whole axis can only be translated along the other axis.
+  function bounds(values: number[], margin: number) {
+    const min = Math.min(...values), max = Math.max(...values);
+    const inset = Math.min(margin, (1 - max + min) / 2);
+    return [inset - min, 1 - inset - max];
+  }
+  const [left, right] = bounds(xs, rx), [top, bottom] = bounds(ys, ry);
+  const pixels = previewPixels();
+  // Match the brush perimeter at several positions along the finished stroke.
+  const probes: Point[] = [];
+  for (let j = 0, count = Math.min(9, path.length); j < count; j++) {
+    const p = path[Math.round(j * (path.length - 1) / Math.max(1, count - 1))];
+    for (let i = 0; i < 12; i++) {
+      const a = i * Math.PI / 6;
+      const x = p[0] + rx * Math.cos(a), y = p[1] + ry * Math.sin(a);
+      if (x >= 0 && x <= 1 && y >= 0 && y <= 1) probes.push([x, y]);
     }
   }
-  return best;
+  const angles = Array.from({length: 16}, (_, i) => i * Math.PI / 8);
+  const last = path[path.length - 1];
+  if (path.length > 1) {
+    const normal = Math.atan2((last[1] - target[1]) / ry, (last[0] - target[0]) / rx) + Math.PI / 2;
+    angles.push(normal, normal + Math.PI);
+  }
+  let best: Point | null = null, bestGap = -Infinity, bestScore = Infinity;
+  for (const angle of angles) {
+    const x = Math.cos(angle), y = Math.sin(angle);
+    const projected = path.map(p => (p[0] - target[0]) * x / rx + (p[1] - target[1]) * y / ry);
+    const span = Math.max(...projected) - Math.min(...projected);
+    for (const distance of [span + 2.5, span + 5]) {
+      const dx = Math.max(left, Math.min(right, distance * x * rx));
+      const dy = Math.max(top, Math.min(bottom, distance * y * ry));
+      const source: Point = [target[0] + dx, target[1] + dy];
+      if (source.some(v => v < 0 || v > 1)) continue;
+      if (previous && Math.hypot((source[0] - previous[0]) / rx, (source[1] - previous[1]) / ry) < 1)
+        continue;
+      // A gap of two radii on any projection keeps the entire pair of brush footprints apart.
+      const gap = Math.min(2, dx * x / rx + dy * y / ry - span);
+      if (gap < bestGap) continue;
+      let score = Math.hypot(dx / rx, dy / ry) * 0.01;
+      if (pixels) {
+        for (const [px, py] of probes) {
+          const a = pixels.index(px, py), b = pixels.index(px + dx, py + dy);
+          for (let c = 0; c < 3; c++) score += (pixels.data[a + c] - pixels.data[b + c]) ** 2;
+        }
+      }
+      if (gap > bestGap || score < bestScore) {
+        best = source;
+        bestGap = gap;
+        bestScore = score;
+      }
+    }
+  }
+  return best ? orient(best, s, true) : spot.source;
 }
 
 function Range({
@@ -140,6 +180,14 @@ export function createRepairTool(
       s.repairs.splice(old, 1);
     }, t('修復箇所を削除'));
   }
+  function resample() {
+    const s = get();
+    const spot = s?.repairs[index];
+    if (!s || !spot) return;
+    const source = sampleSource(spot, s, orient(spot.source, s, false));
+    if (source[0] === spot.source[0] && source[1] === spot.source[1]) return;
+    edit((current) => { current.repairs[index].source = source; }, t('参照元を選び直す'));
+  }
   function sync() {
     const spots = get()?.repairs ?? [];
     if (!draft?.fresh && index >= spots.length) index = -1;
@@ -196,6 +244,9 @@ export function createRepairTool(
           {t('消したい箇所をクリックするか、ドラッグでなぞります。参照元は円をドラッグして変更できます。')}
         </p>
         <div className="develop-actions">
+          <button disabled={!selected} onClick={resample}>
+            {t('参照元を選び直す')}
+          </button>
           <button disabled={!selected} onClick={remove}>
             {t('修復箇所を削除')}
           </button>
@@ -219,7 +270,7 @@ export function createRepairTool(
     hover(point: Point | null) {
       hover = point;
     },
-    begin(point: Point, element: Element, rect: DOMRect) {
+    begin(point: Point, element: Element) {
       const s = get()!;
       const pin = element.closest<SVGGElement>('[data-spot]');
       const spots = s.repairs;
@@ -230,12 +281,11 @@ export function createRepairTool(
       }
       index = pin ? Number(pin.dataset.spot) : spots.length;
       const handle: Handle = pin?.dataset.handle === 'target' ? 'target' : 'source';
-      const radius = brush.radius * Math.min(rect.width, rect.height);
       const spot: RepairSpot = fresh
         ? {
             ...brush,
             target: orient(point, s, true),
-            source: orient(sampleNear(point, radius / rect.width, radius / rect.height), s, true),
+            source: orient(point, s, true),
           }
         : structuredClone(spots[index]);
       draft = { spot, handle, start: point, origin: orient(spot[handle], s, false), fresh };
@@ -282,6 +332,7 @@ export function createRepairTool(
         sync();
         return;
       }
+      if (fresh) spot.source = sampleSource(spot, get()!);
       if (fresh || JSON.stringify(get()?.repairs[index]) !== JSON.stringify(spot))
         edit((s) => {
           s.repairs[index] = spot;
@@ -382,8 +433,18 @@ export function createRepairTool(
                       pointerEvents="none"
                     />
                   )}
-                  {i === index && (
+                  {i === index && !draft?.fresh && (
                     <>
+                      {path && (
+                        <polyline
+                          points={path}
+                          transform={`translate(${source[0] - target[0]} ${source[1] - target[1]})`}
+                          fill="none"
+                          strokeDasharray="3 3"
+                          vectorEffect="non-scaling-stroke"
+                          pointerEvents="none"
+                        />
+                      )}
                       <line
                         x1={target[0]}
                         y1={target[1]}

@@ -521,7 +521,7 @@ export function createDevelopTools({
     const start = point(event);
     drag = { start, end: start };
     if (mode === 'repair') {
-      repair.begin(start,event.target as Element,svg.getBoundingClientRect());
+      repair.begin(start,event.target as Element);
     } else if (mode === "crop") {
       const c = get().settings!.crop;
       drag.original = copy(c);

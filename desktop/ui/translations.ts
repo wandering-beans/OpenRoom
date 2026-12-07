@@ -1,6 +1,7 @@
 // UI text only. User filenames, tags, notes, and custom names are never translated.
 export const english = {
   "修復ブラシの上限に達しました。不要な修復箇所を削除してください。": "Repair brush limit reached. Delete unused spots.",
+  "参照元を選び直す": "Find another source",
   "修復ピンを表示": "Show repair pins",
   "参照元 {0}": "Source {0}",
   "修復箇所 {0}": "Repair spot {0}",
