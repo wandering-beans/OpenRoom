@@ -62,5 +62,24 @@ module.exports = async function testPagination(page, url) {
   assert.match(await page.textContent('#error'), /search unavailable/);
   assert.equal(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'search').length, errorStart), 1,
     'unrelated search failures must not be silently retried');
-  console.log('Pagination: repeated invalidation, retained photo/draft, query cancellation and unrelated failures passed.');
+
+  await start();
+  await page.evaluate(() => __TAURI__.core.invoke('set_photo_attributes', {
+    ids: Array.from({length:202}, (_, index) => index * 2 + 1), rating:5, flag:null, label:null,
+  }));
+  await page.selectOption('#rating-filter', '5');
+  await page.waitForFunction(() => document.querySelector('#result-count').textContent === '202枚の写真');
+  await page.click('#module-develop');
+  await nextPage();
+  await page.locator('.film-tile[title="photo-0400.jpg"]').click();
+  async function waitForDevelopPhoto(id) {
+    await page.waitForFunction(id => document.querySelector('#full-image').src.includes(`develop-${id}-`)
+      && !document.querySelector('#annotation-rating').disabled, id);
+  }
+  await waitForDevelopPhoto(401);
+  await page.keyboard.press('0');
+  await waitForDevelopPhoto(403); // Right neighbor, on the second page of filtered results.
+  await page.keyboard.press('0');
+  await waitForDevelopPhoto(399); // Left neighbor after removing the last photo.
+  console.log('Pagination: repeated invalidation, retained photo/draft, query cancellation, unrelated failures and filtered develop navigation passed.');
 };

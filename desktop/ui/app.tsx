@@ -635,6 +635,7 @@ async function refresh(keepId: number | null = null, throwErrors = false, restor
   if (!await allowChange()) { restoreFilters(); return; }
   appliedFilters = filterState();
   const retainedSelection = keepId && review.active ? [...selectedPhotos] : [];
+  const fallbackIndex = develop.active && items[selected]?.id === keepId ? selected : 0;
   const token = ++epoch;
   ++viewEpoch;
   invoke('cancel_preview').catch(showError);
@@ -657,7 +658,9 @@ async function refresh(keepId: number | null = null, throwErrors = false, restor
   if (keepId && !items.some(item => item.id === keepId) && hasMore) {
     const scope = query();
     const matches = (!scope.ids.length || scope.ids.includes(keepId)) && await invoke('count', { query: { ...scope, ids: [keepId] } });
-    while (matches && hasMore && token === epoch && !items.some(item => item.id === keepId)) await more(token, throwErrors);
+    while (hasMore && token === epoch && (matches ? !items.some(item => item.id === keepId) : items.length <= fallbackIndex)) {
+      await more(token, throwErrors);
+    }
   }
   if (token !== epoch) return;
   if (retainedSelection.length) {
@@ -685,7 +688,7 @@ async function refresh(keepId: number | null = null, throwErrors = false, restor
   if (items.length) {
     const kept = items.findIndex(item => item.id === keepId);
     if (restoreDevelop && kept >= 0 && !items[kept].missing) await setModule('develop');
-    await selectPhoto(kept >= 0 ? kept : 0);
+    await selectPhoto(kept >= 0 ? kept : Math.min(fallbackIndex, items.length - 1));
   }
   syncReview();
   invoke('count', { query: requestedQuery }).then(count => {
