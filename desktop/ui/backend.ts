@@ -89,10 +89,11 @@ export interface Commands {
   develop_history: { args: { id: number; before: number | null }; result: HistoryRow[] };
   history_settings: { args: { id: number; historyId: number }; result: Settings };
   develop_preview: { args: { id: number; settings: Settings; bound: number; region?: PreviewRegion }; result: DevelopedPreview };
+  gray_point_balance: { args: { id: number; settings: Settings; point: [number, number] }; result: [number, number] };
   recipe_thumbnail: { args: { id: number; settings: Settings; bound?: number }; result: DevelopedPreview };
   warm_develop_preview: { args: { id: number; settings: Settings }; result: void };
   stored_develop_preview: { args: { id: number; revision: number; navigation?: boolean }; result: Preview | null };
-  cancel_develop_preview: { args: {gesture?: boolean}; result: void };
+  cancel_develop_preview: { args: {gesture?: boolean; referenceOnly?: boolean}; result: void };
   set_develop_prefetch: { args: { ids: number[] }; result: void };
   develop_workflow: { args: { request: WorkflowRequest }; result: SavedRecipe[] | number | null };
   preset_file: { args: { write: boolean; value: SettingsPatch | null }; result: SettingsPatch | null };

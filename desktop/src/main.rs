@@ -765,6 +765,7 @@ fn main() {
             catalogs::restart_catalog,
             develop::develop_preview,
             develop::recipe_thumbnail,
+            develop::gray_point::gray_point_balance,
             develop::warm_develop_preview,
             develop::stored_develop_preview,
             develop::cancel_develop_preview,

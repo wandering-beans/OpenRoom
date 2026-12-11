@@ -259,6 +259,10 @@ footer { height: 17px; flex: none; padding: 0 20px; background: #080808; display
 .develop-profile strong { min-width: 0; color: #f0f0f0; font-weight: var(--ui-medium); overflow-wrap: anywhere; }
 .basic-wb-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .basic-wb-heading h3 { margin: 0; font: inherit; }
+#gray-picker { display: inline-flex; align-items: center; gap: 3px; border: 1px solid #777; border-radius: 3px; padding: 2px 4px; }
+#gray-picker[aria-pressed=true] { background: #566c84; color: white; }
+#image-area.gray-picking #full-image { cursor: crosshair; }
+#gray-hint { margin: 4px 0; }
 #raw-reset { display: inline-flex; align-items: center; gap: 4px; padding: 3px 2px; color: #ddd; font-size: 11px; font-weight: 400; }
 #raw-reset:hover:enabled { color: white; text-decoration: underline; }
 .develop-slider { display: grid; grid-template-columns: 88px minmax(30px, 1fr) 45px; gap: 5px; align-items: center; min-height: 25px; font-size: 10px; }

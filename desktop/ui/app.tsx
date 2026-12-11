@@ -1743,6 +1743,7 @@ let draggedPhoto = false;
 loupeImage.onpointerdown = event => {
   if (event.button !== 0 || !event.isPrimary) return;
   draggedPhoto = false;
+  if (develop.grayPicking) return;
   if (event.pointerType === 'touch' || !zoom || viewMode !== 'loupe') return;
   photoPan = { pointer:event.pointerId, x:event.clientX, y:event.clientY, left:loupeArea.scrollLeft, top:loupeArea.scrollTop, view:viewEpoch };
   loupeImage.setPointerCapture(event.pointerId);
@@ -1769,6 +1770,10 @@ loupeImage.onclick = event => {
     return;
   }
   const image = $('full-image').getBoundingClientRect();
+  if (develop.grayPicking) {
+    if (image.width && image.height) void develop.sampleGray([(event.clientX-image.left)/image.width, (event.clientY-image.top)/image.height]);
+    return;
+  }
   const area = $('image-area');
   const viewport = area.getBoundingClientRect();
   zoom = zoom ? 0 : 1;

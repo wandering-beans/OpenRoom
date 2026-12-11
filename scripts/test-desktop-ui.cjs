@@ -417,6 +417,10 @@ async function run() {
               if (window.holdWarmup) await new Promise(resolve => { window.releaseWarmup = resolve; });
               return;
             }
+            if (command === 'gray_point_balance') {
+              if (window.holdGrayPoint) await new Promise(resolve => {window.releaseGrayPoint = resolve;});
+              return [4450, -9];
+            }
             if (command === 'recipe_thumbnail') {
               if (args.bound === 1600) {
                 const canvas = document.createElement('canvas');
@@ -481,6 +485,10 @@ async function run() {
         event: { listen: async (name, callback) => { window.listeners[name] = callback; return () => {}; } },
       };
     }, {usePhoto:photoSize, developEndpoint:process.env.AE_DEVELOP_ENDPOINT, saveBenchmark: Boolean(process.env.AE_SAVE_BENCH)});
+    if (process.argv.includes('--gray-point')) {
+      await require('./test-gray-point.cjs')(page, `http://127.0.0.1:${server.address().port}`);
+      assert.deepEqual(failures, []); return;
+    }
     if (process.argv.includes('--preset-switch')) {
       await require('./test-preset-switch.cjs')(page, `http://127.0.0.1:${server.address().port}`);
       assert.deepEqual(failures, []); return;

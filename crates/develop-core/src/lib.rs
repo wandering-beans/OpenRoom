@@ -12,6 +12,7 @@ pub mod masks;
 pub mod repair;
 mod raster_tone;
 mod raw_color;
+pub use raw_color::raster_gray_point;
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
 mod rtengine;
 mod settings;

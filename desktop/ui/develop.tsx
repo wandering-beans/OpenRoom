@@ -95,6 +95,39 @@ export function createDevelop({
   const historyView = createView($('develop-history-list'));
   let historyNeedsRefresh = false;
   let rawInfo: RawInfo | null = null, rasterTemperature: number | null = null, whiteBalanceReady = false;
+  let grayMode: 'off' | 'pick' | 'measure' = 'off';
+  let grayRequest = 0;
+  function setGrayMode(mode: typeof grayMode, finished = false) {
+    if (grayMode === mode) return;
+    if (grayMode === 'measure' && !finished) void invoke('cancel_develop_preview', {referenceOnly:true}).catch(error);
+    grayMode = mode;
+    ++grayRequest;
+    $('gray-picker').setAttribute('aria-pressed', String(mode !== 'off'));
+    $('image-area').classList.toggle('gray-picking', mode === 'pick');
+    $('gray-hint').hidden = mode === 'off';
+    $('gray-hint').textContent = mode === 'measure' ? t('グレーポイントを測定中…') : t('写真のグレーの部分をクリックしてください。Escで解除できます。');
+  }
+  async function sampleGray(point: [number, number]) {
+    if (grayMode !== 'pick' || !item || !settings || !active || leaving || exporting || loading) return;
+    if (before || tools.comparison() || !tools.matchesDisplayedGeometry(settings)) {
+      $('gray-hint').textContent = t('現在の現像プレビューが表示されてから指定してください。');
+      return;
+    }
+    setGrayMode('measure');
+    const request = grayRequest;
+    const measured = clone(settings);
+    try {
+      const [kelvin, tint] = await invoke('gray_point_balance', {id:item.id, settings:measured, point});
+      if (request !== grayRequest) return;
+      setGrayMode('off', true);
+      if (before || leaving || exporting || tools.comparison() || !equal(settings, measured)) return;
+      edit(() => { put(['raw_temperature'], kelvin); put(['raw_tint'], tint); }, t('グレーポイントでホワイトバランスを設定'));
+    } catch (failure) {
+      if (request !== grayRequest) return;
+      setGrayMode('pick', true);
+      error(failure);
+    }
+  }
   let lensProfiles: [string, number][] = [];
   let autoCaSupported = false;
   function setLensProfiles(profiles: [string, number][]) {
@@ -104,6 +137,7 @@ export function createDevelop({
   }
   const tools = createDevelopTools({ invoke, error, edit, refresh:schedule, save, status, synced, selectedIds,
     selectionChanged() {
+      setGrayMode('off');
       if (before) { before = false; schedule(); }
       finishGesture(); sync();
     },
@@ -272,6 +306,8 @@ export function createDevelop({
     $('develop-flip-h').checked = settings.flip_h;
     $('develop-flip-v').checked = settings.flip_v;
     rawReset.hidden = !whiteBalanceReady;
+    $('gray-picker').hidden = !whiteBalanceReady;
+    $<HTMLButtonElement>('gray-picker').disabled = before || Boolean(tools.comparison());
     rawProfile.hidden = !rawInfo;
     drawCurve();
     tools.sync();
@@ -282,6 +318,7 @@ export function createDevelop({
     schedule();
   }
   function changed(controlKeys?: string[]) {
+    setGrayMode('off');
     if (refiningGesture) {
       refiningGesture = false;
       if (!running || running.bound !== 384) {
@@ -401,10 +438,22 @@ export function createDevelop({
           <span>{t('プロファイル')}</span><strong id="raw-profile-name"></strong>
         </div>,
         <div key="wb" className="basic-wb-heading"><h3>{t('ホワイトバランス')}</h3>
+          <button id="gray-picker" type="button" hidden aria-pressed="false" title={t('グレーポイントでホワイトバランスを設定')}
+            onClick={() => {
+              if (grayMode !== 'off') { setGrayMode('off'); return; }
+              if (before || tools.comparison()) return;
+              tools.closeTool();
+              setGrayMode('pick');
+            }}>
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+              <path d="m14 6 3-3a2.1 2.1 0 0 1 3 3l-3 3m-5-5 8 8M13 7 4 16l-1 5 5-1 9-9"/>
+            </svg>{t('スポイト')}
+          </button>
           <button id="raw-reset" type="button" title={t('撮影時のホワイトバランス')} onClick={resetRawWb} hidden>
             <span aria-hidden="true">↶</span>{t('撮影時に戻す')}
           </button>
-        </div>
+        </div>,
+        <p key="gray-hint" id="gray-hint" className="panel-note" role="status" hidden />
       );
       const control = slider([key], label, min, max, step);
       if (key === 'angle') createView($('straighten-adjustments')).render(control);
@@ -660,6 +709,7 @@ export function createDevelop({
     }
   }
   async function select(next: Photo | null | undefined) {
+    setGrayMode('off');
     clearRegion();
     clearTimeout(refineTimer);
     refiningGesture = false;
@@ -911,7 +961,8 @@ export function createDevelop({
   $('develop-before').onclick = () => {
     if (!settings) return;
     if (!before) tools.closeTool();
-    before = !before; buttons(); schedule();
+    setGrayMode('off');
+    before = !before; sync(); schedule();
   };
   $('develop-lens-profile').onchange = () => edit(s => { s.lens_profile = $('develop-lens-profile').checked; }, t('レンズプロファイル補正'));
   $('develop-lens-model').onchange = () => edit(s => { s.lens_model = $('develop-lens-model').value || null; }, t('レンズプロファイル補正'));
@@ -954,10 +1005,17 @@ export function createDevelop({
     if (key === 's') { event.preventDefault(); save(); }
     if (key === 'z' && !(event.target as Element).matches('input,textarea')) { event.preventDefault(); $(event.shiftKey ? 'develop-redo' : 'develop-undo').click(); }
   });
+  document.addEventListener('keydown', event => {
+    if (grayMode !== 'off' && event.key === 'Escape' && !document.querySelector('dialog[open]')) {
+      event.preventDefault(); event.stopImmediatePropagation(); setGrayMode('off');
+    }
+  }, true);
   window.addEventListener('beforeunload', event => { if (dirty() || pendingSync || saving || exporting) { event.preventDefault(); event.returnValue = ''; } });
   buttons();
   return {
     get active() { return active; },
+    get grayPicking() { return grayMode !== 'off'; },
+    sampleGray,
     get dirty() { return dirty() || Boolean(pendingSync); },
     get busy() { return loading || saving || exporting || leaving || Boolean(gesture); },
     select,
@@ -967,6 +1025,7 @@ export function createDevelop({
     pasteSettings,
     rotate(turns: number) { if (active && settings) edit(value => { rotatePhotoSettings(value, turns); }); },
     async activate(value: boolean, next: Photo | null) {
+      setGrayMode('off');
       active = value;
       $('develop-panel').hidden = !value;
       $('develop-history-panel').hidden = !value;

@@ -367,11 +367,24 @@ fn white_xyz(k: f32, tint: f32) -> [f32; 3] {
     let v = uv[1] + n[1] * tint / 3000.;
     [1.5 * u / v, 1., (2. - 0.5 * u - 5. * v) / v]
 }
-pub(crate) fn raster_white_balance(kelvin: f32, tint: f32, reference_kelvin: f32) -> Matrix {
-    let to_xyz = moxcms::ColorProfile::new_srgb()
+fn srgb_to_xyz() -> Matrix {
+    moxcms::ColorProfile::new_srgb()
         .colorant_matrix()
         .v
-        .map(|row| row.map(|v| v as f32));
+        .map(|row| row.map(|v| v as f32))
+}
+
+/// Invert the same chromatic adaptation used by the raster Kelvin/tint sliders.
+pub fn raster_gray_point(rgb: [f32; 3], reference: f32) -> Option<[f32; 2]> {
+    let xyz = mul(srgb_to_xyz(), rgb);
+    let illuminant = mul(adapt(D50, white_xyz(reference, 0.)), xyz);
+    let (k, t) = temperature_tint(illuminant);
+    let balance = [k.round().clamp(2000., 60000.), t.round().clamp(-150., 150.)];
+    let [r, g, b] = mul(raster_white_balance(balance[0], balance[1], reference), rgb);
+    (g > 0. && (r / g - 1.).abs().max((b / g - 1.).abs()) < 0.045).then_some(balance)
+}
+pub(crate) fn raster_white_balance(kelvin: f32, tint: f32, reference_kelvin: f32) -> Matrix {
+    let to_xyz = srgb_to_xyz();
     // Baked images use an explicit reference white, never an invented camera temperature.
     let reference_to_d50 = adapt(white_xyz(reference_kelvin, 0.), D50);
     let source_white = mul(reference_to_d50, white_xyz(kelvin, tint));

@@ -17,6 +17,7 @@ use std::{
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
+pub mod gray_point;
 pub mod prefetch;
 
 struct Resident {
@@ -206,8 +207,10 @@ pub async fn history_settings(
     .await
 }
 #[tauri::command]
-pub fn cancel_develop_preview(develop: State<'_, DevelopState>, gesture: Option<bool>) {
-    if gesture == Some(true) {
+pub fn cancel_develop_preview(develop: State<'_, DevelopState>, gesture: Option<bool>, reference_only: Option<bool>) {
+    if reference_only == Some(true) {
+        develop.reference_generation.fetch_add(1, Ordering::SeqCst);
+    } else if gesture == Some(true) {
         develop.cancel_pending();
     } else {
         develop.cancel();
