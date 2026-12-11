@@ -12,6 +12,18 @@ READMEと操作ガイドには、利用者がインストールや操作、デ�
 
 調整前後は同じRAW、露出、ホワイトバランスで比較します。色と階調は粒を0%にして、粒は標準の35%に戻して原寸で確認できます。公開済みのルックを改版するときは旧IDの定義を残し、新しい値に別のバージョンIDを割り当てると、保存済みの写真の仕上がりを維持できます。
 
+## バーチャルフィルター
+
+ナイトミストとゴールドフレアは [Rustのバーチャルフィルターライブラリ](crates/virtual-filter/src/lib.rs) の光源検出と散乱処理を共有しています。ゴールドミスト No.1 の実写に合わせたRGB各成分の散乱量は [gold.rs](crates/virtual-filter/src/gold.rs) で調整します。線形sRGB画像から `VirtualFilter::GoldFlare.prepare` などで散乱を一度計算し、適用強度だけを変えるときは同じ結果に `at_strength` を使います。
+
+JPEGまたはPNGに強度50%で適用するには、リポジトリのルートで次のコマンドを実行します。
+
+```sh
+cargo run --release --locked --manifest-path crates/virtual-filter/Cargo.toml -- input.jpg output.png --strength 50
+```
+
+ゴールドフレアは `--filter gold-flare` で選びます。省略時はナイトミストです。どちらも `--strength` は0〜100%で、0%が元画像です。
+
 ## ビルドと起動
 Rust stable、Node.js 22.12以上と対象OSのビルド環境が必要です。デスクトップはTauri 2＋React＋TypeScript＋Viteです。ライブラリの未編集プレビューはmacOSでSwiftとImageIO/Core Imageを使用します。macOSとWindows x64の現像はrtengineとRustの組み合わせで、RAWには同じコミットとパッチで固定したrtengineを使います。Linuxと`--no-default-features`では従来のRAW現像を使います。rawlerは埋め込みプレビューやメタデータの読み込みにも必要なため残しています。HEIF/AVIFは全OSでlibheifを使います。
 
