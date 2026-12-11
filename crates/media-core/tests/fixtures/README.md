@@ -1,5 +1,6 @@
 # Fixture provenance
 
+- `gradient.heic` is an original 64×48 RGB gradient (4x, 5y, 80), encoded with libheif and a 32×24 embedded HEVC thumbnail stored as its final item.
 - `alpha.avif`: original 64×32 RGBA test pattern created for this project (red 240, green 30, blue 60; alpha 0/128/255 in vertical regions). Encoded with libheif 1.23.5: `heif-enc -A -L source.png -o alpha.avif`.
 - `layers.psd`, `layers-psd.png`: `test/read/layers/src.psd`, `canvas.png` from https://github.com/Agamnentzar/ag-psd/tree/387049670cb89b88fb8fe1b7c01aeacf98dd2e3b .
 - `layers.psb`, `layers-psb.png`: `test/read/psb/src.psb`, `canvas.png` from the same pinned revision.

@@ -3,6 +3,24 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use std::{fs, path::Path, time::Instant};
 
 #[test]
+fn heic_with_incomplete_thumbnail_uses_the_primary_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = include_bytes!("fixtures/gradient.heic");
+    let source = dir.path().join("作品.jpeg");
+    let output = dir.path().join("preview.png");
+    fs::write(&source, bytes).unwrap();
+    render(&source, &output, 384).unwrap();
+    assert_eq!(image::image_dimensions(&output).unwrap(), (32, 24));
+    fs::remove_file(&output).unwrap();
+    // The final item in this fixture is its embedded thumbnail.
+    fs::write(&source, &bytes[..bytes.len() - 1]).unwrap();
+    render(&source, &output, 384).unwrap();
+    let decoded = advanced_explorer_media::develop_input::decode(&source).unwrap();
+    assert_eq!(image::image_dimensions(&output).unwrap(), (64, 48));
+    assert_eq!(image::open(output).unwrap().to_rgba8(), decoded.image.into_rgba8());
+}
+
+#[test]
 fn removed_asset_formats_are_rejected_without_writing_output() {
     let dir = tempfile::tempdir().unwrap();
     for ext in ["pdf", "svg", "gif", "bmp", "webp", "hdr", "exr"] {

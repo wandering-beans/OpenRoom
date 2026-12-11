@@ -17,11 +17,7 @@ pub fn read(path: &Path) -> Result<PhotoMetadata> {
         std::fs::metadata(path)?.len() <= 1024 * 1024 * 1024,
         "Metadata input exceeds 1 GiB"
     );
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = crate::source_format(path)?;
     let (exif, make, model) = match ext.as_str() {
         ext if crate::RAW_EXTENSIONS.contains(&ext) => {
             let source = rawler::rawsource::RawSource::new_preview(path)?;

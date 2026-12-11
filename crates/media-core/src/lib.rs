@@ -20,6 +20,36 @@ pub fn is_raw(source: &Path) -> bool {
         .is_some_and(|ext| RAW_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
+/// Pick a decoder by content for rendered photos. Camera RAW keeps its own TIFF/ISO-BMFF routing.
+pub fn source_format(path: &Path) -> Result<String> {
+    use std::io::{ErrorKind, Read};
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(
+        extension.as_str(),
+        "jpg" | "jpeg" | "png" | "heic" | "heif" | "hif" | "avif" | "tif" | "tiff"
+    ) {
+        return Ok(extension);
+    }
+    let mut header = [0; 12];
+    match std::fs::File::open(path)?.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(extension),
+        Err(error) => return Err(error.into()),
+    }
+    let format = match image::guess_format(&header) {
+        Ok(image::ImageFormat::Jpeg) => "jpeg",
+        Ok(image::ImageFormat::Png) => "png",
+        Ok(image::ImageFormat::Tiff) => "tiff",
+        Ok(image::ImageFormat::Avif) => "avif",
+        // libheif reports generic HEIF brands (mif1/mif2) as MayBe.
+        _ if matches!(libheif_rs::check_file_type(&header),
+            libheif_rs::FileTypeResult::Supported | libheif_rs::FileTypeResult::MayBe
+        ) => "heif",
+        _ => return Ok(extension),
+    };
+    Ok(format.into())
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RenderInfo {
     pub width: usize,
@@ -35,17 +65,13 @@ pub fn render(source: &Path, destination: &Path, bound: u32) -> Result<RenderInf
         std::fs::metadata(source)?.len() <= 1024 * 1024 * 1024,
         "Media exceeds 1 GiB decoding limit"
     );
-    let ext = source
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = source_format(source)?;
     let (image, kind) = match ext.as_str() {
         ext if RAW_EXTENSIONS.contains(&ext) => raw(source, bound, true)?,
         "heic" | "heif" | "hif" | "avif" => {
             (heif(source, bound, None)?, "heif-avif-primary-or-thumbnail")
         }
-        "tif" | "tiff" => (raster(source)?, "raster-first-image"),
+        "jpg" | "jpeg" | "png" | "tif" | "tiff" => (raster(source)?, "raster-first-image"),
         "psd" | "psb" => (photoshop(source)?, "photoshop-saved-composite"),
         _ => anyhow::bail!("Unsupported media format: {ext}"),
     };
@@ -327,24 +353,29 @@ fn heif(path: &Path, bound: u32, max_edge: Option<u32>) -> Result<DynamicImage> 
         (primary.width() as u64) * (primary.height() as u64) <= 150_000_000,
         "HEIF exceeds 150 megapixels"
     );
-    let mut ids = vec![0; primary.number_of_thumbnails()];
-    primary.thumbnail_ids(&mut ids);
+    if let Some(limit) = max_edge {
+        ensure!(
+            primary.width().max(primary.height()) <= limit,
+            "Oversized cached thumbnail"
+        );
+    }
+    let color = ColorSpace::Rgb(RgbChroma::Rgba);
     let thumbnail = if bound <= 384 {
+        let mut ids = vec![0; primary.number_of_thumbnails()];
+        primary.thumbnail_ids(&mut ids);
         ids.into_iter().find_map(|id| primary.thumbnail(id).ok())
     } else {
         None
     };
-    let handle = thumbnail.as_ref().unwrap_or(&primary);
-    if let Some(limit) = max_edge {
-        ensure!(
-            primary.width().max(primary.height()) <= limit
-                && handle.width().max(handle.height()) <= limit,
-            "Oversized cached thumbnail"
-        );
-    }
-    let decoded = lib
-        .decode(handle, ColorSpace::Rgb(RgbChroma::Rgba), None)
-        .context("HEIF/AVIF decoding failed; libheif requires HEVC/AV1 decoder plugins")?;
+    let decoded = thumbnail
+        .filter(|image| check_dimensions(image.width(), image.height()).is_ok()
+            && max_edge.is_none_or(|limit| image.width().max(image.height()) <= limit))
+        .and_then(|image| lib.decode(&image, color, None).ok());
+    // A missing or unreadable embedded thumbnail need not affect the primary image.
+    let decoded = match decoded {
+        Some(image) => image,
+        None => lib.decode(&primary, color, None).context("HEIF/AVIF decoding failed")?,
+    };
     let planes = decoded.planes();
     let plane = planes.interleaved.context("HEIF RGBA plane missing")?;
     let row = decoded.width() as usize * 4;

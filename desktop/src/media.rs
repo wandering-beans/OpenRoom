@@ -42,16 +42,15 @@ impl Renderer {
     pub fn library_pixels(
         &self, source: &Path, work_dir: &Path, cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<(image::RgbImage, Preview)> {
+        anyhow::ensure!(!cancelled(), "プレビュー生成を中止しました。");
+        let format = advanced_explorer_media::source_format(source)?;
         #[cfg(not(target_os = "macos"))]
-        if source.extension().and_then(|ext| ext.to_str()).is_some_and(|ext|
-            ["jpeg", "jpg", "png"].iter().any(|format| ext.eq_ignore_ascii_case(format))
-        ) {
-            anyhow::ensure!(!cancelled(), "プレビュー生成を中止しました。");
+        if matches!(format.as_str(), "jpeg" | "jpg" | "png") {
             let (pixels, info) = portable_pixels(source, 1600)?;
             return Ok((pixels.into_rgb8(), info));
         }
         let intermediate = work_dir.join("source.tif");
-        let info = self.render(source, &intermediate, 1600, cancelled)?;
+        let info = self.render_as(&format, source, &intermediate, 1600, cancelled)?;
         Ok((advanced_explorer_media::preview::read_srgb(&intermediate)?, info))
     }
     pub fn render(
@@ -62,21 +61,22 @@ impl Renderer {
         cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<Preview> {
         anyhow::ensure!(!cancelled(), "表示対象が変更されました。");
-        let ext = source
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let format = advanced_explorer_media::source_format(source)?;
+        self.render_as(&format, source, destination, bound, cancelled)
+    }
+    fn render_as(
+        &self, ext: &str, source: &Path, destination: &Path, bound: u32, cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<Preview> {
         anyhow::ensure!(
-            advanced_explorer::supported(&ext),
+            advanced_explorer::supported(ext),
             "写真ライブラリの対応形式ではありません。"
         );
         #[cfg(target_os = "macos")]
         if ext == "dng" {
             return self.native.render(source, destination, bound, cancelled);
         }
-        if advanced_explorer::RAW_EXTENSIONS.contains(&ext.as_str())
-            || ["heic", "heif", "hif", "tif", "tiff", "avif", "psd", "psb"].contains(&ext.as_str())
+        if advanced_explorer::RAW_EXTENSIONS.contains(&ext)
+            || ["heic", "heif", "hif", "tif", "tiff", "avif", "psd", "psb"].contains(&ext)
         {
             #[cfg(test)]
             if std::env::var_os("AE_TEST_EXECUTABLE").is_none() {
@@ -117,8 +117,8 @@ pub(super) fn confirmed_bad_input(source: &Path) -> bool {
     if !metadata.is_file() { return false; }
     if metadata.len() == 0 { return true; }
     let limit = 64 * 1024 * 1024;
-    if metadata.len() > limit || !matches!(ImageFormat::from_path(source),
-        Ok(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Tiff)) {
+    if metadata.len() > limit || !matches!(advanced_explorer_media::source_format(source).as_deref(),
+        Ok("png" | "jpg" | "jpeg" | "tif" | "tiff")) {
         return false;
     }
     let mut bytes = Vec::new();
@@ -272,6 +272,35 @@ pub fn read_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renamed_photos_use_their_contents_in_library_develop_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let renderer = Renderer::new(dir.path()).unwrap();
+        let pixels = image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([x as u8, y as u8, 80]));
+        let heic = include_bytes!("../../crates/media-core/tests/fixtures/gradient.heic").as_slice();
+        let jpeg = advanced_explorer_media::preview::encode(&pixels, false, false).unwrap();
+        for (name, bytes) in [("作品.jpeg", heic), ("写真.HEIC", jpeg.as_slice())] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let work = tempfile::tempdir_in(dir.path()).unwrap();
+            let (image, info) = renderer.library_pixels(&path, work.path(), &|| false)
+                .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+            assert_eq!((info.width, info.height), (64, 48));
+            let reference = advanced_explorer_media::develop_input::decode(&path).unwrap();
+            assert_eq!(image.dimensions(), (64, 48));
+            assert_eq!((reference.image.width(), reference.image.height()), (64, 48));
+            if bytes == jpeg.as_slice() {
+                let expected = reference.image.into_rgb8();
+                let actual = image.get_pixel(32, 24);
+                let expected = expected.get_pixel(32, 24);
+                assert!(actual.0.iter().zip(expected.0).all(|(a, b)| a.abs_diff(b) <= 3));
+            }
+            assert!(advanced_explorer_media::metadata::read(&path).is_ok());
+            assert!(!confirmed_bad_input(&path));
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
     #[cfg(target_os = "windows")]
     #[test]
     fn worker_drains_large_pipes_and_cancels_on_windows() {

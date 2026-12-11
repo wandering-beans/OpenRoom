@@ -1137,32 +1137,6 @@ impl Store {
             .as_ref()
             .and_then(|record| record.data.as_deref())
             .and_then(|data| serde_json::from_str::<Images>(data).ok());
-        let mut camera_fallback = stored.is_some()
-            && previous.as_ref().is_some_and(|images| images.camera_fallback);
-        let mut raw_developed = raw && !camera_fallback;
-        let render_version = if stored.is_some() {
-            serde_json::from_str::<Images>(old.as_ref().unwrap().data.as_ref().unwrap())?
-                .render_version
-        } else if raw {
-            format!("{}-raw-library-v1", advanced_explorer_develop::RAW_RENDER_VERSION)
-        } else {
-            advanced_explorer_develop::RENDER_VERSION.into()
-        };
-        let jpeg_fallback = previous.as_ref().is_some_and(|images| images.jpeg_fallback);
-        let avif = !jpeg_fallback
-            && stored
-                .as_ref()
-                .map_or(self.avif.load(Ordering::SeqCst), |preview| {
-                    Path::new(&preview.path)
-                        .extension()
-                        .is_some_and(|extension| extension == "avif")
-                });
-        let extension = if avif { "avif" } else { "jpg" };
-        let reuse_large = stored.as_ref().is_some_and(|preview| {
-            Path::new(&preview.path)
-                .extension()
-                .is_some_and(|value| value == extension)
-        });
         ensure!(!cancelled(), "プレビュー生成を中止しました。");
         let required = usage.reserved + IMPORT_RESERVE;
         // Concurrent import workers own their directories; only tidy shared render outputs
@@ -1180,6 +1154,40 @@ impl Store {
         let mut written = Vec::new();
         let mut invalid_source = false;
         let result = (|| -> Result<()> {
+            // A cached image can have the expected length and still fail to decode.
+            let (stored, stored_pixels) = match stored {
+                Some(preview) => match read_stored_pixels(&state.renderer, &preview, temporary.path(), cancelled) {
+                    Ok(pixels) => Some((preview, pixels)),
+                    Err(_) if !cancelled() && catalog.source_path(id).is_ok() => None,
+                    Err(error) => return Err(error),
+                },
+                None => None,
+            }.unzip();
+            let mut camera_fallback = stored.is_some()
+                && previous.as_ref().is_some_and(|images| images.camera_fallback);
+            let mut raw_developed = raw && !camera_fallback;
+            let render_version = if stored.is_some() {
+                previous.as_ref().unwrap().render_version.clone()
+            } else if raw {
+                format!("{}-raw-library-v1", advanced_explorer_develop::RAW_RENDER_VERSION)
+            } else {
+                advanced_explorer_develop::RENDER_VERSION.into()
+            };
+            let jpeg_fallback = previous.as_ref().is_some_and(|images| images.jpeg_fallback);
+            let avif = !jpeg_fallback
+                && stored
+                    .as_ref()
+                    .map_or(self.avif.load(Ordering::SeqCst), |preview| {
+                        Path::new(&preview.path)
+                            .extension()
+                            .is_some_and(|extension| extension == "avif")
+                    });
+            let extension = if avif { "avif" } else { "jpg" };
+            let reuse_large = stored.as_ref().is_some_and(|preview| {
+                Path::new(&preview.path)
+                    .extension()
+                    .is_some_and(|value| value == extension)
+            });
             let request = if stored.is_none() {
                 Some(crate::prepare_render(
                     state.db.clone(),
@@ -1208,26 +1216,9 @@ impl Store {
                 })
             };
             let mut camera_saturation = None;
-            let (pixels, info) = if let Some(stored) = &stored {
+            let (pixels, info) = if let Some(pixels) = stored_pixels {
                 camera_saturation = previous.as_ref().and_then(|images| images.camera_saturation);
-                let path = Path::new(&stored.path);
-                let rgb = if path.extension().is_some_and(|ext| ext == "jpg") {
-                    // Our JPEG is already oriented and encoded in sRGB.
-                    use image::ImageDecoder;
-                    let decoder = image::codecs::jpeg::JpegDecoder::new(std::io::BufReader::new(
-                        std::fs::File::open(path)?,
-                    ))?;
-                    ensure!(
-                        decoder.dimensions() == (stored.render_width as u32, stored.render_height as u32),
-                        "Invalid stored JPEG dimensions"
-                    );
-                    image::DynamicImage::from_decoder(decoder)?.into_rgb8()
-                } else {
-                    let intermediate = temporary.path().join("stored.tif");
-                    state.renderer.render(path, &intermediate, 1600, cancelled)?;
-                    advanced_explorer_media::preview::read_srgb(&intermediate)?
-                };
-                (rgb, stored.clone())
+                (pixels, stored.as_ref().unwrap().clone())
             } else if json.is_some() || raw {
                 let settings = json
                     .as_deref()
@@ -1471,8 +1462,30 @@ pub fn prepare(
     prepare_batch(state, root, false, None, progress)
 }
 
+fn read_stored_pixels(
+    renderer: &crate::media::Renderer, stored: &Preview, work_dir: &Path, cancelled: &dyn Fn() -> bool,
+) -> Result<image::RgbImage> {
+    let path = Path::new(&stored.path);
+    if path.extension().is_some_and(|ext| ext == "jpg") {
+        // Our JPEG is already oriented and encoded in sRGB.
+        use image::ImageDecoder;
+        let decoder = image::codecs::jpeg::JpegDecoder::new(std::io::BufReader::new(
+            std::fs::File::open(path)?,
+        ))?;
+        ensure!(
+            decoder.dimensions() == (stored.render_width as u32, stored.render_height as u32),
+            "Invalid stored JPEG dimensions"
+        );
+        Ok(image::DynamicImage::from_decoder(decoder)?.into_rgb8())
+    } else {
+        let intermediate = work_dir.join("stored.tif");
+        renderer.render(path, &intermediate, 1600, cancelled)?;
+        advanced_explorer_media::preview::read_srgb(&intermediate)
+    }
+}
+
 fn failure_decoder(state: &AppState) -> String {
-    format!("invalid-image/{}/{}/{}", env!("CARGO_PKG_VERSION"), state.renderer.cache_key(), advanced_explorer_develop::RENDER_VERSION)
+    format!("invalid-image/v2/{}/{}/{}", env!("CARGO_PKG_VERSION"), state.renderer.cache_key(), advanced_explorer_develop::RENDER_VERSION)
 }
 
 pub fn prepare_pending(
@@ -1760,6 +1773,45 @@ mod tests {
             assert!(catalog.library_preview(id).unwrap().is_none());
             crate::preview_inner(&state, id, true, Some(1600), None).await.unwrap();
         });
+    }
+
+    #[test]
+    fn startup_retries_heic_previously_marked_as_an_invalid_jpeg() {
+        let (_dir, state, root) = fixture();
+        let mut catalog = Catalog::open(&state.db).unwrap();
+        prepare_pending(&state, |_| {}).unwrap();
+        let path = root.join("作品.jpeg");
+        std::fs::write(&path, include_bytes!("../../crates/media-core/tests/fixtures/gradient.heic")).unwrap();
+        catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        let id = catalog.page(&advanced_explorer::Query {text: "作品.jpeg".into(), ..Default::default()}, 1, None)
+            .unwrap().items[0].id;
+        let old_error = format!("invalid-image/{}/{}/{}\nIllegal start bytes:0",
+            env!("CARGO_PKG_VERSION"), state.renderer.cache_key(), advanced_explorer_develop::RENDER_VERSION);
+        catalog.save_library_preview(id, &catalog.preview_stamp(id).unwrap(), None, Some(&old_error)).unwrap();
+        let report = prepare_pending(&state, |_| {}).unwrap();
+        assert_eq!((report.total, report.generated, report.failed), (1, 1, 0));
+        assert!(state.library.lookup(&catalog, id, 384).unwrap().is_some());
+        assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_some());
+        assert_eq!(prepare_pending(&state, |_| {}).unwrap().total, 0);
+    }
+
+    #[test]
+    fn missing_thumbnail_recovers_from_undecodable_large_jpeg() {
+        let (_dir, state, _root) = fixture();
+        state.library.set_avif_supported(false);
+        let catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        state.library.generate_explicit(&state, id).unwrap();
+        let large = state.library.lookup(&catalog, id, 1600).unwrap().unwrap();
+        let original = std::fs::read(&large.path).unwrap();
+        let small = state.library.lookup(&catalog, id, 384).unwrap().unwrap();
+        std::fs::write(&large.path, vec![0; original.len()]).unwrap();
+        state.library.invalidate(&catalog, id, 384).unwrap();
+        assert!(state.library.generate_explicit(&state, id).unwrap());
+        assert!(image::open(large.path).unwrap().to_rgb8()
+            == image::load_from_memory(&original).unwrap().to_rgb8());
+        assert!(image::open(small.path).is_ok());
+        assert!(!state.library.generate_explicit(&state, id).unwrap());
     }
 
     #[test]

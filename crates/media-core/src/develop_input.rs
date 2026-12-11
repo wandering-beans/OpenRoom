@@ -64,11 +64,7 @@ pub fn decode(path: &Path) -> Result<DecodedPhoto> {
         std::fs::metadata(path)?.len() <= 1024 * 1024 * 1024,
         "Photo exceeds 1 GiB"
     );
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let extension = crate::source_format(path)?;
     let photo = match extension.as_str() {
         ext if crate::RAW_EXTENSIONS.contains(&ext) => return decode_raw(path),
         "heic" | "heif" | "hif" | "avif" => decode_heif(path)?,

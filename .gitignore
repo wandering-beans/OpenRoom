@@ -80,6 +80,7 @@ fixtures/
 !/crates/media-core/tests/fixtures/README.md
 !/crates/media-core/tests/fixtures/LICENSE-ag-psd
 !/crates/media-core/tests/fixtures/alpha.avif
+!/crates/media-core/tests/fixtures/gradient.heic
 !/crates/media-core/tests/fixtures/layers.psd
 !/crates/media-core/tests/fixtures/layers.psb
 !/crates/media-core/tests/fixtures/layers-psd.png
