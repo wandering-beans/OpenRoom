@@ -122,8 +122,8 @@ interface Controls {
   'mcp-rotate': HTMLButtonElement;
   'mcp-settings': HTMLFieldSetElement;
   'mcp-show-token': HTMLButtonElement;
-  'mcp-token': HTMLInputElement;
-  'mcp-url': HTMLInputElement;
+  'mcp-token': HTMLElement;
+  'mcp-url': HTMLElement;
   'metadata-index': HTMLButtonElement;
   'metadata-index-cancel': HTMLButtonElement;
   'module-develop': HTMLButtonElement;

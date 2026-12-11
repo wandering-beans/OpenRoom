@@ -5,6 +5,73 @@ const path = require('node:path');
 const assert = require('node:assert/strict');
 const { chromium, webkit } = require(require.resolve('playwright', { paths: [path.resolve(__dirname, '../desktop')] }));
 
+async function checkMcpSettings(page) {
+  const toggle = page.getByRole('switch', {name:'MCPサーバーを有効にする'});
+  const status = page.locator('#mcp-status');
+  const copyUrl = page.locator('#mcp-copy-url');
+  const copyToken = page.locator('#mcp-copy-token');
+  const details = page.locator('.mcp-details summary');
+  const port = page.locator('#mcp-port');
+  const savePort = page.locator('#mcp-apply');
+  const rotations = () => page.evaluate(() => calls.filter(call => call.command === 'mcp_rotate').length);
+  assert.equal(await status.textContent(), '停止中');
+  assert.equal(await port.isVisible(), false);
+  await page.evaluate(() => {
+    window.failMcpBind = true;
+    Object.defineProperty(navigator, 'clipboard', {configurable:true, value:{
+      writeText: async value => { window.copiedMcpText = value; }
+    }});
+  });
+  await copyUrl.click();
+  assert.equal(await page.evaluate(() => window.copiedMcpText), 'http://127.0.0.1:39127/mcp');
+  assert.equal(await status.textContent(), '停止中');
+  await toggle.check();
+  await page.getByRole('alert').filter({hasText:'MCPポートを使用できません'}).waitFor();
+  assert.equal(await toggle.isChecked(), true);
+  assert.equal(await status.textContent(), '停止中');
+  await page.evaluate(() => { window.failMcpBind = false; });
+  await page.getByRole('button', {name:'再試行', exact:true}).click();
+  await status.filter({hasText:'接続受付中'}).waitFor();
+  await copyToken.click();
+  await copyToken.filter({hasText:'コピーしました'}).waitFor();
+  assert.equal(await page.evaluate(() => window.copiedMcpText), 'test-only-ui-token');
+  assert.equal(await page.locator('#mcp-token').textContent(), '•••• •••• ••••');
+  assert.equal(await status.textContent(), '接続受付中');
+  await details.click();
+  await port.fill('65536');
+  assert.equal(await savePort.isDisabled(), true);
+  await port.fill('39228');
+  await toggle.uncheck();
+  await status.filter({hasText:'停止中'}).waitFor();
+  assert.deepEqual(await page.evaluate(() => calls.filter(call => call.command === 'mcp_configure').at(-1).args),
+    {enabled:false, port:39127}, 'switching must not apply an unsaved port');
+  await savePort.click();
+  assert.equal(await page.locator('#mcp-url').textContent(), 'http://127.0.0.1:39228/mcp');
+  await page.locator('#mcp-show-token').click();
+  assert.equal(await page.locator('#mcp-token').textContent(), 'test-only-ui-token');
+  await details.click();
+  await page.waitForFunction(() => !document.querySelector('#mcp-token').textContent.includes('test-only'));
+  await details.click();
+  await page.click('#mcp-rotate');
+  await page.locator('.mcp-confirm').getByRole('button', {name:'キャンセル'}).click();
+  assert.equal(await rotations(), 0);
+  await page.click('#mcp-rotate');
+  await page.locator('.mcp-confirm').getByRole('button', {name:'再発行する'}).click();
+  assert.equal(await rotations(), 1);
+  await port.fill('39127');
+  await savePort.click();
+  await details.click();
+  await toggle.focus();
+  await page.keyboard.press('Space');
+  await status.filter({hasText:'接続受付中'}).waitFor();
+  await page.click('#mcp-close');
+  await page.evaluate(() => window.listeners['open-preferences']({payload:null}));
+  await page.click('#preferences-ai');
+  assert.equal(await toggle.isChecked(), true);
+  assert.equal(await status.textContent(), '接続受付中');
+  if (process.env.AE_MCP_SCREENSHOT) await page.locator('#preferences-dialog').screenshot({path:process.env.AE_MCP_SCREENSHOT});
+}
+
 async function run() {
   const root = path.resolve(process.env.AE_UI_ROOT || path.resolve(__dirname, '../desktop/ui-dist'));
   await readFile(path.join(root, 'index.html'));
@@ -186,7 +253,10 @@ async function run() {
               localStorage.setItem('test-language', args.language); return;
             }
             if (command === 'mcp_ready' || command === 'mcp_status') return {...mcpStatus};
-            if (command === 'mcp_configure') return mcpStatus = {...mcpStatus, ...args, running:args.enabled, url:`http://127.0.0.1:${args.port}/mcp`};
+            if (command === 'mcp_configure') {
+              const error = args.enabled && window.failMcpBind ? 'MCPポートを使用できません' : null;
+              return mcpStatus = {...args, running:args.enabled && !error, url:`http://127.0.0.1:${args.port}/mcp`, error};
+            }
             if (command === 'mcp_token') return 'test-only-ui-token';
             if (command === 'mcp_rotate') return {...mcpStatus};
             if (command === 'mcp_claim') {
@@ -534,6 +604,12 @@ async function run() {
     }
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.locator('#full-image:not([hidden])').waitFor();
+    if (process.argv.includes('--mcp-settings')) {
+      await page.evaluate(() => window.listeners['open-preferences']({payload:null}));
+      await page.click('#preferences-ai');
+      await checkMcpSettings(page);
+      assert.deepEqual(failures, []); return;
+    }
     if (process.env.AE_DEVELOP_ENDPOINT) {
       if (process.env.AE_RESPONSE_BENCH) {
         await require('./benchmark-slider-response.cjs').measure(page);
@@ -2495,8 +2571,7 @@ async function run() {
     assert.equal(await page.locator('#preferences-open').count(), 0);
     await page.evaluate(() => window.listeners['open-preferences']({payload:null}));
     await page.click('#preferences-ai');
-    await page.check('#mcp-enabled'); await page.click('#mcp-apply');
-    await page.waitForFunction(() => document.querySelector('#mcp-status').textContent.includes('接続を受け付け'));
+    await checkMcpSettings(page);
     if (process.env.AE_UI_SCREENSHOT) await page.screenshot({path:process.env.AE_UI_SCREENSHOT.replace('.png','-mcp.png')});
     const blocked = await page.evaluate(() => dispatchMcp('set_view',{view:'grid'}));
     assert.ok(blocked.error, 'an open settings dialog blocks AI changes');
