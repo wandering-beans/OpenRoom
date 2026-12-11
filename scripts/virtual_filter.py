@@ -1,20 +1,25 @@
-"""Render the Night Mist prototype. Requires NumPy and Pillow.
+"""Compatibility entry points. Night Mist is implemented in crates/virtual-filter.
 
-    python3 scripts/virtual_filter.py unfiltered.jpg night-mist.png --strength 37.5 --point-sources
+    cargo run --release --manifest-path crates/virtual-filter/Cargo.toml -- input.jpg output.png
 """
 
-import argparse
-from io import BytesIO
+import ctypes
+import os
+import shutil
+import subprocess
+import sys
+from functools import cache
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageCms, ImageOps
 
 
 DEFAULT_STRENGTH = 50.0
 LUMA_WEIGHTS = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
 
 
+# Standalone prototype utilities retained for Python callers and PSF tests.
+# Both Night Mist entry points below run the Rust engine.
 def night_mist_psf(long_edge):
     """Approximate the extra scattering from a neutral mist filter.
 
@@ -113,146 +118,58 @@ def source_areas(lit):
     return sizes[labels].astype(np.float32)
 
 
-def glint_core(linear, bright):
-    """Estimate the retained core and inner halo of a bright reflection."""
-    # The narrow core fades within 1/600 of the long edge. The wing stays
-    # near 30% of the peak for the next few samples before tapering away.
-    spacing = max(linear.shape[:2]) / 600
-    radius = int(np.ceil(10 * spacing))
-    axis = np.arange(-radius, radius + 1, dtype=np.float32) / spacing
-    r = np.hypot(axis[:, None], axis)
-    core = 0.70 * np.exp(-5 * r**2)
-    wing = 0.30 * np.exp(-0.002 * r**2 - 0.5 * (np.maximum(r - 4, 0) / 2)**2)
-    profile = core + wing
+@cache
+def _native_artifacts():
+    root = Path(__file__).resolve().parents[1]
+    crate = root / "crates" / "virtual-filter"
+    release = Path(os.environ.get("CARGO_TARGET_DIR", root / "target")).resolve() / "release"
+    if sys.platform == "win32":
+        library, binary = "openroom_virtual_filter.dll", "openroom-virtual-filter.exe"
+    else:
+        extension = "dylib" if sys.platform == "darwin" else "so"
+        library, binary = f"libopenroom_virtual_filter.{extension}", "openroom-virtual-filter"
+    artifacts = (release / library, release / binary)
+    inputs = [crate / "Cargo.toml", crate / "Cargo.lock", *(crate / "src").rglob("*.rs")]
+    if (not all(path.is_file() for path in artifacts)
+            or min(p.stat().st_mtime_ns for p in artifacts) < max(p.stat().st_mtime_ns for p in inputs)):
+        cargo = shutil.which("cargo") or ("cargo" if os.name == "nt" else root / "scripts/cargo-local.sh")
+        subprocess.run([cargo, "build", "--release", "--locked", "--manifest-path",
+                        crate / "Cargo.toml", "--target-dir", release.parent], check=True)
+    return artifacts
 
-    # Average overlapping core estimates, favoring the nearest bright pixels.
-    # For one emitter this reduces to its RGB times the radial profile.
-    weights = profile**3
-    seed = bright**2
-    density = apply_psf(seed[:, :, None], weights, boundary="constant")[:, :, 0]
-    light = linear * (seed * bright)[:, :, None]
-    estimate = apply_psf(light, weights * profile, boundary="constant")
-    inverse_density = np.maximum(density, 0) / (density**2 + 1e-6)
-    return estimate * inverse_density[:, :, None]
+
+@cache
+def _native_filter():
+    library, _ = _native_artifacts()
+    function = ctypes.CDLL(str(library)).openroom_night_mist
+    function.argtypes = [np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
+                         ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float, ctypes.c_bool]
+    function.restype = ctypes.c_bool
+    return function
 
 
 def apply_night_mist(linear, strength=DEFAULT_STRENGTH, *, point_sources=False):
     if not 0 <= strength <= 100:
         raise ValueError("Strength must be between 0 and 100")
+    if linear.ndim != 3 or linear.shape[2] != 3 or not linear.size:
+        raise ValueError("Expected a non-empty linear RGB image")
     if strength == 0:
         return linear.copy()
-    long_edge = max(linear.shape[:2])
-    kernel = night_mist_psf(long_edge)
-    luma = linear @ LUMA_WEIGHTS
-    bright = np.clip((luma - 0.55) / 0.4, 0, 1)
-    if not bright.any():
-        return apply_psf(linear, kernel, strength)
-
-    area = source_areas(bright > 0)
-    # Equivalent disk radius determines the halo width of the emitting source.
-    # Interpolate adjacent Gaussian variances so widths do not jump at a bin edge.
-    widths = np.array([0.0025, 0.009, 0.025, 0.075], dtype=np.float32)
-    sigma = np.clip(0.45 * np.sqrt(area / np.pi) / long_edge, widths[0], widths[-1])
-    slot = np.searchsorted(widths, sigma, side="right").clip(1, len(widths) - 1)
-    low, high = widths[slot - 1], widths[slot]
-    mix = (sigma**2 - low**2) / (high**2 - low**2)
-
-    # A bright rim on a lit surface contains both the surface light and the
-    # reflection. Taking both away can turn a rising intensity ramp into a dip.
-    background = apply_psf(linear * (1 - bright[:, :, None]),
-                           scattering_psf(long_edge, [(0.018, 1.0)]))
-    # Allow nearby midtones covering a third of the kernel to set the baseline.
-    background_luma = np.clip(3 * (background @ LUMA_WEIGHTS), 0, 0.55)
-    excess_fraction = np.maximum(luma - background_luma, 0) / np.maximum(luma, 1e-6)
-    emitted = linear * np.minimum(bright, excess_fraction)[:, :, None]
-    scattered_fraction = 0.395 + 0.3 * (sigma - widths[0]) / (widths[-1] - widths[0])
-    scattered = emitted * scattered_fraction[:, :, None]
-    # Feather the core of resolved highlights over a few pixels. An isolated
-    # pinpoint keeps its sharp center even when the surrounding halo is visible.
-    core = emitted - scattered
-    feather = np.clip((sigma - widths[0]) / (widths[1] - widths[0]), 0, 1)
-    soft_core = core * (0.75 * feather[:, :, None])
-    result = apply_psf(linear - emitted, kernel) + (core - soft_core)
-    result += apply_psf(soft_core, scattering_psf(long_edge, [(0.003, 1.0)]))
-    if point_sources:
-        base = apply_psf(linear, kernel)
-        base_luma = base @ LUMA_WEIGHTS
-        prominence = np.maximum(luma - base_luma, 0)
-        missing = 16 * prominence * bright**2 / np.maximum(luma, 1e-6)
-        inferred = linear * missing[:, :, None]
-        halo = np.zeros_like(result)
-
-    for i, width in enumerate(widths):
-        weight = np.where(slot == i + 1, 1 - mix, 0) + np.where(slot == i, mix, 0)
-        if not np.any((weight > 0) & (bright > 0)):
-            continue
-        # A broad shoulder and a fainter tail share the same scattered light.
-        spread = scattering_psf(long_edge, [(1.15 * float(width), 0.65),
-                                            (1.9 * float(width), 0.35)])
-        result += apply_psf(scattered * weight[:, :, None], spread)
-        if point_sources:
-            halo += apply_psf(inferred * weight[:, :, None], spread, boundary="constant")
-
-    if point_sources:
-        # Compress only overlapping estimates, with a shared gain to retain hue.
-        halo_luma = halo @ LUMA_WEIGHTS
-        excess = np.maximum(halo_luma - 0.24, 0)
-        limited = np.minimum(halo_luma, 0.24) + excess / (1 + excess / 0.08)
-        gain = np.ones_like(halo_luma)
-        np.divide(limited, halo_luma, out=gain, where=excess > 0)
-        dark_surround = 1 - background_luma / 0.55
-        added_peak = halo.max(axis=2) * gain
-        headroom = np.maximum(1 - result.max(axis=2), 0)
-        # Ease only the estimated light into display white, with one gain for RGB.
-        room_gain = headroom / np.maximum(np.hypot(added_peak, headroom), 1e-6)
-        gain *= 1 - dark_surround * (1 - room_gain)
-        result += halo * gain[:, :, None]
-        # A recorded near-white patch can underestimate the incident light.
-        # Restore its direct component only where the neighborhood is bright too.
-        support = np.clip((base_luma - 0.78) / 0.18, 0, 1)
-        confidence = feather * bright * support**2 * (3 - 2 * support)
-        core_target = 0.8 * linear + 0.2 * base
-        recovered = confidence[:, :, None] * np.maximum(core_target - result, 0)
-        # Feather the entire correction so its mask cannot trace the bright rim.
-        result += apply_psf(recovered, scattering_psf(long_edge, [(0.005, 1.0)]))
-        # Feather the core and halo together at strong reflections on dark surfaces.
-        rim_weight = (1 - 0.1 * bright) * dark_surround * np.clip(halo_luma / 0.24, 0, 1)
-        diffused = apply_psf(result, scattering_psf(long_edge, [(0.0027, 1.0)]))
-        result += rim_weight[:, :, None] * (diffused - result)
-        retained = glint_core(linear, bright)
-        core_luma = retained @ LUMA_WEIGHTS
-        deficit = np.maximum(core_luma - result @ LUMA_WEIGHTS, 0)
-        result += retained * (dark_surround * deficit / np.maximum(core_luma, 1e-6))[:, :, None]
-    return linear + (strength / 100) * (result - linear)
+    result = np.array(linear, dtype=np.float32, order="C", copy=True)
+    h, w = result.shape[:2]
+    if not _native_filter()(result, w, h, strength, point_sources):
+        raise RuntimeError("Rust Night Mist processing failed")
+    return result
 
 
-def render_night_mist(source, output, strength=DEFAULT_STRENGTH, *, point_sources=False):
-    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
-    with Image.open(source) as photo:
-        photo = ImageOps.exif_transpose(photo)
-        if photo.info.get("icc_profile"):
-            embedded = ImageCms.ImageCmsProfile(BytesIO(photo.info["icc_profile"]))
-            photo = ImageCms.profileToProfile(photo, embedded, profile, outputMode="RGB")
-        encoded = np.asarray(photo.convert("RGB"), dtype=np.float32) / 255
-    linear = np.where(encoded <= 0.04045, encoded / 12.92, ((encoded + 0.055) / 1.055) ** 2.4)
-    filtered = apply_night_mist(linear, strength, point_sources=point_sources)
-    positive = np.maximum(filtered, 0)
-    encoded = np.where(positive <= 0.0031308, 12.92 * positive, 1.055 * positive ** (1 / 2.4) - 0.055)
-    pixels = np.rint(encoded.clip(0, 1) * 255).astype(np.uint8)
-    Image.fromarray(pixels).save(output, format="PNG", icc_profile=profile.tobytes())
+def render_night_mist(source, output, strength=DEFAULT_STRENGTH, *, point_sources=True):
+    if not 0 <= strength <= 100:
+        raise ValueError("Strength must be between 0 and 100")
+    _, binary = _native_artifacts()
+    subprocess.run([binary, source, output, "--strength", str(strength),
+                    "--point-sources" if point_sources else "--no-point-sources"], check=True)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="Input photograph (JPEG or RGB PNG)")
-    parser.add_argument("output", type=Path, help="Output PNG")
-    parser.add_argument("--strength", type=float, default=DEFAULT_STRENGTH,
-                        help="Virtual filter strength, 0 to 100 percent (default: %(default)g)")
-    parser.add_argument("--point-sources", action="store_true",
-                        help="Estimate an extra halo from bright, locally prominent highlights")
-    args = parser.parse_args()
-    if not 0 <= args.strength <= 100:
-        parser.error("--strength must be between 0 and 100")
-    if args.source.resolve() == args.output.resolve():
-        parser.error("Use a separate path for the developed photo")
-    render_night_mist(args.source, args.output, args.strength, point_sources=args.point_sources)
+    _, binary = _native_artifacts()
+    sys.exit(subprocess.run([binary, *sys.argv[1:]]).returncode)
