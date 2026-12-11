@@ -162,15 +162,19 @@ fn portable_pixels(source: &Path, bound: u32) -> anyhow::Result<(image::DynamicI
     let mut image = image::DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     let (width, height) = (image.width(), image.height());
-    #[cfg(target_os = "windows")]
-    let accelerated = advanced_explorer_develop::library_thumbnail(&image, bound)
-        .map(image::DynamicImage::ImageRgba8);
-    #[cfg(not(target_os = "windows"))]
-    let accelerated = None;
-    let thumbnail = accelerated.unwrap_or_else(|| {
-        let _stage = advanced_explorer_develop::timing::start("portable-thumbnail-cpu");
-        image.thumbnail(bound, bound)
-    });
+    let thumbnail = if width.max(height) <= bound {
+        image
+    } else {
+        #[cfg(target_os = "windows")]
+        let accelerated = advanced_explorer_develop::library_thumbnail(&image, bound)
+            .map(image::DynamicImage::ImageRgba8);
+        #[cfg(not(target_os = "windows"))]
+        let accelerated = None;
+        accelerated.unwrap_or_else(|| {
+            let _stage = advanced_explorer_develop::timing::start("portable-thumbnail-cpu");
+            image.thumbnail(bound, bound)
+        })
+    };
     let info = Preview {
         path: String::new(),
         width: width as usize,
@@ -378,6 +382,9 @@ mod tests {
             let result = render_portable(&source, &destination, 384).unwrap();
             assert_eq!((result.width, result.height), (800, 400));
             assert_eq!((result.render_width, result.render_height), (384, 192));
+            let (full, info) = portable_pixels(&source, 1600).unwrap();
+            assert_eq!((full.width(), full.height()), (800, 400));
+            assert_eq!((info.render_width, info.render_height), (800, 400));
             assert_eq!(
                 image::ImageReader::open(&destination)
                     .unwrap()
