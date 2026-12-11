@@ -5,8 +5,7 @@ use moxcms::{ColorProfile, DataColorSpace, Layout};
 use openroom_virtual_filter::{LinearRgb, VirtualFilter};
 use rayon::prelude::*;
 use std::{
-    fs::File,
-    io::BufWriter,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -66,11 +65,12 @@ fn main() -> Result<()> {
         "Strength must be between 0 and 100"
     );
     let input = args.source.canonicalize()?;
+    let output = args.output.canonicalize().unwrap_or(args.output);
     ensure!(
-        args.output.canonicalize().ok().as_ref() != Some(&input),
+        output != input,
         "Use a separate path for the developed photo"
     );
-    let (w, h, mut bytes) = read_srgb(&args.source)?;
+    let (w, h, mut bytes) = read_srgb(&input)?;
     if args.strength > 0. {
         let decode: [f32; 256] = std::array::from_fn(|i| {
             let v = i as f32 / 255.;
@@ -106,10 +106,19 @@ fn main() -> Result<()> {
                 }
             });
     }
-    let mut writer = BufWriter::new(File::create(args.output)?);
-    let mut encoder = PngEncoder::new(&mut writer);
-    encoder.set_icc_profile(ColorProfile::new_srgb().encode()?)?;
-    encoder.write_image(&bytes, w, h, image::ExtendedColorType::Rgb8)?;
-    std::io::Write::flush(&mut writer)?;
+    // Publish a finished image without truncating an existing hard link or partial export.
+    let directory = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut pending = tempfile::NamedTempFile::new_in(directory)?;
+    {
+        let mut writer = BufWriter::new(pending.as_file_mut());
+        let mut encoder = PngEncoder::new(&mut writer);
+        encoder.set_icc_profile(ColorProfile::new_srgb().encode()?)?;
+        encoder.write_image(&bytes, w, h, image::ExtendedColorType::Rgb8)?;
+        writer.flush()?;
+    }
+    pending.persist(output)?;
     Ok(())
 }
