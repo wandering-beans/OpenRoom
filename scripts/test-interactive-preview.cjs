@@ -23,7 +23,10 @@ module.exports = async function testInteractivePreview(page) {
   const initialViewport = page.viewportSize();
   await page.setViewportSize({width: 3000, height: 2500});
   await page.click('#develop-before');
-  await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('-4096'));
+  await page.waitForFunction(() => {
+    const edge = calls.filter(c => c.command === 'develop_preview').at(-1)?.args.bound;
+    return edge > 1600 && edge < 4096 && edge % 128 === 0 && document.getElementById('full-image').src.endsWith('-' + edge);
+  });
   await page.setViewportSize(initialViewport);
   await page.click('#develop-before');
   await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('-1600'));
@@ -146,10 +149,13 @@ module.exports = async function testInteractivePreview(page) {
   });
   const fitEdit = await page.inputValue('#develop-exposure-value');
   await page.click('#develop-before');
-  await page.waitForFunction(value => calls.filter(c => c.command === 'develop_preview').at(-1)?.args.bound === 4096 &&
+  await page.waitForFunction(value => calls.filter(c => c.command === 'develop_preview').at(-1)?.args.bound > 1600 &&
     document.getElementById('full-image').src.endsWith(`develop-1-${value}-1600`), fitEdit);
   await page.evaluate(() => { window.holdFitUpgrade = null; window.releaseFitUpgrade(); });
-  await page.waitForFunction(value => document.getElementById('full-image').src.endsWith(`develop-1-${value}-4096`), fitEdit);
+  await page.waitForFunction(value => {
+    const edge = calls.filter(c => c.command === 'develop_preview').at(-1)?.args.bound;
+    return edge > 1600 && edge <= 4096 && document.getElementById('full-image').src.endsWith(`develop-1-${value}-${edge}`);
+  }, fitEdit);
   await page.setViewportSize(viewport);
   // A warmup finishing after leaving Develop must not change the library image or show an error.
   await page.click('#module-library');

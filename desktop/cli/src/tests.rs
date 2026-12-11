@@ -7,8 +7,13 @@ fn partial_and_cancelled_jobs_exit_nonzero_with_the_final_result() {
         job_exit(&json!({"status":"completed","result":{"errors":[]}})),
         0
     );
+    assert_eq!(
+        job_exit(&json!({"status":"completed","result":{"scan":{"errors":[]},"previews":{"failed":0}}})),
+        0
+    );
     for job in [
         json!({"status":"completed","result":{"errors":[{"id":1}]}}),
+        json!({"status":"completed","result":{"scan":{"errors":["unreadable folder"]},"previews":{"failed":0}}}),
         json!({"status":"completed","result":{"errors":[],"previews":{"failed":1}}}),
         json!({"status":"completed","result":{"previews":{"failed":0,"paused":true}}}),
         json!({"status":"failed","error":"missing source"}),
@@ -39,6 +44,12 @@ fn results_keep_image_bytes_and_never_overwrite_an_existing_file() {
     assert!(result_value(result, Some((&path, racing))).is_err());
     assert!(output_file(&path).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"new owner");
+    let png = directory.path().join("comparison.png");
+    let signature = b"\x89PNG\r\n\x1a\n";
+    let mut comparison = CallToolResult::structured(json!({"image":"after"}));
+    comparison.content.push(ContentBlock::image(STANDARD.encode(signature), "image/png"));
+    result_value(comparison, Some((&png, output_file(&png).unwrap()))).unwrap();
+    assert_eq!(std::fs::read(png).unwrap(), signature);
 }
 
 #[test]

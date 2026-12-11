@@ -931,14 +931,24 @@ pub fn render(
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RenderedImage> {
-    render_working(Cow::Borrowed(working), settings, cancelled, None)
+    render_working(Cow::Borrowed(working), settings, cancelled, None, 0)
 }
 
 fn render_working(
-    working: Cow<'_, WorkingImage>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync), view: Option<[u32; 4]>,
+    working: Cow<'_, WorkingImage>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync), view: Option<[u32; 4]>, _input_generation: u64,
 ) -> Result<RenderedImage> {
     let start = Instant::now();
+    // Only the unchanged pixels of an immutable resident stage have a stable identity.
+    #[cfg(all(target_os = "windows", feature = "direct3d"))]
+    let original = match &working {
+        Cow::Borrowed(base) => Some(base.pixels.as_ptr()),
+        Cow::Owned(_) => None,
+    };
     let (image, histogram, mask_crop) = process_with(true, working, settings, cancelled, |pixels, transform, settings, info| {
+        #[cfg(all(target_os = "windows", feature = "direct3d"))]
+        if matches!(&pixels, Cow::Borrowed(p) if Some(p.as_ptr()) == original) {
+            transform.input_generation = _input_generation;
+        }
         transform.preview_view = view;
         finish_preview(pixels, transform, settings, info, cancelled)
     })?;

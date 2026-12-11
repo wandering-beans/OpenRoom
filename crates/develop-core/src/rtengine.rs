@@ -50,6 +50,8 @@ fn camera_saturation(source: &Path) -> Result<(Option<f32>, Option<Rendered>)> {
 
 /// A resident worker is moving to another photo. No native input from the old path is reusable.
 pub fn release_raw_source() -> Result<()> {
+    #[cfg(all(target_os = "windows", feature = "direct3d"))]
+    crate::color::release_input();
     *CAMERA_SATURATION.lock().map_err(|_| anyhow::anyhow!("Camera color cache failed"))? = None;
     *SESSION.lock().map_err(|_| anyhow::anyhow!("rtengine session failed"))? = None;
     Ok(())
@@ -138,13 +140,15 @@ pub fn render_raw_display(
     let (mut base, matched) = prepare_raw_adjusted(source, 1600, &adjustments(settings, true, 1.), gain)?;
     let info = base.info.clone();
     finish_raw_stage(&mut base, matched);
-    let frame = crate::render_working(std::borrow::Cow::Owned(base), &remaining(settings, true), &|| false, None)?;
+    let frame = crate::render_working(std::borrow::Cow::Owned(base), &remaining(settings, true), &|| false, None, 0)?;
     Ok((frame, info))
 }
 
 /// Keep the adjusted linear stage for the active RAW. The first edit can build it
 /// directly, exactly as library rendering does, without first rendering a neutral frame.
 pub struct RawPreviewStage {
+    generation: u64,
+    output_region: Option<[u32; 4]>,
     key: (PathBuf, u64, std::time::SystemTime, u32),
     adjustments: Adjustments,
     base: WorkingImage,
@@ -165,10 +169,10 @@ impl RawPreviewStage {
         region: Option<[u32; 4]>, shared_draft: bool,
     ) -> Result<(crate::RenderedImage, BaseInfo)> {
         let start = std::time::Instant::now();
-        ensure!(matches!(bound, 0 | 384 | 1600 | 4096), "Invalid RAW preview size");
+        ensure!(matches!(bound, 0 | 384 | 1600..=4096), "Invalid RAW preview size");
         settings.validate()?;
         ensure!(!shared_draft || bound == 384, "Invalid interactive RAW preview size");
-        ensure!(region.is_none() || (bound == 0 && settings.can_render_region()), "Invalid RAW preview region");
+        ensure!(region.is_none() || (matches!(bound, 0 | 384) && settings.can_render_region()), "Invalid RAW preview region");
         let metadata = source.metadata()?;
         let key = (source.to_owned(), metadata.len(), metadata.modified()?, bound);
         // Native RAW detail scale is calculated from sensor dimensions inside the engine.
@@ -176,9 +180,10 @@ impl RawPreviewStage {
         // Requests use oriented source pixels. Spatial filters need neighboring pixels
         // inside the real crop, with the same edge clamping as a full render.
         let requested = region;
+        let draft_tile = requested.is_some() && bound == 384;
         let halo = u32::from(settings.texture != 0.) * crate::blur_halo(crate::TEXTURE_SIGMA)
             + u32::from(settings.clarity != 0.) * crate::blur_halo(crate::CLARITY_SIGMA);
-        let region = if let Some(rect) = requested.filter(|_| halo > 0) {
+        let region = if let Some(rect) = requested.filter(|_| halo > 0 && !draft_tile) {
             let dimensions = cached.as_ref().filter(|s| (s.key.0.as_path(), s.key.1, s.key.2) == (source, key.1, key.2))
                 .map(|s| (s.info.source_width, s.info.source_height));
             let (width, height) = match dimensions {
@@ -195,9 +200,16 @@ impl RawPreviewStage {
             let top = y.saturating_sub(halo).max(cy);
             Some([left, top, (x + w + halo).min(cx + cw) - left, (y + h + halo).min(cy + ch) - top])
         } else { requested };
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let new_generation = || NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // A slice of the same full projection also has stable pixels until the view moves.
+        if let Some(stage) = cached.as_mut() && stage.output_region != requested {
+            stage.output_region = requested;
+            stage.generation = new_generation();
+        }
         let matching = cached.as_ref().filter(|stage| stage.key == key && stage.adjustments == adjustments
             && stage.shared_draft == shared_draft && gain.is_none_or(|g| stage.info.camera_saturation == Some(g)));
-        let finish = |base: &WorkingImage, info: BaseInfo| -> Result<_> {
+        let finish = |base: &WorkingImage, info: BaseInfo, generation: u64| -> Result<_> {
             use std::borrow::Cow;
             let mut downstream = remaining(settings, true);
             let mut working = Cow::Borrowed(base);
@@ -207,7 +219,19 @@ impl RawPreviewStage {
                 validate_region(rect, crop)?;
                 view = Some([x - crop[0], y - crop[1], crop[2], crop[3]]);
                 downstream.crop = [0., 0., 1., 1.];
-                if halo > 0 {
+                if draft_tile {
+                    let mut skip = w.max(h).div_ceil(384);
+                    if base.pixels.dimensions() != (w.div_ceil(skip), h.div_ceil(skip)) {
+                        skip = skip.max(info.source_width.max(info.source_height).div_ceil(1600));
+                    }
+                    view = Some([(x - crop[0]) / skip, (y - crop[1]) / skip, crop[2].div_ceil(skip), crop[3].div_ceil(skip)]);
+                    if halo > 0 {
+                        let pixels = crate::detail(base.pixels.clone(), &downstream, 1. / skip as f32, &|| false)?;
+                        working = Cow::Owned(WorkingImage { pixels, info: base.info.clone() });
+                        downstream.texture = 0.;
+                        downstream.clarity = 0.;
+                    }
+                } else if halo > 0 {
                     let [left, top, _, _] = region.unwrap();
                     let detail = crate::detail(base.pixels.clone(), &downstream, 1., &|| false)?;
                     working = Cow::Owned(WorkingImage {
@@ -218,14 +242,14 @@ impl RawPreviewStage {
                     downstream.clarity = 0.;
                 }
             }
-            let mut frame = crate::render_working(working, &downstream, &|| false, view)?;
+            let mut frame = crate::render_working(working, &downstream, &|| false, view, generation)?;
             frame.info.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
             let info = if requested.is_some() { BaseInfo { width: frame.info.width, height: frame.info.height, ..info } } else { info };
             Ok((frame, info))
         };
         // A viewport followed by a full render is common at 100%. Keep the full linear
         // stage for the next frame when only downstream controls (tone, grading) changed.
-        if let Some([x, y, w, h]) = region
+        if !draft_tile && let Some([x, y, w, h]) = region
             && let Some(full) = matching.filter(|s| s.region.is_none())
         {
             let (width, height) = full.base.pixels.dimensions();
@@ -238,17 +262,17 @@ impl RawPreviewStage {
                 pixels: image::imageops::crop_imm(&full.base.pixels, x, y, w, h).to_image(),
                 info: BaseInfo { width: w, height: h, ..full.base.info.clone() },
             };
-            return finish(&base, info);
+            return finish(&base, info, full.generation);
         }
         if matching.is_none_or(|stage| stage.region != region) {
             *cached = None;
             let (mut base, matched) = prepare_raw_view(source, bound, &adjustments, gain, region, shared_draft)?;
             let info = base.info.clone();
             finish_raw_stage(&mut base, matched);
-            *cached = Some(Self { key, adjustments, base, info, region, shared_draft });
+            *cached = Some(Self { generation: new_generation(), output_region: requested, key, adjustments, base, info, region, shared_draft });
         }
         let stage = cached.as_ref().unwrap();
-        finish(&stage.base, stage.info.clone())
+        finish(&stage.base, stage.info.clone(), stage.generation)
     }
 }
 
@@ -303,7 +327,7 @@ fn prepare_raw_view(source: &Path, bound: u32, adjustments: &Adjustments, gain: 
         None => camera_saturation(&source)?,
     };
     let rendered = match reference.filter(|_| {
-        bound == 384 && !shared_draft && *adjustments == Adjustments::default() && can_reuse_raw(&source)
+        bound == 384 && region.is_none() && !shared_draft && *adjustments == Adjustments::default() && can_reuse_raw(&source)
     }) {
         Some(frame) => frame,
         None => native_view(&source, None, bound, adjustments, region, shared_draft)?,
@@ -500,7 +524,12 @@ mod tests {
         let h = (base.source_height / 3).max(1);
         for (x, y, lens_profile) in [(0, 0, false), (base.source_width - w, base.source_height - h, true)] {
             let settings = Settings { lens_profile, raw_temperature: Some(5500. + x as f32 / 10.), ..edited.clone() };
-            let (tile, _) = RawPreviewStage::render_view(&mut stage, &source, 0, &settings, base.camera_saturation, Some([x,y,w,h]), false).unwrap();
+            let rect = Some([x, y, w, h]);
+            let (draft, _) = RawPreviewStage::render_view(&mut stage, &source, 384, &settings, base.camera_saturation, rect, true).unwrap();
+            let skip = w.max(h).div_ceil(384);
+            let capped = skip.max(base.source_width.max(base.source_height).div_ceil(1600));
+            assert!([skip, capped].iter().any(|&n| draft.image.dimensions() == (w.div_ceil(n), h.div_ceil(n))));
+            let (tile, _) = RawPreviewStage::render_view(&mut stage, &source, 0, &settings, base.camera_saturation, rect, false).unwrap();
             let (full, _) = RawPreviewStage::render(&mut stage, &source, 0, &settings, base.camera_saturation).unwrap();
             assert!(tile.image == image::imageops::crop_imm(&full.image, x, y, w, h).to_image());
             assert_eq!(full.info.histogram, crate::histogram(&full.image));
@@ -514,6 +543,15 @@ mod tests {
             assert!(native_tile.image == cached_tile.image);
             assert_eq!(native_tile.info.histogram, cached_tile.info.histogram);
         }
+        // Sharpening needs surrounding pixels. A small drag at the sensor edge still
+        // uses a bounded projection, including the partial sample at its far edge.
+        let sharp = Settings { sharpen: 25., ..neutral.clone() };
+        let w = base.source_width.min(303);
+        let h = base.source_height.min(199);
+        let rect = [base.source_width - w, base.source_height - h, w, h];
+        let (draft, _) = RawPreviewStage::render_view(&mut stage, &source, 384, &sharp, base.camera_saturation, Some(rect), true).unwrap();
+        let skip = base.source_width.max(base.source_height).div_ceil(1600);
+        assert_eq!(draft.image.dimensions(), (w.div_ceil(skip), h.div_ceil(skip)));
         let cropped = Settings { crop: [0.23,0.17,0.31,0.28], crop_from_end: [true, true], vignette: -53., raw_temperature: Some(5000.), ..neutral.clone() };
         let [left,top,cw,ch] = crate::crop_rect(&cropped, base.source_width, base.source_height);
         for detail in [false,true] {
@@ -537,7 +575,7 @@ mod tests {
     #[ignore = "requires AE_PREVIEW_PHOTO pointing to a supported RAW"]
     fn cold_and_reused_raw_stages_match_the_edit_pipeline() {
         let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
-        for bound in [384, 1600, 4096, 0] {
+        for bound in [384, 1600, 1920, 4096, 0] {
             let mut stage = None;
             let mut settings = Settings { exposure: 0.5, lens_profile: false, ..Default::default() };
             let working = prepare_raw(&source, bound, None).unwrap();

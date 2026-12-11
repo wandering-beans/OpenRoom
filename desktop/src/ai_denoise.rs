@@ -46,6 +46,26 @@ pub struct DenoiseState {
 }
 
 impl DenoiseState {
+    pub(crate) fn separate_trial(&self) -> Self {
+        Self { worker: self.worker.clone(), trial: Default::default() }
+    }
+    pub(crate) fn comparison(&self, token: &str, after: bool) -> Result<Vec<u8>> {
+        let guard = self.trial.lock().unwrap();
+        let candidate = guard.as_ref().filter(|trial| trial.token == token)
+            .and_then(|trial| trial.candidate.as_ref()).context("Denoise trial not found")?;
+        Ok(std::fs::read(candidate.directory.path().join(if after { "after.png" } else { "before.png" }))?)
+    }
+    pub(crate) fn discard(&self, token: &str) -> bool {
+        let mut trial = self.trial.lock().unwrap();
+        if trial.as_ref().is_some_and(|trial| trial.token == token) { trial.take(); true } else { false }
+    }
+    pub(crate) fn discard_candidate(&self, id: i64, token: &str) -> Result<()> {
+        let mut trial = self.trial.lock().unwrap();
+        ensure!(trial.as_ref().is_some_and(|t| t.token == token && t.candidate.as_ref().is_some_and(|c| c.id == id)),
+            "No completed denoise trial for this photo");
+        trial.take();
+        Ok(())
+    }
     pub fn shutdown(&self) {
         self.trial.lock().unwrap().take();
     }
@@ -63,7 +83,7 @@ pub struct Metrics {
 pub struct Comparison {
     before: PathBuf,
     after: PathBuf,
-    metrics: Metrics,
+    pub(crate) metrics: Metrics,
 }
 
 fn current(state: &AppState, id: i64) -> Result<crate::RenderRequest> {
@@ -92,13 +112,15 @@ pub async fn preview_ai_denoise(
     strength: Option<u8>,
     settings: Settings,
 ) -> Reply<Comparison> {
-    let strength = strength.unwrap_or(100);
-    if strength > 100 || !SUPPORTED || token.len() != 36 {
-        return Err("Unsupported AI denoise request".into());
-    }
     let state = (*state).clone();
     let denoise = (*denoise).clone();
-    let cancelled = Arc::new(AtomicBool::new(false));
+    work(move || preview_trial(&state, &denoise, id, token, previous_token, strength.unwrap_or(100),
+        settings, Arc::new(AtomicBool::new(false)))).await
+}
+
+pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, token: String,
+    previous_token: Option<String>, strength: u8, settings: Settings, cancelled: Arc<AtomicBool>) -> Result<Comparison> {
+    ensure!(strength <= 100 && SUPPORTED && token.len() == 36, "Unsupported AI denoise request");
     let previous = {
         let mut trial = denoise.trial.lock().unwrap();
         let previous = trial.as_mut()
@@ -107,7 +129,7 @@ pub async fn preview_ai_denoise(
         *trial = Some(Trial { token: token.clone(), cancelled: cancelled.clone(), candidate: None });
         previous
     };
-    work(move || {
+    {
         let _worker = denoise.worker.lock().unwrap();
         let obsolete = || cancelled.load(Ordering::Acquire);
         ensure!(!obsolete(), "Cancelled");
@@ -162,18 +184,14 @@ pub async fn preview_ai_denoise(
             });
             Ok(comparison)
         })
-    })
-    .await
+    }
 }
 
 #[tauri::command]
 pub async fn discard_ai_denoise(denoise: State<'_, DenoiseState>, token: String) -> Reply<()> {
     let state = (*denoise).clone();
     work(move || {
-        let mut trial = state.trial.lock().unwrap();
-        if trial.as_ref().is_some_and(|trial| trial.token == token) {
-            trial.take();
-        }
+        state.discard(&token);
         Ok(())
     })
     .await
@@ -188,32 +206,33 @@ pub async fn accept_ai_denoise(
 ) -> Reply<i64> {
     let state = (*state).clone();
     let denoise = (*denoise).clone();
-    work(move || {
-        state.library.with_private_workspace(|| {
-            let mut guard = denoise.trial.lock().unwrap();
-            let candidate = guard
-                .as_ref()
-                .filter(|trial| trial.token == token)
-                .and_then(|trial| trial.candidate.as_ref())
-                .filter(|candidate| candidate.id == id)
-                .context("比較結果が見つかりません。もう一度実行してください。")?;
-            let request = current(&state, id)?;
-            ensure!(
-                request.image == candidate.key,
-                "プレビューの生成後に原本が変更されました。"
-            );
-            let catalog = Catalog::open(&state.db)?;
-            let copy = catalog.save_denoised_copy(
-                id,
-                &request.source,
-                &candidate.directory.path().join("result.dng"),
-                &ai_settings(candidate.settings.clone()).catalog_recipe()?,
-            )?;
-            guard.take();
-            Ok(copy)
-        })
+    work(move || accept_trial(&state, &denoise, id, &token)).await
+}
+
+pub(crate) fn accept_trial(state: &AppState, denoise: &DenoiseState, id: i64, token: &str) -> Result<i64> {
+    state.library.with_private_workspace(|| {
+        let mut guard = denoise.trial.lock().unwrap();
+        let candidate = guard
+            .as_ref()
+            .filter(|trial| trial.token == token)
+            .and_then(|trial| trial.candidate.as_ref())
+            .filter(|candidate| candidate.id == id)
+            .context("比較結果が見つかりません。もう一度実行してください。")?;
+        let request = current(&state, id)?;
+        ensure!(
+            request.image == candidate.key,
+            "プレビューの生成後に原本が変更されました。"
+        );
+        let catalog = Catalog::open(&state.db)?;
+        let copy = catalog.save_denoised_copy(
+            id,
+            &request.source,
+            &candidate.directory.path().join("result.dng"),
+            &ai_settings(candidate.settings.clone()).catalog_recipe()?,
+        )?;
+        guard.take();
+        Ok(copy)
     })
-    .await
 }
 
 #[cfg(ai_denoise)]

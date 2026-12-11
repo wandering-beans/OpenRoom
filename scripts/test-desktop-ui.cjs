@@ -72,6 +72,123 @@ async function checkMcpSettings(page) {
   if (process.env.AE_MCP_SCREENSHOT) await page.locator('#preferences-dialog').screenshot({path:process.env.AE_MCP_SCREENSHOT});
 }
 
+async function checkMcpSelectionAndView(page) {
+  const call = (name, args = {}) => page.evaluate(([name, args]) => window.dispatchMcp(name, args), [name, args]);
+  await page.locator('.film-tile.active-photo').click();
+  await page.keyboard.press('Control+a');
+  await page.waitForFunction(() => document.querySelector('#selection-count').textContent.includes('2000枚選択'));
+  const before = (await call('get_app_state')).value;
+  const updated = await call('update_photo_attributes', {ids:[1], rating:4});
+  assert.equal(updated.value.ui_updated, true);
+  const after = (await call('get_app_state')).value;
+  assert.equal(after.active_id, before.active_id);
+  assert.deepEqual(new Set(after.selected_ids), new Set(before.selected_ids));
+
+  await page.selectOption('#rating-filter', '0');
+  await page.waitForFunction(() => document.querySelector('#result-count').textContent === '1,999枚の写真');
+  await page.locator('.film-tile.active-photo').click();
+  await page.keyboard.press('Control+a');
+  await page.waitForFunction(() => document.querySelector('#selection-count').textContent.includes('1999枚選択'));
+  const filtered = (await call('get_app_state')).value;
+  const removed = filtered.active_id;
+  assert.equal((await call('update_photo_attributes', {ids:[removed], rating:4})).value.ui_updated, true);
+  const remaining = (await call('get_app_state')).value;
+  assert.deepEqual(new Set(remaining.selected_ids), new Set(filtered.selected_ids.filter(id => id !== removed)));
+  assert.ok(remaining.selected_ids.includes(remaining.active_id));
+
+  assert.equal((await call('set_view', {view:'develop'})).value.view, 'develop');
+  await page.evaluate(() => { window.failLibraryRefresh = true; });
+  const failed = await call('set_view', {view:'loupe'});
+  assert.match(failed.error, /Injected library refresh failure/);
+  assert.equal((await call('get_app_state')).value.view, 'develop');
+  await page.evaluate(() => { window.failLibraryRefresh = false; });
+  const retried = await call('set_view', {view:'loupe'});
+  assert.equal(retried.error, null);
+  assert.equal(retried.value.view, 'loupe');
+}
+
+async function checkMcpWorkspace(page) {
+  const call = (name, args = {}) => page.evaluate(([name, args]) => window.dispatchMcp(name, args), [name, args]);
+  const count = command => page.evaluate(command => calls.filter(c => c.command === command).length, command);
+  const decision = async (name, args, message, accept, expire = false) => {
+    const pending = call(name, args);
+    const dialog = page.locator('#discard-dialog[open]');
+    await dialog.waitFor();
+    assert.match(await dialog.innerText(), message);
+    assert.equal(await dialog.locator(':focus').getAttribute('value'), 'cancel');
+    if (expire) await page.evaluate(() => expiredMcp.add(latestMcpId));
+    await dialog.locator(accept ? '[value=discard]' : '[value=cancel]').click();
+    return pending;
+  };
+  const reset = await call('set_library_filter');
+  assert.equal(reset.error, null);
+  assert.ok((await call('preferences_action', {action:'enable'})).error);
+  assert.equal((await call('select_all_photos')).value.selected_ids.length, 2000);
+  const ids = Array.from({length:240}, (_, i) => 2000 - i);
+  assert.equal((await call('select_photos', {ids})).value.selected_ids.length, ids.length);
+  assert.equal((await call('set_view', {view:'compare'})).value.view, 'compare');
+  const link = await call('compare_action', {action:'link', enabled:false});
+  assert.equal(link.value.linked, false);
+  assert.equal((await call('compare_action', {action:'swap'})).value.reference_id, link.value.candidate_id);
+  await call('set_view', {view:'loupe'});
+  const filtered = await call('set_library_filter', {query:{rating:4, rating_mode:'eq', sort:'size', descending:true}});
+  assert.equal(filtered.value.query.rating, 4);
+  assert.equal(await page.locator('#sort').inputValue(), 'size');
+  assert.match((await call('set_library_filter', {query:{include_missing:true}})).error, /filter/);
+  const colorScans = await count('index_photo_colors');
+  const byColor = await call('set_library_filter', {query:{photo_color:[128, 64, 32]}});
+  assert.deepEqual(byColor.value.query.photo_color, [128, 64, 32]);
+  assert.ok(await count('index_photo_colors') > colorScans, 'A color filter must index photos in a fresh catalog');
+  for (const visible of [false, true]) {
+    assert.equal((await call('workspace_display', {panel:'left', visible})).error, null);
+    assert.equal(await page.locator('#sidebar').isVisible(), visible);
+  }
+  await call('select_photos', {ids:[2]});
+  await call('set_view', {view:'develop'});
+  assert.equal((await call('develop_action', {id:2, action:'builtin', preset:'mono'})).error, null);
+  assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'save_develop').at(-1).args.settings.monochrome), true);
+  assert.ok((await call('develop_action', {id:1, action:'undo'})).error);
+  assert.equal((await call('develop_action', {id:2, action:'undo'})).error, null);
+  await call('set_view', {view:'loupe'});
+  const trashBefore = await count('trash_photos');
+  const remove = {ids:[2], mode:'trash'};
+  const disconnected = call('request_photo_removal', remove);
+  await page.locator('#discard-dialog[open]').waitFor();
+  await page.evaluate(() => {
+    expiredMcp.add(latestMcpId);
+    window.listeners['mcp-request-closed']({payload:latestMcpId});
+  });
+  assert.ok((await disconnected).error);
+  assert.equal(await page.locator('#discard-dialog').isVisible(), false);
+  assert.ok((await decision('request_photo_removal', remove, /1枚の写真/, false)).error);
+  assert.match((await decision('request_photo_removal', remove, /1枚の写真/, true, true)).error, /expired/);
+  assert.equal(await count('trash_photos'), trashBefore);
+  const catalogBefore = await count('remove_from_catalog');
+  assert.ok((await decision('request_photo_removal', {root_id:1, mode:'catalog'}, /photo-library/, false)).error);
+  assert.equal(await count('remove_from_catalog'), catalogBefore);
+  assert.equal((await decision('request_photo_removal', remove, /ゴミ箱/, true)).value.removed, 1);
+  assert.equal(await count('trash_photos'), trashBefore + 1);
+  const catalogs = await count('choose_catalog'), restarts = await count('restart_catalog');
+  assert.ok((await decision('request_catalog_switch', {create:false}, /カタログ/, false)).error);
+  assert.equal(await count('choose_catalog'), catalogs);
+  assert.ok((await decision('request_catalog_switch', {create:false}, /カタログ/, true)).error);
+  assert.equal(await count('restart_catalog'), restarts);
+  await page.evaluate(() => { window.catalogChoice = '/catalogs/example.openroom'; });
+  const selected = await count('select_picked_catalog');
+  assert.ok((await decision('request_catalog_switch', {create:false}, /カタログ/, true, true)).error);
+  assert.equal(await count('select_picked_catalog'), selected);
+  assert.equal((await decision('request_catalog_switch', {create:false}, /カタログ/, true)).value.catalog, '/catalogs/example.openroom');
+  await page.waitForFunction(n => calls.filter(c => c.command === 'restart_catalog').length === n, restarts + 1);
+  const installs = await count('install_app_update');
+  await page.evaluate(() => { window.availableUpdate = {version:'1.2.3', notes:''}; });
+  assert.equal((await call('request_update')).value.update.version, '1.2.3');
+  assert.ok((await decision('request_update', {install:true}, /1\.2\.3/, false)).error);
+  assert.equal(await count('install_app_update'), installs);
+  assert.equal((await decision('request_update', {install:true}, /1\.2\.3/, true)).value.installation_requested, true);
+  await page.waitForFunction(n => calls.filter(c => c.command === 'restart_catalog').length === n, restarts + 2);
+  assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'install_app_update').at(-1).args), {expectedVersion:'1.2.3'});
+}
+
 async function run() {
   const root = path.resolve(process.env.AE_UI_ROOT || path.resolve(__dirname, '../desktop/ui-dist'));
   await readFile(path.join(root, 'index.html'));
@@ -152,7 +269,7 @@ async function run() {
       let mcpStatus = {enabled:false,running:false,port:39127,url:'http://127.0.0.1:39127/mcp',error:null};
       window.dispatchMcp = (name, arguments_ = {}) => new Promise(resolve => {
         const id = `test-ui-${++mcpSequence}`;
-        const request = {id, name, arguments:arguments_};
+        const request = {id, name, arguments:arguments_, remaining_ms:120000};
         mcpRequests.set(id, request); mcpReplies.set(id, resolve);
         window.latestMcpId = id;
         window.listeners['mcp-request']({payload:request});
@@ -340,6 +457,7 @@ async function run() {
               if (window.failCatalog) throw Error('Injected invalid catalog');
               return window.catalogChoice || null;
             }
+            if (command === 'select_picked_catalog') return args.path;
             if (command === 'restart_catalog') {
               if (window.failRestart) throw Error('Injected restart failure');
               return;
@@ -505,7 +623,7 @@ async function run() {
             }
             if (command === 'develop_preview') {
               if (window.failDevelopPreview) throw Error('Injected preview failure');
-              if (window.holdFitUpgrade && [4096,0].includes(args.bound)) await window.holdFitUpgrade;
+              if (window.holdFitUpgrade && (args.bound > 1600 || args.bound === 0)) await window.holdFitUpgrade;
               if (window.holdDevelopPreview) await new Promise(resolve => {
                 window.releaseDevelopPreview = () => { window.releaseDevelopPreview = null; resolve(); };
               });
@@ -516,7 +634,7 @@ async function run() {
               const inline_image = [384, 1600].includes(args.bound) ? window.__TAURI__.core.convertFileSrc(path) : undefined;
               if (held) window.originalLoadFinished = true;
               window.completedDevelopPreviews.push({id:args.id, bound:args.bound});
-              const fixtureBound = ({384: 384, 4096: 1843})[args.bound] ?? 720;
+              const fixtureBound = args.bound > 1600 ? Math.round(args.bound * 720 / 1600) : args.bound === 384 ? 384 : 720;
               const sourceBound = window.smallDevelopSource ? 720 : 6000;
               const source = previewSize(1, sourceBound);
               return {
@@ -608,6 +726,9 @@ async function run() {
       await page.evaluate(() => window.listeners['open-preferences']({payload:null}));
       await page.click('#preferences-ai');
       await checkMcpSettings(page);
+      await page.click('#mcp-close');
+      await checkMcpSelectionAndView(page);
+      await checkMcpWorkspace(page);
       assert.deepEqual(failures, []); return;
     }
     if (process.env.AE_DEVELOP_ENDPOINT) {
@@ -2299,12 +2420,18 @@ async function run() {
     await page.locator('#navigator-fit').evaluate(button => button.click());
     await page.click('#develop-before');
     await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-1600'));
-    // The 720px cropped result needs a larger source at Fit. Use the 4096 tier when it covers the viewport.
+    // The 720px cropped result needs a larger source at Fit. Request just enough sensor pixels to cover the viewport.
     await page.setViewportSize({width: 3000, height: 1350});
     const beforeFitFallback = await page.evaluate(() => calls.length);
     await page.click('#develop-before');
-    await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-4096'));
-    assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview').map(c => c.args.bound), beforeFitFallback), [1600, 4096]);
+    await page.waitForFunction(start => {
+      const upgrade = calls.slice(start).find(c => c.command === 'develop_preview' && c.args.bound > 1600);
+      return upgrade && document.querySelector('#full-image').src.endsWith('-' + upgrade.args.bound);
+    }, beforeFitFallback);
+    const fitBounds = await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview').map(c => c.args.bound), beforeFitFallback);
+    assert.equal(fitBounds.length, 2);
+    assert.equal(fitBounds[0], 1600);
+    assert.ok(fitBounds[1] <= 4096 && fitBounds[1] % 128 === 0);
     await page.setViewportSize({width: 3000, height: 2500});
     const beforeLargeFit = await page.evaluate(() => calls.length);
     await page.click('#develop-before');
@@ -2576,6 +2703,7 @@ async function run() {
     const blocked = await page.evaluate(() => dispatchMcp('set_view',{view:'grid'}));
     assert.ok(blocked.error, 'an open settings dialog blocks AI changes');
     await page.click('#mcp-close');
+    await checkMcpSelectionAndView(page);
     const selection = await page.evaluate(() => dispatchMcp('select_photos',{ids:[1001,1002]}));
     assert.equal(selection.error,null); assert.equal(selection.value.active_id,1001);
     assert.deepEqual(selection.value.selected_ids,[1001,1002]);

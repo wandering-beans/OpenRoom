@@ -35,6 +35,8 @@ struct Parameters {
 }
 const _: () = assert!(std::mem::size_of::<Parameters>() == 31 * 16);
 unsafe extern "C" {
+    #[cfg(all(target_os = "windows", feature = "rtengine"))]
+    fn openroom_d3d_release_input();
     #[cfg_attr(target_os = "macos", link_name = "openroom_metal_color")]
     #[cfg_attr(target_os = "windows", link_name = "openroom_d3d_color")]
     fn openroom_gpu_color(
@@ -53,8 +55,14 @@ unsafe extern "C" {
         #[cfg(any(target_os = "macos", target_os = "windows"))] preview_input: *const f32,
         #[cfg(any(target_os = "macos", target_os = "windows"))] rgba: *mut u8,
         #[cfg(any(target_os = "macos", target_os = "windows"))] histogram: *mut u32,
+        #[cfg(target_os = "windows")] input_generation: u64,
         #[cfg(target_os = "linux")] allow_test_cpu_device: bool,
     ) -> bool;
+}
+#[cfg(all(target_os = "windows", feature = "rtengine"))]
+pub(crate) fn release_input() {
+    // The bridge serializes release with any active dispatch.
+    unsafe { openroom_d3d_release_input() }
 }
 fn padded(v: [f32; 3]) -> [f32; 4] {
     [v[0], v[1], v[2], 0.]
@@ -274,6 +282,8 @@ impl ColorTransform {
                 rgba,
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 histogram,
+                #[cfg(target_os = "windows")]
+                self.input_generation,
                 #[cfg(target_os = "linux")]
                 allow_test_cpu_device,
             )
@@ -327,6 +337,29 @@ mod tests {
         let (packed, bins) = transform.gpu_preview(&input, &settings).unwrap();
         assert!(packed == reference);
         assert_eq!(bins, crate::histogram(&reference));
+        #[cfg(target_os = "windows")]
+        {
+            // The final tile is shorter than the first. Reuse it with new controls, then
+            // replace the source at the very same dimensions and verify every byte and bin.
+            let mut input = input;
+            for (generation, contrast) in [(u64::MAX, 7.), (u64::MAX, -13.), (u64::MAX - 1, -13.)] {
+                if generation != u64::MAX { input.put_pixel(2050, 1026, Rgba([0.; 4])); }
+                let edit = Settings { contrast, ..settings.clone() };
+                let mut transform = ColorTransform::new(&edit);
+                let expected = transform.gpu_preview(&input, &edit).unwrap();
+                transform.input_generation = generation;
+                assert!(transform.gpu_preview(&input, &edit).unwrap() == expected);
+            }
+            #[cfg(feature = "rtengine")]
+            {
+                release_input();
+                input.put_pixel(2050, 1026, Rgba([1.; 4]));
+                let mut transform = ColorTransform::new(&settings);
+                let expected = transform.gpu_preview(&input, &settings).unwrap();
+                transform.input_generation = u64::MAX - 1;
+                assert!(transform.gpu_preview(&input, &settings).unwrap() == expected);
+            }
+        }
         // A 4096-square original crosses Direct3D's 65535-group X limit by one group.
         let mut large = Rgba32FImage::from_pixel(4096, 4096, Rgba([0.2, 0.3, 0.4, 1.]));
         large.put_pixel(4095, 4095, Rgba([0.; 4]));

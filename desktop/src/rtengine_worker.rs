@@ -759,7 +759,7 @@ pub fn run(import: bool) -> Result<()> {
             if import && !request.prepare && transferred.is_none() && request.bound == 1600 && engine::is_native_raw(&request.source) {
                 return engine::render_raw_display(&request.source, &request.settings, request.camera_saturation).map(Some);
             }
-            if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 0 | 384 | 1600 | 4096)
+            if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 0 | 384 | 1600..=4096)
                 && engine::is_native_raw(&request.source) {
                 resident = None;
                 let stage = if request.shared_draft { &mut draft_stage } else { &mut raw_stage };
@@ -805,7 +805,7 @@ pub fn run(import: bool) -> Result<()> {
         let result = result.and_then(|rendered| {
             rendered.map(|(frame, base)| -> Result<_> {
                 let bytes = if let Some(path) = &request.display_file {
-                    ensure!(!import && !request.prepare && request.region.is_none() && matches!(request.bound, 0 | 4096)
+                    ensure!(!import && !request.prepare && request.region.is_none() && matches!(request.bound, 0 | 1601..=4096)
                         && base.raw.is_some(), "Invalid RAW display file request");
                     advanced_explorer_media::write_display_preview(path, &frame.image)?;
                     Vec::new()

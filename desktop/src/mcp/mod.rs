@@ -212,7 +212,7 @@ impl ServerHandler for Handler {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.into_owned();
         if !schemas::tools().iter().any(|tool| tool.name == name) {
@@ -227,6 +227,7 @@ impl ServerHandler for Handler {
                 })).into());
             }
         }
+        let image_type = if name == "denoise_comparison" { "image/png" } else { "image/jpeg" };
         let arguments = Value::Object(arguments);
         let result = if self.operations.stop.is_cancelled() {
             Err(anyhow::anyhow!("MCP server is stopped"))
@@ -237,6 +238,7 @@ impl ServerHandler for Handler {
                     name,
                     arguments,
                     self.operations.stop.clone(),
+                    context.ct,
                 )
                 .await
         } else {
@@ -251,7 +253,7 @@ impl ServerHandler for Handler {
                 if let Some(Value::String(image)) = image {
                     result
                         .content
-                        .push(ContentBlock::image(image, "image/jpeg"));
+                        .push(ContentBlock::image(image, image_type));
                 }
                 result
             }
@@ -345,6 +347,7 @@ async fn configure(
             .await
             .context("MCPポートを使用できません")?;
         let operations = Operations {
+            denoise: app.state::<crate::ai_denoise::DenoiseState>().separate_trial(),
             state: Arc::new(app.state::<AppState>().inner().clone()),
             jobs: state.jobs.clone(),
             app: Some(app.clone()),
@@ -430,10 +433,16 @@ pub async fn mcp_execute(state: State<'_, McpState>, id: String) -> Reply<Value>
         .map(|running| running.operations.clone())
         .ok_or("MCP server is stopped")?;
     let request = state.bridge.begin(&id).map_err(|error| error.to_string())?;
-    if matches!(
-        request.name.as_str(),
-        "select_photos" | "set_view" | "get_app_state"
-    ) {
+    if operations::is_desktop_action(&request.name) {
+        let disconnects = match request.name.as_str() {
+            "request_catalog_switch" => true,
+            "request_update" => request.arguments["install"] == true,
+            "preferences_action" => matches!(request.arguments["action"].as_str(), Some("port" | "stop" | "rotate_token")),
+            _ => false,
+        };
+        if disconnects && operations.jobs.running() {
+            return Err("AIの処理が終わってから再試行してください。".into());
+        }
         if request.name == "select_photos" {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -442,18 +451,21 @@ pub async fn mcp_execute(state: State<'_, McpState>, id: String) -> Reply<Value>
             }
             let selection: Selection = serde_json::from_value(request.arguments.clone())
                 .map_err(|error| error.to_string())?;
-            operations::validate_ids(&selection.ids, 200).map_err(|error| error.to_string())?;
+            operations::validate_ids(&selection.ids, 10000).map_err(|error| error.to_string())?;
             let db = operations.state.db.clone();
             crate::work(move || {
                 let catalog = crate::Catalog::open(db)?;
-                for id in selection.ids {
-                    catalog.source_path(id)?;
-                }
+                let count = catalog.count(&advanced_explorer::Query { ids: selection.ids.clone(), ..Default::default() })?;
+                anyhow::ensure!(count == selection.ids.len() as i64, "Unknown photo IDs");
                 Ok(())
             })
             .await?;
         }
-        return Ok(json!({"jobs":operations.jobs.list(),"catalog":operations.state.db}));
+        return if matches!(request.name.as_str(), "get_app_state" | "select_photos" | "set_view") {
+            Ok(json!({"jobs":operations.jobs.list(),"catalog":operations.state.db}))
+        } else {
+            Ok(json!({"catalog":operations.state.db}))
+        };
     }
     operations
         .execute(request.name, request.arguments)

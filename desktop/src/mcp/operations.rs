@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 pub struct Operations {
     pub state: Arc<AppState>,
+    pub denoise: crate::ai_denoise::DenoiseState,
     pub jobs: Arc<Jobs>,
     pub app: Option<tauri::AppHandle>,
     pub stop: CancellationToken,
@@ -114,6 +115,7 @@ struct ApplyPreset {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExportInput {
+    naming: Option<String>,
     ids: Vec<i64>,
     destination: PathBuf,
     format: String,
@@ -175,12 +177,19 @@ pub fn patched(settings: &Settings, patch: &Value) -> Result<Settings> {
     Ok(updated)
 }
 pub fn is_ui_operation(name: &str) -> bool {
-    matches!(name, "get_app_state" | "select_photos" | "set_view") || is_mutation(name)
+    is_desktop_action(name) || is_mutation(name)
+}
+pub fn is_desktop_action(name: &str) -> bool {
+    matches!(name, "get_app_state" | "select_photos" | "set_view" | "workspace_display"
+        | "set_library_filter" | "select_all_photos" | "measure_photo" | "develop_action" | "compare_action"
+        | "request_photo_removal" | "request_catalog_switch" | "request_update"
+        | "preferences_action" | "preset_file" | "relink_folder")
 }
 pub fn is_mutation(name: &str) -> bool {
     matches!(
         name,
-        "add_root"
+        "add_root" | "import_photos" | "index_photo_colors" | "save_snapshot" | "restore_snapshot" | "sync_develop_settings"
+            | "rename_recipe" | "delete_recipe" | "rename_history" | "backup_catalog" | "start_denoise" | "finish_denoise"
             | "start_scan"
             | "start_metadata_index"
             | "update_photo_attributes"
@@ -203,7 +212,7 @@ impl Operations {
         let operations = self.clone();
         if matches!(
             name.as_str(),
-            "start_scan" | "start_metadata_index" | "start_export"
+            "start_scan" | "start_metadata_index" | "start_export" | "start_denoise"
         ) {
             return self.start_job(&name, arguments).await;
         }
@@ -244,6 +253,106 @@ impl Operations {
                 Ok(
                     json!({"facets":catalog.metadata_facets(&input.query, &input.field)?,"indexing_required":!catalog.metadata_candidates(&input.query,1)?.is_empty()}),
                 )
+            }
+            "import_photos" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { paths: Vec<PathBuf> }
+                let input: Input = serde_json::from_value(args)?;
+                ensure!(!input.paths.is_empty() && input.paths.len() <= 10000 && input.paths.iter().all(|p| p.is_absolute()), "Provide 1–10000 absolute photo paths");
+                Ok(json!(catalog.import_photos(&input.paths)?))
+            }
+            "index_photo_colors" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { #[serde(default)] after: i64 }
+                let input: Input = serde_json::from_value(args)?;
+                ensure!(input.after >= 0, "Invalid cursor");
+                Ok(json!(self.state.library.index_colors(&catalog, input.after)?))
+            }
+            "backup_catalog" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { destination: PathBuf }
+                let input: Input = serde_json::from_value(args)?;
+                ensure!(input.destination.is_absolute() && input.destination.extension().is_some_and(|e| e.eq_ignore_ascii_case("openroom")), "Use an absolute .openroom path");
+                self.state.library.backup(&self.state.db, &input.destination)?;
+                Ok(json!({"destination":input.destination}))
+            }
+            "denoise_comparison" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { token: String, image: String }
+                let input: Input = serde_json::from_value(args)?;
+                ensure!(matches!(input.image.as_str(), "before" | "after"), "Select before or after");
+                let bytes = self.denoise.comparison(&input.token, input.image == "after")?;
+                Ok(json!({"image":input.image,"image_base64":base64::engine::general_purpose::STANDARD.encode(bytes)}))
+            }
+            "finish_denoise" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { id: i64, token: String, action: String }
+                let input: Input = serde_json::from_value(args)?;
+                match input.action.as_str() {
+                    "accept" => {
+                        let id = crate::ai_denoise::accept_trial(&self.state, &self.denoise, input.id, &input.token)?;
+                        Ok(json!({"id":id,"updated_ids":[id]}))
+                    }
+                    "discard" => { self.denoise.discard_candidate(input.id, &input.token)?; Ok(json!({"discarded":true})) }
+                    _ => bail!("Expected accept or discard"),
+                }
+            }
+            "sync_develop_settings" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { id: i64, expected_revision: i64, ids: Vec<i64>, fields: Vec<String> }
+                let input: Input = serde_json::from_value(args)?;
+                validate_ids(&input.ids, 10000)?;
+                ensure!(!input.ids.contains(&input.id), "Source is also a target");
+                catalog.detail(input.id)?;
+                let (source, revision) = settings(&catalog, input.id)?;
+                if revision != input.expected_revision {
+                    return Err(anyhow::Error::new(advanced_explorer::DevelopRevisionConflict));
+                }
+                crate::workflow::sync_settings(&mut catalog, &input.ids, &source, &input.fields)?;
+                Ok(json!({"updated_ids":input.ids}))
+            }
+            "list_snapshots" => {
+                let input: Photo = serde_json::from_value(args)?;
+                Ok(json!({"snapshots":catalog.saved_recipes(Some(input.id))?}))
+            }
+            "save_snapshot" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { id: i64, name: String }
+                let input: Input = serde_json::from_value(args)?;
+                let (recipe, revision) = settings(&catalog, input.id)?;
+                Ok(json!({"snapshot_id":catalog.store_recipe(Some(input.id), &input.name, &recipe.catalog_recipe()?)?, "revision":revision}))
+            }
+            "restore_snapshot" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { id: i64, snapshot_id: i64, expected_revision: i64 }
+                let input: Input = serde_json::from_value(args)?;
+                let entry = catalog.saved_recipes(Some(input.id))?.into_iter().find(|r| r.id == input.snapshot_id).context("Snapshot not found for this photo")?;
+                let recipe = Settings::for_edit(&entry.recipe)?.catalog_recipe()?;
+                let rev = catalog.save_develop_steps(input.id, &[HistoryEdit {recipe, label: entry.name}], input.expected_revision)?;
+                Ok(json!({"revision":rev, "updated_ids":[input.id]}))
+            }
+            "rename_recipe" | "rename_history" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { id: i64, name: String, photo_id: Option<i64> }
+                let input: Input = serde_json::from_value(args)?;
+                if name == "rename_history" {
+                    catalog.rename_history(input.photo_id.context("Missing photo_id")?, input.id, &input.name)?;
+                } else { catalog.rename_saved_recipe(input.id, &input.name)?; }
+                Ok(json!({"renamed":input.id}))
+            }
+            "delete_recipe" => {
+                let input: Photo = serde_json::from_value(args)?;
+                catalog.delete_saved_recipe(input.id)?;
+                Ok(json!({"deleted":input.id}))
             }
             "add_root" => {
                 let input: RootInput = serde_json::from_value(args)?;
@@ -454,6 +563,22 @@ impl Operations {
                 }
                 result?
             }
+            "start_denoise" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { id: i64, strength: Option<u8> }
+                let input: Input = serde_json::from_value(args)?;
+                let strength = input.strength.unwrap_or(100);
+                ensure!(crate::ai_denoise::SUPPORTED && strength <= 100, "Unsupported AI denoise request");
+                self.jobs.start("denoise", self.app.clone(), move |cancel, _| {
+                    let catalog = Catalog::open(&operations.state.db)?;
+                    let (recipe, revision) = settings(&catalog, input.id)?;
+                    let token = format!("mcp-{:032x}", rand::random::<u128>());
+                    let comparison = crate::ai_denoise::preview_trial(&operations.state, &operations.denoise,
+                        input.id, token.clone(), None, strength, recipe, cancel)?;
+                    Ok(json!({"token":token,"id":input.id,"revision":revision,"metrics":comparison.metrics}))
+                })?
+            }
             "start_metadata_index" => {
                 let input: QueryInput = serde_json::from_value(args)?;
                 self.jobs
@@ -504,7 +629,12 @@ impl Operations {
                 let input: ExportInput = serde_json::from_value(args)?;
                 validate_ids(&input.ids, 10000)?;
                 input.options.validate()?;
-                let extension = crate::batch_export::extension(&input.format)?.to_owned();
+                let raw = input.format == "raw";
+                let extension = if raw { "" } else { crate::batch_export::extension(&input.format)? };
+                if let Some(rule) = &input.naming {
+                    ensure!(!raw, "RAW copies retain the original filename");
+                    crate::batch_export::output_stem(rule, std::path::Path::new("photo.jpg"), 1, 1)?;
+                }
                 ensure!(
                     input.destination.is_absolute() && input.destination.is_dir(),
                     "destination must be an existing absolute directory"
@@ -515,7 +645,7 @@ impl Operations {
                     let catalog = Catalog::open(db)?;
                     Ok(ids.into_iter().map(|id| {
                         let snapshot = catalog.source_path(id).and_then(|source|
-                            Ok((source, settings(&catalog, id)?.0)));
+                            Ok((source, if raw { None } else { Some(settings(&catalog, id)?.0) })));
                         (id, snapshot)
                     }).collect::<Vec<_>>())
                 })
@@ -526,11 +656,17 @@ impl Operations {
                     let mut errors = Vec::new();
                     let total = snapshots.len();
                     let cancelled = || cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled();
-                    for (photo_id, snapshot) in snapshots {
+                    for (index, (photo_id, snapshot)) in snapshots.into_iter().enumerate() {
                         if cancelled() { break; }
                         let result = snapshot.and_then(|(source, settings)| {
-                            let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-                            let destination = input.destination.join(format!("{stem}-{photo_id}-edited.{extension}"));
+                            let Some(settings) = settings else { return crate::batch_export::copy_raw(&source, &input.destination, &cancelled); };
+                            let destination = if let Some(rule) = &input.naming {
+                                let stem = crate::batch_export::output_stem(rule, &source, photo_id, index + 1)?;
+                                crate::batch_export::available_destination(&input.destination, &stem, extension)
+                            } else {
+                                let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+                                input.destination.join(format!("{stem}-{photo_id}-edited.{extension}"))
+                            };
                             crate::batch_export::export_to(
                                 (&operations.state.db, photo_id), &source, &settings, &input.format, &input.options, &destination, &cancelled,
                             )?;

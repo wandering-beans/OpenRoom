@@ -222,7 +222,20 @@ impl Catalog {
         selection: &Removal,
         cleanup: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<usize> {
+        self.remove_catalog_items_at_generation(selection, None, cleanup)
+    }
+
+    pub fn remove_catalog_items_at_generation(
+        &self,
+        selection: &Removal,
+        generation: Option<i64>,
+        cleanup: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<usize> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let Some(expected) = generation {
+            let current: i64 = tx.query_row("SELECT generation FROM state", [], |row| row.get(0))?;
+            ensure!(expected == current, "Catalog changed; review the selection again");
+        }
         let count = match selection {
             Removal::Parent { path, root_ids } => {
                 self.parent_roots(Path::new(path), root_ids)?;

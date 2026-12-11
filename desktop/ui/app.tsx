@@ -14,6 +14,9 @@ import { createLibraryFilters } from "./library-filters";
 import { createDevelop } from "./develop";
 import { createPhotoExport } from "./components/PhotoExport";
 import { startMcp } from "./mcp";
+import { prepareWorkspaceAction, requireInput, isPoint, visibleFilter, requestedFolder } from './mcp-workspace';
+import type { McpRequest } from './models';
+import { workflow } from './backend';
 import { createPreferences } from "./components/Preferences";
 import { initSidebar } from "./sidebar";
 import { createReview } from "./review";
@@ -175,9 +178,12 @@ const develop = createDevelop({
   invoke, error: showError,
   clearRegion: clearDevelopRegion,
   viewport: () => visibleSourceRect(true),
-  async showRegion(result, current) {
+  async showRegion(result, current, draft) {
     const rect = result.region;
-    if (!rect || rect[2] !== result.info.width || rect[3] !== result.info.height) return false;
+    if (!rect) return false;
+    if (draft && Math.max(result.info.width, result.info.height) > 384) return false;
+    const skip = draft ? Math.max(Math.ceil(rect[2] / result.info.width), Math.ceil(rect[3] / result.info.height)) : 1;
+    if (result.info.width !== Math.ceil(rect[2] / skip) || result.info.height !== Math.ceil(rect[3] / skip)) return false;
     const candidate = new PreviewSource();
     try {
       const decoded = new Image();
@@ -204,7 +210,7 @@ const develop = createDevelop({
     if (size && scale <= 1) return renderedBound;
     const needed = scale * (size ? renderedBound : Math.max(photo.width, photo.height));
     if (needed <= 1600) return 1600;
-    return needed <= 4096 ? 4096 : 0;
+    return needed <= 4096 ? Math.ceil(needed / 128) * 128 : 0;
   },
   photoInfo: photoJob,
   selectedKey: () => items[selected] ? sourceKey(items[selected]) : null,
@@ -383,7 +389,7 @@ const photoExport = createPhotoExport({
       render_width: frame.info.width, render_height: frame.info.height,
     };
   },
-  prepare: allowChange, error: showError, remove: removeLibraryItems, relink: relinkFolder });
+  prepare: allowChange, error: showError, remove: removeLibraryItems, relink: async selection => { await relinkFolder(selection); } });
 const review = createReview({
   preview: largeJob, src: convertFileSrc, key: itemKey,
   activate: id => selectPhoto(items.findIndex(item => item.id === id), { reviewFocus: true }),
@@ -427,7 +433,7 @@ $('viewer').addEventListener('keydown', event => {
 });
 
 async function relinkFolder(selection: FolderSelection) {
-  if (!await allowChange()) return;
+  if (!await allowChange()) return null;
   const dialog = $('relink-dialog');
   const cancel = () => invoke('cancel_scan').catch(showError);
   $('relink-cancel').onclick = cancel;
@@ -441,7 +447,7 @@ async function relinkFolder(selection: FolderSelection) {
     delete document.body.dataset.catalogBusy;
     dialog.close();
   }
-  if (!report) return;
+  if (!report) return null;
   if (report.linked > 0) {
     libraryImageKey = null; readyThumbnails.clear(); thumbnailRequests.clear(); largePreviews.clear(); photoMetadata.clear();
     const sourceRoots = selection.kind === 'parent' ? selection.root_ids : [selection.root_id];
@@ -454,6 +460,7 @@ async function relinkFolder(selection: FolderSelection) {
   }
   $('status').textContent = t('再接続 {0}枚・見つからない原本 {1}枚・候補の競合 {2}枚', report.linked, report.not_found, report.conflicts);
   if (report.unreadable) $('status').textContent += t('・読み取り不可 {0}件', report.unreadable);
+  return report;
 }
 async function removeLibraryItems(selection: CatalogRemoval, mode: 'catalog' | 'disk') {
   if (!await allowChange()) return;
@@ -473,12 +480,18 @@ async function removeLibraryItems(selection: CatalogRemoval, mode: 'catalog' | '
       if (!await confirmDiscard(t('{0}の原本をゴミ箱に移動します。プレビュー、現像設定、編集履歴、評価もカタログから削除します。原本をゴミ箱から戻しても、これらの登録情報は戻りません。', selected), t('ディスクから削除'), t('ゴミ箱に移動'))) return;
     } else if (!await confirmDiscard(t('{0}をカタログから削除します。原本ファイルは削除しません。プレビュー、現像設定、編集履歴、評価などの登録情報は削除され、元に戻せません。', target), t('カタログから削除'), t('カタログから削除'))) return;
   } finally { confirmingChange = false; }
+  await executeLibraryRemoval(selection, plan);
+}
+
+async function executeLibraryRemoval(selection: CatalogRemoval, plan?: TrashPlan, generation?: number) {
+  const priorInert = $('app-shell').inert;
   document.body.dataset.catalogBusy = 'true';
   $('app-shell').inert = true;
   ++epoch; ++selectionEpoch; ++viewEpoch; ++qualityEpoch;
   clearTimeout(searchTimer);
   thumbnailJobs.clear();
   let failure: unknown, status = '', problems = '';
+  let result: {removed:number; failed?:number; errors?:string[]} = {removed:0};
   try {
     await developSelectionTask;
     await develop.select(null);
@@ -486,10 +499,12 @@ async function removeLibraryItems(selection: CatalogRemoval, mode: 'catalog' | '
     if (plan) {
       $('status').textContent = t('ゴミ箱に移動しています…');
       const report = await invoke('trash_photos', { plan });
+      result = report;
       status = t('ゴミ箱に移動した写真：{0}枚、移動できなかった写真：{1}枚', report.removed, report.failed);
       problems = report.errors.map(errorText).join('\n');
     } else {
-      const count = await invoke('remove_from_catalog', { selection });
+      const count = await invoke('remove_from_catalog', { selection, generation });
+      result = {removed:count};
       status = t('{0}枚をカタログから削除しました。原本は残しています。', count);
     }
     if (selection.kind !== 'photos') {
@@ -497,25 +512,32 @@ async function removeLibraryItems(selection: CatalogRemoval, mode: 'catalog' | '
       rootId = null; folderPath = null;
       $('title').textContent = t('すべての写真');
     }
+    if (aiIds.length) $('title').textContent = t('すべての写真');
     aiIds = []; $('ai-selection').hidden = true;
   } catch (error) { failure = error; }
   finally {
     libraryImageKey = null; readyThumbnails.clear(); thumbnailRequests.clear(); largePreviews.clear(); photoMetadata.clear();
     delete document.body.dataset.catalogBusy;
-    $('app-shell').inert = false;
+    $('app-shell').inert = priorInert;
   }
-  await loadFolders();
-  await refresh(null, true);
+  try { await loadFolders(); await refresh(null, true); await developSelectionTask; }
+  catch (error) {
+    if (failure) throw failure;
+    showError(error);
+    return {...result, ui_updated:false, ui_error:String(error)};
+  }
   if (failure) throw failure;
   $('status').textContent = status;
   if (problems) showError(problems);
+  return {...result, ui_updated:true};
 }
-async function setModule(name: Module) {
+async function setModule(name: Module, throwErrors = false) {
   const isDevelop = name === 'develop';
   if (develop.active === isDevelop || !await allowChange()) return;
   workspaceWarning.dismiss();
   if (!isDevelop && items[selected]) {
     confirmingChange = true;
+    const wasInert = $('app-shell').inert;
     $('app-shell').inert = true;
     $('status').textContent = t("ライブラリのプレビューを更新中…");
     try {
@@ -523,11 +545,12 @@ async function setModule(name: Module) {
       await invoke('refresh_library_preview', {id:items[selected].id});
       invalidatePhotoPreviews(new Set([items[selected].id]));
     } catch (failure) {
+      if (throwErrors) throw failure;
       showError(failure);
       return;
     } finally {
       confirmingChange = false;
-      $('app-shell').inert = false;
+      $('app-shell').inert = wasInert;
       $('status').textContent = t("{0}枚を読み込み済み", items.length);
     }
   }
@@ -613,15 +636,23 @@ function remember<K, V>(map: Map<K, V>, key: K, value: V, limit: number) {
 function showError(error: unknown) {
   workspaceWarning.show(error);
 }
-function confirmDiscard(message: string, title = t('未保存の変更'), action = t('変更を破棄')) {
+function confirmDiscard(message: string, title = t('未保存の変更'), action = t('変更を破棄'), timeout?: number, signal?: AbortSignal) {
+  if (signal?.aborted) return Promise.resolve(false);
   const dialog = $('discard-dialog');
   dialog.querySelector('h2')!.textContent = title;
   dialog.querySelector('button[value="discard"]')!.textContent = action;
   $('discard-message').textContent = message;
   dialog.returnValue = 'cancel';
   return new Promise<boolean>(resolve => {
-    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'discard'), { once: true });
     dialog.showModal();
+    const cancel = () => { if (dialog.open) dialog.close('cancel'); };
+    const timer = timeout && setTimeout(cancel, timeout);
+    signal?.addEventListener('abort', cancel, {once:true});
+    dialog.addEventListener('close', () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      resolve(dialog.returnValue === 'discard');
+    }, { once: true });
   });
 }
 let confirmingChange = false;
@@ -683,10 +714,10 @@ function updateEmpty() {
   $('empty-description').textContent = roots.length ? t("検索条件を変えるか、フォルダを再読み込みしてください。") : t("原本を移動せず、写真をカタログで管理できます。");
   $('empty-add').hidden = roots.length > 0;
 }
-async function refresh(keepId: number | null = null, throwErrors = false, restoreDevelop = false) {
+async function refresh(keepId: number | null = null, throwErrors = false, { restoreDevelop = false, retainSelection = review.active } = {}) {
   if (!await allowChange()) { restoreFilters(); return; }
   appliedFilters = filterState();
-  const retainedSelection = keepId && review.active ? [...selectedPhotos] : [];
+  const retainedSelection = keepId && retainSelection && selectedPhotos.size > 1 ? [...selectedPhotos] : [];
   const fallbackIndex = develop.active && items[selected]?.id === keepId ? selected : 0;
   const token = ++epoch;
   ++viewEpoch;
@@ -715,14 +746,15 @@ async function refresh(keepId: number | null = null, throwErrors = false, restor
     }
   }
   if (token !== epoch) return;
+  const found = new Set<number>();
   if (retainedSelection.length) {
     const scope = query();
     const scopeIds = new Set(scope.ids);
     const ids = retainedSelection.filter(id => !scopeIds.size || scopeIds.has(id));
     const wanted = new Set(ids);
-    const count = ids.length ? await invoke('count', { query: { ...scope, ids } }) : 0;
+    // Larger selections exceed the catalog's ID filter limit. Read until all match or the pages end.
+    const count = hasMore && ids.length && ids.length <= 10000 ? await invoke('count', { query: { ...scope, ids } }) : ids.length;
     let pageItems = items, checked = 0;
-    const found = new Set<number>();
     while (token === epoch) {
       if (pageItems !== items) { // A stale cursor replaced the previously loaded pages.
         pageItems = items; checked = 0; found.clear();
@@ -735,12 +767,17 @@ async function refresh(keepId: number | null = null, throwErrors = false, restor
       await more(token, throwErrors);
     }
     if (token !== epoch) return;
-    for (const id of found) selectedPhotos.add(id);
   }
   if (items.length) {
     const kept = items.findIndex(item => item.id === keepId);
     if (restoreDevelop && kept >= 0 && !items[kept].missing) await setModule('develop');
-    await selectPhoto(kept >= 0 ? kept : Math.min(fallbackIndex, items.length - 1));
+    const retained = kept < 0 && found.size ? items.findIndex(item => found.has(item.id)) : kept;
+    await selectPhoto(retained >= 0 ? retained : Math.min(fallbackIndex, items.length - 1));
+    if (token !== epoch) return;
+    if (found.size) {
+      for (const id of found) selectedPhotos.add(id);
+      updateSelectionCount(); draw();
+    }
   }
   syncReview();
   invoke('count', { query: requestedQuery }).then(count => {
@@ -1971,7 +2008,7 @@ try {
     $('catalog-name').title = catalogPath;
     lastPhotoKey = 'openroom.lastPhoto:' + catalogPath;
     const lastPhoto = lastOpenPhoto();
-    await loadFolders(); await refresh(lastPhoto?.id, true, lastPhoto?.module === 'develop');
+    await loadFolders(); await refresh(lastPhoto?.id, true, {restoreDevelop: lastPhoto?.module === 'develop'});
     catalogReady = true;
     void preparePreviews(null, true);
   }
@@ -1987,6 +2024,10 @@ function mcpUiState(): UiState {
     selected_ids: [...selectedPhotos], active_id: items[selected]?.id || null,
     view: develop.active ? 'develop' : viewMode, query: query(),
     unsaved: { annotations: metadataDirty, develop: develop.dirty },
+    display: {zoom:review.comparing ? review.zoomLevel : zoom, panels:{
+      left:!$('sidebar').hidden, right:!$(develop.active ? 'develop-panel' : 'library-inspector').hidden,
+      bottom:!filmstrip.hidden, top:!$('module-bar').hidden, filters:!$('filter-panel').hidden,
+    }},
   };
 }
 async function prepareMcpChange() {
@@ -1996,21 +2037,116 @@ async function prepareMcpChange() {
   if (!await develop.allowChange()) throw Error(t("現像設定を保存できません。画面の編集内容を保持しています。"));
 }
 async function refreshMcpPhotos(ids: number[]) {
-  const keepId = items[selected]?.id, selectedIds = [...selectedPhotos];
+  const keepId = items[selected]?.id;
   const changed = ids.length ? ids : items.map(item => item.id);
   for (const id of changed) developVersions.set(id, (developVersions.get(id) || 0) + 1);
   libraryImageKey = null; thumbnailRequests.clear(); readyThumbnails.clear(); largePreviews.clear(); photoMetadata.clear();
   await loadFolders();
-  await refresh(keepId, true);
-  const loaded = new Set(items.map(item => item.id));
-  for (const id of selectedIds) if (loaded.has(id)) selectedPhotos.add(id);
-  updateSelectionCount();
-  syncReview(); draw();
+  await refresh(keepId, true, {retainSelection: true});
   await developSelectionTask;
+}
+async function mcpWorkspace(request: McpRequest, signal: AbortSignal) {
+  const a = request.arguments;
+  switch (request.name) {
+    case 'select_all_photos': return {run:async () => {
+      selectionTarget = 'photos';
+      await selectAll();
+      return {...mcpUiState()};
+    }};
+    case 'set_library_filter': return {run:async () => {
+      const q = visibleFilter(a.query);
+      await invoke('count', {query:q});
+      if (q.root_id != null) requireInput(roots.some(root => root.id === q.root_id), 'Unknown root ID');
+      clearTimeout(searchTimer);
+      const {flags, labels, extensions, metadata, rating_mode, photo_color} = q;
+      rootId = q.root_id; folderPath = q.folder; allFoldersSelected = false;
+      aiIds = q.ids; $('ai-selection').hidden = !aiIds.length;
+      $('search').value = q.text; $('rating-filter').value = q.rating == null ? '' : String(q.rating);
+      $('sort').value = q.sort; $('descending').setAttribute('aria-pressed', String(q.descending));
+      $('descending').textContent = q.descending ? '↓' : '↑';
+      $('title').textContent = aiIds.length ? t('AI選択：{0}枚', aiIds.length) : rootId != null ?
+        t('フォルダー：{0}', folderPath || roots.find(root => root.id === rootId)!.path) : t('すべての写真');
+      const mode = photo_color ? 'color' : Object.keys(metadata).length || extensions?.length ? 'metadata' :
+        flags.length || labels.length || q.rating != null ? 'attribute' : q.text ? 'text' : 'none';
+      libraryFilters.restore({columns:libraryFilters.snapshot().columns, mode, filters:{flags, labels, extensions:extensions || [], metadata, rating_mode, photo_color}});
+      renderFolders(); await refresh(null, true); await developSelectionTask;
+      return {...mcpUiState()};
+    }};
+    case 'workspace_display': return {run:async () => {
+      const {panel, visible, center} = a;
+      const controls = {left:'toggle-sidebar', right:'toggle-inspector', top:'toggle-modulebar', bottom:'toggle-filmstrip', filters:'toggle-filters'} as const;
+      requireInput(panel != null || a.zoom != null || center != null, 'Choose a panel or zoom');
+      requireInput(panel == null ? visible == null : Object.hasOwn(controls, panel) && typeof visible === 'boolean', 'Invalid panel or visibility');
+      if (a.zoom != null || center != null) requireInput(viewMode === 'loupe' || review.comparing, 'Open the loupe, Compare or Develop first');
+      if (a.zoom != null) requireInput(Number.isFinite(a.zoom) && a.zoom >= 0 && a.zoom <= 4, 'Invalid zoom');
+      if (center != null) requireInput(isPoint(center) && (review.comparing || viewMode === 'loupe' && !$('full-image').hidden)
+        && (a.zoom ?? (review.comparing ? review.zoomLevel : zoom)) > 0, 'Center requires a visible, zoomed photo');
+      if (panel != null) {
+        const button = $(controls[panel as keyof typeof controls]);
+        if ((button.getAttribute('aria-expanded') === 'true') !== visible) button.click();
+      }
+      if (review.comparing && (center || a.zoom != null)) review.zoom(a.zoom ?? review.zoomLevel, center && {x:center[0], y:center[1]});
+      else if (a.zoom != null) chooseZoom(a.zoom);
+      if (center && !review.comparing) {
+        const area = $('image-area'), rect = area.getBoundingClientRect();
+        positionZoomAnchor({x:center[0], y:center[1], clientX:rect.left + area.clientLeft + area.clientWidth / 2, clientY:rect.top + area.clientTop + area.clientHeight / 2});
+      }
+      return {...mcpUiState().display, center};
+    }};
+    case 'compare_action': return {run:async () => {
+      requireInput(review.comparing, 'Open Compare first');
+      if (a.action === 'link') {
+        requireInput(typeof a.enabled === 'boolean', 'Expected enabled');
+        $('compare-linked').checked = a.enabled;
+        $('compare-linked').dispatchEvent(new Event('change'));
+      } else {
+        requireInput(review.candidateId != null, 'Choose a candidate first');
+        if (a.action === 'swap') $('compare-swap').click();
+        else if (a.action === 'promote') await review.promote();
+        else throw Error('Unknown Compare action');
+      }
+      return {reference_id:review.referenceId, candidate_id:review.candidateId, linked:$('compare-linked').checked};
+    }};
+    case 'develop_action': return {run:async () => {
+      requireInput(develop.ready && a.id === items[selected]?.id, 'Select this photo and open Develop first');
+      if (a.action === 'builtin') develop.applyBuiltin(a.preset || '');
+      else if (a.action === 'compare_snapshot') {
+        const rows = await workflow({action:'list', item_id:a.id}, invoke);
+        const row = rows.find(row => row.id === a.snapshot_id);
+        requireInput(row, 'Snapshot does not belong to the active photo');
+        const {defaults} = await invoke('get_develop', {id:a.id});
+        develop.compareSettings({...defaults, ...JSON.parse(row.recipe)});
+      } else if (a.action === 'compare_history') {
+        requireInput(Number.isSafeInteger(a.history_id) && a.history_id! > 0, 'Invalid history ID');
+        develop.compareSettings(await invoke('history_settings', {id:a.id, historyId:a.history_id!}));
+      } else if (a.action === 'end_compare') $('snapshot-end').click();
+      else if (a.action === 'auto_sync') {
+        requireInput(typeof a.enabled === 'boolean' && !$('auto-sync').disabled, 'Select photos for automatic sync first');
+        $('auto-sync').checked = a.enabled;
+      } else {
+        requireInput(a.action === 'undo' || a.action === 'redo' || a.action === 'before', 'Unknown Develop action');
+        requireInput(a.enabled == null || typeof a.enabled === 'boolean', 'Invalid enabled option');
+        const button = $('develop-' + a.action) as HTMLButtonElement;
+        requireInput(!button.disabled, 'Action unavailable for this photo');
+        if (a.action !== 'before' || a.enabled == null || a.enabled !== (button.getAttribute('aria-pressed') === 'true')) button.click();
+      }
+      requireInput(await develop.allowChange(), 'Could not save Develop settings');
+      return {...mcpUiState()};
+    }};
+    case 'relink_folder': return {run:async () => {
+      const report = await relinkFolder(requestedFolder(a));
+      requireInput(report, t('キャンセル')); return {...report};
+    }};
+    default: {
+      const deadline = performance.now() + request.remaining_ms;
+      return prepareWorkspaceAction(request, invoke, (message, action) => confirmDiscard(message,
+        t('MCPからの操作リクエスト'), action, Math.max(1, deadline - performance.now()), signal), rememberOpenPhoto, executeLibraryRemoval);
+    }
+  }
 }
 const preferences = createPreferences({
   error: showError,
-  canAutoUpdate: () => !importBusy() && !saving && !rotating && !confirmingChange && !photoExport.busy
+  canAutoUpdate: () => (needsCatalog || !$('app-shell').inert) && !importBusy() && !saving && !rotating && !confirmingChange && !photoExport.busy
     && !metadataDirty && !develop.dirty && !develop.busy && !document.body.dataset.catalogBusy,
   async prepareUpdate() {
     if (importBusy() || saving || rotating || confirmingChange || photoExport.busy || document.body.dataset.catalogBusy) throw Error(t("処理が終わってから更新してください。"));
@@ -2032,8 +2168,8 @@ const preferences = createPreferences({
   },
 });
 try {
-  if (!needsCatalog) await startMcp({ invoke, listen, preferences, ready: catalogReady, state: mcpUiState, prepare: prepareMcpChange,
-    busy: () => photoExport.busy || metadataDirty || saving || confirmingChange || importBusy() || develop.busy || Boolean(document.body.dataset.catalogBusy),
+  if (!needsCatalog) await startMcp({ invoke, listen, preferences, ready: catalogReady, state: mcpUiState, prepare: prepareMcpChange, workspace:mcpWorkspace,
+    busy: () => $('app-shell').inert || selectingAll || photoExport.busy || metadataDirty || saving || confirmingChange || importBusy() || develop.busy || Boolean(document.body.dataset.catalogBusy),
     async select(ids) {
       allFoldersSelected = false; selectionTarget = 'photos';
       aiIds = [...ids]; rootId = null; folderPath = null;
@@ -2041,16 +2177,19 @@ try {
       $('ai-selection').hidden = false; $('title').textContent = t("AI選択：{0}枚", ids.length);
       renderFolders(); await refresh(ids[0], true);
       if (items[selected]?.id !== ids[0]) throw Error(t("指定した写真を選択できませんでした"));
+      while (hasMore || loading) await more(epoch, true);
+      requireInput(items.length === ids.length, 'Some requested photos are unavailable');
       selectedPhotos.clear(); for (const id of ids) selectedPhotos.add(id);
       updateSelectionCount(); syncReview(); draw();
       await developSelectionTask;
     },
     async view(name) {
       if (!['grid', 'loupe', 'compare', 'survey', 'develop'].includes(name)) throw Error(t("表示モードが不正です"));
-      if (name === 'develop') await setModule('develop');
-      else { await setModule('library'); await setViewMode(name); }
+      await setModule(name === 'develop' ? 'develop' : 'library', true);
+      if (name !== 'develop' && !develop.active) await setViewMode(name);
       await developSelectionTask;
+      if ((develop.active ? 'develop' : viewMode) !== name) throw Error(t("指定した表示モードに切り替えられませんでした。"));
     },
-    refresh: refreshMcpPhotos, error: showError,
+    refresh: refreshMcpPhotos, imported:ids => { void preparePreviews(null, false, ids); }, colorsUpdated:refreshColorResults, error: showError,
   });
 } catch (failure) { showError(t("AI連携を初期化できません：{0}", failure)); }

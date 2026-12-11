@@ -39,6 +39,7 @@ fn fixture() -> (tempfile::TempDir, Operations, Vec<i64>) {
         metadata_version: Arc::new(AtomicUsize::new(0)),
     };
     let operations = Operations {
+        denoise: Default::default(),
         state: Arc::new(state),
         jobs: Arc::new(Jobs::default()),
         app: None,
@@ -247,6 +248,139 @@ async fn finished(jobs: &Jobs, id: &str) -> jobs::Job {
     panic!("Job did not finish");
 }
 #[tokio::test]
+async fn imports_snapshot_restore_and_backup_use_the_open_catalog() {
+    let (directory, operations, ids) = fixture();
+    let run = |name: &str, args| operations.execute(name.to_owned(), args);
+    let imported = directory.path().join("single.png");
+    std::fs::copy(directory.path().join("photos/a.png"), &imported).unwrap();
+    let report = run("import_photos", json!({"paths":[imported]})).await.unwrap();
+    assert_eq!(report["ids"].as_array().unwrap().len(), 1);
+    let id = ids[0];
+    let snapshot = run("save_snapshot", json!({"id":id, "name":"original"})).await.unwrap()["snapshot_id"].clone();
+    run("rename_recipe", json!({"id":snapshot, "name":"initial"})).await.unwrap();
+    let list = run("list_snapshots", json!({"id":id})).await.unwrap();
+    assert_eq!(list["snapshots"][0]["name"], "initial");
+    run("update_develop_settings", json!({"id":id, "expected_revision":0, "patch":{"contrast":15}})).await.unwrap();
+    let sync = |revision, targets| json!({"id":id, "expected_revision":revision, "ids":targets, "fields":["contrast"]});
+    assert!(run("sync_develop_settings", sync(0, vec![ids[1]])).await.is_err());
+    assert!(run("sync_develop_settings", sync(1, vec![ids[1], i64::MAX])).await.is_err());
+    assert_eq!(run("get_develop_settings", json!({"id":ids[1]})).await.unwrap()["revision"], 0);
+    run("sync_develop_settings", sync(1, vec![ids[1]])).await.unwrap();
+    assert_eq!(run("get_develop_settings", json!({"id":ids[1]})).await.unwrap()["settings"]["contrast"], 15.0);
+    let restore = |id, revision| json!({"id":id, "snapshot_id":snapshot, "expected_revision":revision});
+    assert!(run("restore_snapshot", restore(ids[1], 0)).await.is_err());
+    assert!(run("restore_snapshot", restore(id, 0)).await.is_err());
+    assert_eq!(run("restore_snapshot", restore(id, 1)).await.unwrap()["revision"], 2);
+    assert_eq!(run("get_develop_settings", json!({"id":id})).await.unwrap()["settings"]["contrast"], 0.0);
+    let history = run("list_develop_history", json!({"id":id})).await.unwrap()["history"][0]["id"].clone();
+    run("rename_history", json!({"photo_id":id, "id":history, "name":"restored"})).await.unwrap();
+    let backup = directory.path().join("copy.openroom");
+    run("backup_catalog", json!({"destination":backup})).await.unwrap();
+    assert!(run("backup_catalog", json!({"destination":backup})).await.is_err());
+    run("delete_recipe", json!({"id":snapshot})).await.unwrap();
+    assert_eq!(Catalog::open(&backup).unwrap().saved_recipes(Some(id)).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn export_raw_and_named_files_preserve_existing_outputs() {
+    let (directory, operations, ids) = fixture();
+    let dest = directory.path().join("exports");
+    std::fs::create_dir(&dest).unwrap();
+    let raw = directory.path().join("test.dng");
+    std::fs::write(&raw, b"sample RAW copy").unwrap();
+    let imported = operations.execute("import_photos".into(), json!({"paths":[raw]})).await.unwrap();
+    let cases = [
+        (json!({"ids":imported["ids"], "format":"raw","destination":dest}), "test.dng", "test-1.dng"),
+        (json!({"ids":[ids[0]],"format":"jpeg","destination":dest,"naming":"{seq}-{name}"}), "0001-a.jpg", "0001-a-1.jpg"),
+    ];
+    for (args, original, copy) in cases {
+        let protected = dest.join(original);
+        std::fs::write(&protected, b"existing").unwrap();
+        let job = operations.execute("start_export".into(), args).await.unwrap();
+        let result = finished(&operations.jobs, job["id"].as_str().unwrap()).await.result.unwrap();
+        assert_eq!(result["errors"], json!([]));
+        assert_eq!(std::fs::read(protected).unwrap(), b"existing");
+        if copy.ends_with(".dng") { assert_eq!(std::fs::read(dest.join(copy)).unwrap(), std::fs::read(&raw).unwrap()); }
+        else { assert_eq!(image::open(dest.join(copy)).unwrap().width(), 32); }
+    }
+}
+
+#[cfg(ai_denoise)]
+#[tokio::test]
+#[ignore = "requires AE_PREVIEW_PHOTO (Bayer RAW) and AE_TEST_EXECUTABLE with the denoise model"]
+async fn denoise_trial_returns_png_and_accepts_only_its_own_photo() {
+    use std::time::Duration;
+    let (directory, operations, ids) = fixture();
+    let raw = Path::new(&std::env::var_os("AE_PREVIEW_PHOTO").unwrap()).to_owned();
+    let source = directory.path().join(raw.file_name().unwrap());
+    std::fs::copy(&raw, &source).unwrap();
+    let imported = operations.execute("import_photos".into(), json!({"paths":[source]})).await.unwrap();
+    let id = &imported["ids"][0];
+    let job = operations.execute("start_denoise".into(), json!({"id":id,"strength":50})).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(910), async {
+        loop {
+            let status = operations.jobs.get(job["id"].as_str().unwrap()).unwrap();
+            if status.status != "running" {
+                assert_eq!(status.status, "completed", "{:?}", status.error);
+                break status.result.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }).await.unwrap();
+    let token = &result["token"];
+    for image in ["before","after"] {
+        let response = operations.execute("denoise_comparison".into(), json!({"image":image,"token":token})).await.unwrap();
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(response["image_base64"].as_str().unwrap()).unwrap();
+        assert_eq!(image::guess_format(&bytes).unwrap(), image::ImageFormat::Png);
+    }
+    for action in ["accept","discard"] {
+        assert!(operations.execute("finish_denoise".into(), json!({"id":ids[0],"action":action,"token":token})).await.is_err());
+    }
+    let copy = operations.execute("finish_denoise".into(), json!({"id":id,"action":"accept","token":token})).await.unwrap();
+    assert_ne!(copy["id"], *id);
+    assert!(operations.execute("denoise_comparison".into(), json!({"image":"after","token":token})).await.is_err());
+    assert_eq!(std::fs::read(raw).unwrap(), std::fs::read(source).unwrap());
+}
+
+#[tokio::test]
+async fn cancelling_a_client_request_invalidates_its_local_approval() {
+    let bridge = Arc::new(Bridge::default());
+    let caller = bridge.clone();
+    let client = CancellationToken::new();
+    let cancel = client.clone();
+    let task = tokio::spawn(async move {
+        caller.request(None, "request_photo_removal".into(), json!({"ids":[1], "mode":"trash"}),
+            CancellationToken::new(), cancel).await
+    });
+    tokio::task::yield_now().await;
+    let id = bridge.queued()[0].id.clone();
+    bridge.claim(&id).unwrap();
+    client.cancel();
+    assert!(bridge.begin(&id).is_err());
+    assert!(task.await.unwrap().is_err());
+    assert!(bridge.begin(&id).is_err());
+}
+
+#[test]
+fn catalog_folder_removal_rejects_a_selection_changed_since_approval() {
+    let (directory, operations, ids) = fixture();
+    let mut catalog = Catalog::open(&operations.state.db).unwrap();
+    let folder = advanced_explorer::removal::Removal::Folder {
+        root_id: catalog.roots().unwrap()[0].id, path: String::new()
+    };
+    let approved = catalog.plan_trash(&folder).unwrap();
+    let source = directory.path().join("photos/new.png");
+    std::fs::copy(directory.path().join("photos/a.png"), &source).unwrap();
+    catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+    let remove = |generation| operations.state.library.remove_catalog_items_at_generation(&operations.state, &folder, Some(generation));
+    assert!(remove(approved.generation).is_err());
+    assert_eq!(catalog.count(&Query::default()).unwrap(), ids.len() as i64 + 1);
+    assert_eq!(remove(catalog.plan_trash(&folder).unwrap().generation).unwrap(), 3);
+    assert!(source.is_file());
+}
+
+#[tokio::test]
 async fn export_freezes_settings_preserves_originals_and_refuses_existing_output() {
     let (directory, operations, ids) = fixture();
     let source = directory.path().join("photos/a.png");
@@ -344,6 +478,7 @@ async fn disconnected_and_stopped_ui_requests_cannot_execute_later() {
                 "select_photos".into(),
                 json!({"ids":[1]}),
                 request_stop,
+                CancellationToken::new(),
             )
             .await
     });
@@ -358,7 +493,7 @@ async fn disconnected_and_stopped_ui_requests_cannot_execute_later() {
     let caller = bridge.clone();
     let task = tokio::spawn(async move {
         caller
-            .request(None, "set_view".into(), json!({}), CancellationToken::new())
+            .request(None, "set_view".into(), json!({}), CancellationToken::new(), CancellationToken::new())
             .await
     });
     tokio::task::yield_now().await;
@@ -422,7 +557,12 @@ async fn http_roundtrip_lists_tools_searches_previews_edits_and_exports() {
         .json()
         .await
         .unwrap();
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 26);
+    let offered = listed["result"]["tools"].as_array().unwrap();
+    for name in ["request_photo_removal", "request_catalog_switch", "request_update", "preferences_action",
+        "start_denoise", "denoise_comparison", "finish_denoise", "measure_photo", "save_snapshot", "set_library_filter"] {
+        assert!(offered.iter().any(|tool| tool["name"] == name), "Missing {name}");
+    }
+    assert_eq!(offered.len(), schemas::tools().len());
     let search: Value = rpc(
         "tools/call",
         json!({"name":"search_photos","arguments":{"query":{},"limit":1}}),
@@ -551,7 +691,7 @@ async fn http_roundtrip_lists_tools_searches_previews_edits_and_exports() {
         .json()
         .await
         .unwrap();
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 26);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), schemas::tools().len());
     server.abort();
 }
 #[test]

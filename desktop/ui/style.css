@@ -313,7 +313,7 @@ footer { height: 17px; flex: none; padding: 0 20px; background: #080808; display
 #import-dialog form { margin-top: 16px; text-align: right; }
 #import-dialog form button { padding: 5px 12px; }
 #discard-dialog h2 { margin: 0 0 14px; font-size: 15px; font-weight: 500; }
-#discard-dialog p { margin: 0 0 22px; font-size: 12px; line-height: 1.6; }
+#discard-dialog p { margin: 0 0 22px; font-size: 12px; line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
 #discard-dialog form > div { display: flex; justify-content: flex-end; gap: 10px; }
 #relink-dialog button, #discard-dialog button { padding: 6px 11px; border: 1px solid #202020; background: linear-gradient(#666,#494949); }
 

@@ -210,14 +210,16 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
     layout();
   }
   $('compare-swap').onclick = () => { [referenceId, candidateId] = [candidateId, referenceId]; update(photos, activeId); };
-  $('compare-promote').onclick = async () => {
+  async function promote() {
     if (!candidateId || !await choose(candidateId)) return;
     referenceId = candidateId; candidateId = null; update(photos, activeId); await next(referenceId);
-  };
+  }
+  $('compare-promote').onclick = promote;
   $('compare-linked').onchange = () => { if ($('compare-linked').checked) zoom((cards.get(activeId) || cards.get(candidateId))?.zoom || 0); };
   return {
     get active() { return Boolean(mode); },
     get comparing() { return mode === 'compare'; },
+    get zoomLevel() { return (cards.get(activeId) || cards.get(candidateId))?.zoom || 0; },
     get referenceId() { return referenceId; },
     get candidateId() { return candidateId; },
     show(value: string, selection: Photo[], focused: number | null | undefined) {
@@ -225,6 +227,6 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
       mode = value; $('review-view').hidden = !mode; $('compare-controls').hidden = mode !== 'compare';
       update(selection, focused);
     },
-    update, zoom, zoomBy,
+    update, zoom, zoomBy, promote,
   };
 }

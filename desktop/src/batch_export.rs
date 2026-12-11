@@ -79,7 +79,7 @@ pub async fn choose_export_folder(
     .await
 }
 
-fn output_stem(rule: &str, source: &Path, id: i64, sequence: usize) -> Result<String> {
+pub(crate) fn output_stem(rule: &str, source: &Path, id: i64, sequence: usize) -> Result<String> {
     let template = rule
         .replace("{name}", "")
         .replace("{id}", "")
@@ -105,7 +105,7 @@ fn output_stem(rule: &str, source: &Path, id: i64, sequence: usize) -> Result<St
     Ok(stem)
 }
 
-fn available_destination(folder: &Path, stem: &str, extension: &str) -> PathBuf {
+pub(crate) fn available_destination(folder: &Path, stem: &str, extension: &str) -> PathBuf {
     let mut destination = folder.join(format!("{stem}.{extension}"));
     let mut suffix = 1;
     while destination.exists() {
@@ -114,7 +114,7 @@ fn available_destination(folder: &Path, stem: &str, extension: &str) -> PathBuf 
     }
     destination
 }
-pub fn extension(format: &str) -> Result<&str> {
+pub fn extension(format: &str) -> Result<&'static str> {
     match format {
         "jpeg" => Ok("jpg"),
         "png" => Ok("png"),
@@ -147,7 +147,7 @@ pub fn publish(temporary: &Path, destination: &Path) -> Result<()> {
     }
 }
 /// Copy original bytes to a separate file, including on volumes without hard links.
-fn copy_raw(source: &Path, folder: &Path, cancelled: &dyn Fn() -> bool) -> Result<()> {
+pub(crate) fn copy_raw(source: &Path, folder: &Path, cancelled: &dyn Fn() -> bool) -> Result<PathBuf> {
     use std::io::{Read, Write};
     ensure!(advanced_explorer_media::is_raw(source), "RAWファイルではありません");
     let stem = source.file_stem().and_then(|s| s.to_str()).context("Invalid RAW filename")?;
@@ -174,7 +174,8 @@ fn copy_raw(source: &Path, folder: &Path, cancelled: &dyn Fn() -> bool) -> Resul
     staged.as_file().sync_all()?;
     ensure!(!cancelled(), "書き出しを中止しました");
     let destination = available_destination(folder, stem, ext);
-    publish(staged.path(), &destination)
+    publish(staged.path(), &destination)?;
+    Ok(destination)
 }
 
 /// Render into the destination directory and publish without replacing existing files.
@@ -315,7 +316,7 @@ pub async fn export_develop_batch(
                     let destination = available_destination(&folder, &stem, extension);
                     export_to((&db, id), &source, &settings, &format, &options, &destination, &cancelled)
                 } else {
-                    copy_raw(&source, &folder, &cancelled)
+                    copy_raw(&source, &folder, &cancelled).map(|_| ())
                 }
                 .with_context(|| source.display().to_string())
             })();

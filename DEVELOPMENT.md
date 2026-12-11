@@ -217,20 +217,29 @@ Tauriの更新用署名と、WindowsのAuthenticode署名、macOSのDeveloper ID
 
 | 用途 | ツール |
 | --- | --- |
-| 状態・画面 | `get_app_state`、`select_photos`、`set_view` |
+| 状態・画面 | `get_app_state`、`select_photos`、`select_all_photos`、`set_view`、`set_library_filter`、`workspace_display`、`compare_action` |
 | 検索・詳細 | `list_roots`、`list_folders`、`search_photos`、`count_photos`、`get_photo`、`get_metadata`、`get_metadata_facets` |
-| 取り込み | `add_root`、`start_scan`、`start_metadata_index` |
+| 取り込み・索引 | `add_root`、`import_photos`、`relink_folder`、`start_scan`、`start_metadata_index`、`index_photo_colors` |
 | 整理 | `update_photo_attributes`、`update_annotations` |
-| 現像 | `get_develop_settings`、`preview_photo`、`update_develop_settings` |
-| プリセット・履歴 | `list_presets`、`save_preset`、`apply_preset`、`list_develop_history`、`restore_develop_history` |
+| 現像・同期 | `get_develop_settings`、`preview_photo`、`update_develop_settings`、`measure_photo`、`develop_action`、`sync_develop_settings` |
+| AIノイズ除去 | `start_denoise`、`denoise_comparison`、`finish_denoise` |
+| プリセット・スナップショット | `list_presets`、`save_preset`、`apply_preset`、`preset_file`、`save_snapshot`、`list_snapshots`、`restore_snapshot`、`rename_recipe`、`delete_recipe` |
+| 履歴 | `list_develop_history`、`restore_develop_history`、`rename_history` |
+| カタログ・設定 | `backup_catalog`、`request_photo_removal`、`request_catalog_switch`、`request_update`、`preferences_action` |
 | 書き出し・進捗 | `start_export`、`get_job`、`cancel_job` |
 
-入力スキーマと説明は`tools/list`で取得できます。検索は1ページ最大200枚で、続きは同じ`query`と返された`next`を`cursor`として渡します。`select_photos`は最大200個のIDを受け取り、読み込み済みページの外にある写真も「AI選択」として表示します。先頭のIDが主選択です。画面の「絞り込みを解除」で通常の一覧へ戻せます。`set_view`は`grid`・`loupe`・`compare`・`survey`・`develop`に対応します。
+入力スキーマと説明は`tools/list`で取得できます。検索は1ページ最大200枚で、続きは同じ`query`と返された`next`を`cursor`として渡します。`select_photos`は最大10,000個のIDを受け取り、読み込み済みページの外にある写真も「AI選択」として表示します。先頭のIDが主選択です。画面の「絞り込みを解除」で通常の一覧へ戻せます。`set_view`は`grid`・`loupe`・`compare`・`survey`・`develop`に対応します。
 
 たとえば、`search_photos`で探し、`preview_photo`の画像を確認してから、`select_photos`、`update_annotations`、`update_develop_settings`、`start_export`の順に操作できます。現像更新では、直前の`get_develop_settings`から得た`revision`を`expected_revision`に指定し、`patch`へ変更する項目だけを渡します。競合時は保存しません。プリセット適用と履歴復元にも現在のrevisionが必要で、どちらも新しい履歴を残します。
 
 読み取りは保存済みデータが対象です。現像の`patch`と評価・タグ・メモの更新では、省略した項目を保持します。配列はフィールド全体の置換です。`preview_photo`に渡す一時的な`patch`は保存せず、JPEGをMCPの画像コンテンツとして返します。`get_app_state`では選択・表示・検索条件と未保存状態も取得できます。
 
-変更と画面操作は直列に処理し、実行前に現像の自動保存を完了させます。未保存のタグ・メモ、保存失敗、モーダル表示中は内容を保持してエラーを返します。画面要求は30秒以内に実行を開始しなければ失効します。変更の保存後に画面更新だけが失敗した場合は、結果に`ui_updated: false`と`ui_error`を返します。応答を失った場合は保存済み状態を確認し、同じ変更を無条件に再送しないでください。
+変更と画面操作は直列に処理し、実行前に現像の自動保存を完了させます。未保存のタグ・メモ、保存失敗、モーダル表示中は内容を保持してエラーを返します。画面操作の開始期限は通常30秒です。削除、カタログ切り替え、更新、環境設定の依頼では、確認やファイル選択を含めて120秒です。クライアントが依頼を取り消すか、期限内に承認されなければ実行しません。変更の保存後に画面更新だけが失敗した場合は、結果に`ui_updated: false`と`ui_error`を返します。応答を失った場合は保存済み状態を確認し、同じ変更を無条件に再送しないでください。
 
-走査・メタデータ索引・一括書き出しはジョブIDを返します。`get_job`で完了まで確認し、結果の写真ごとのエラーも確認してください。索引作成は`query`のルート・フォルダ範囲が対象で、他の絞り込み条件は使いません。書き出しは開始時に対象と現像設定を固定し、指定した既存の絶対パスのディレクトリへ`<元の名前>-<ID>-edited.<拡張子>`で保存します。同名ファイルがあれば、その写真は失敗として返します。中止までに保存した編集や出力は残ります。ジョブの記録は起動中に最大100件保持します。
+走査・メタデータ索引・一括書き出し・AIノイズ除去はジョブIDを返します。`get_job`で完了まで確認し、結果の写真ごとのエラーも確認してください。索引作成は`query`のルート・フォルダ範囲が対象で、他の絞り込み条件は使いません。書き出しは開始時に対象と現像設定を固定し、指定した既存の絶対パスのディレクトリへ`<元の名前>-<ID>-edited.<拡張子>`で保存します。既定の出力名がすでにある場合は、その写真の失敗を返します。命名規則を指定した場合とRAWコピーでは、同名ファイルがあれば連番を付けます。中止までに保存した編集や出力は残ります。ジョブの記録は起動中に最大100件保持します。
+
+`measure_photo` はグレーポイント、フィルム下地、自動水平補正、修復ブラシの参照元を測定し、写真ID、版番号、補正値の `patch` を返します。採用する場合は、返った版番号と補正値を `update_develop_settings` に渡します。座標は左上が `[0,0]`、右下が `[1,1]` です。グレーポイントは現在の切り抜きを含む画像、フィルム下地は切り抜く前のスキャン画像で指定します。
+
+AIノイズ除去は対応環境のBayer RAWが対象です。`start_denoise` のジョブが完了すると、結果に試行を識別する `token` が入ります。同じ `token` で `denoise_comparison` に `before` と `after` を指定すると、比較用のPNGを取得できます。`finish_denoise` の `accept` は別のDNGを作成してカタログに登録し、`discard` は試行を破棄します。
+
+カタログ切り替えと更新の応答は、OpenRoomで承認した依頼の受付を示します。再起動後は再接続してカタログやバージョンを確認してください。接続の停止、ポート変更、トークン再発行、自動更新の有効化もOpenRoomで確認します。

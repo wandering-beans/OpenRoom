@@ -1,3 +1,14 @@
+export function straightenedAngle(image: HTMLImageElement, current: number) {
+  const canvas = document.createElement('canvas');
+  const scale = Math.min(1, 512 / Math.max(image.naturalWidth, image.naturalHeight));
+  canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+  const context = canvas.getContext('2d', {willReadFrequently:true})!;
+  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  const angle = estimateStraighteningAngle(context.getImageData(0, 0, canvas.width, canvas.height));
+  return angle == null ? null : Math.max(-45, Math.min(45, Math.round((current - angle) * 100) / 100));
+}
+
 // Estimate a small rotation from long horizontal/vertical edges in a display-sized image.
 export function estimateStraighteningAngle({data, width, height}: Pick<ImageData, 'data' | 'width' | 'height'>) {
   if (width < 32 || height < 32) return null;

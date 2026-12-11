@@ -69,6 +69,29 @@ async function checkViewportRace(page) {
   await page.waitForTimeout(250);
   assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'
     && c.args.bound === 0 && !c.args.region), zoomStart), 'zoom must settle without a full-image render');
+  // Hold a zoomed slider, then release it. The draft covers the same sensor pixels as
+  // the sharp tile but carries at most 384 pixels on its longest edge.
+  await page.evaluate(() => {
+    const tile = document.getElementById('develop-region');
+    window.zoomDraftSeen = false;
+    const observe = () => {
+      if (tile.hidden || !tile.naturalWidth || Math.max(tile.naturalWidth, tile.naturalHeight) > 384) return;
+      window.zoomDraftSeen = true;
+      tile.removeEventListener('load', observe);
+    };
+    tile.addEventListener('load', observe);
+  });
+  const shadowSlider = page.locator('#develop-shadows');
+  await shadowSlider.scrollIntoViewIfNeeded();
+  const shadowBox = await shadowSlider.boundingBox();
+  await page.mouse.move(shadowBox.x + shadowBox.width * .66, shadowBox.y + shadowBox.height / 2);
+  await page.mouse.down();
+  await page.waitForFunction(() => window.zoomDraftSeen);
+  await page.mouse.up();
+  await page.waitForFunction(() => {
+    const tile = document.getElementById('develop-region');
+    return !realPreviewPending && !tile.hidden && tile.complete && Math.max(tile.naturalWidth, tile.naturalHeight) > 384;
+  });
   // Stay within the overscan, then pan far enough to need another original-resolution tile.
   const panStart = await page.evaluate(() => {
     const area = document.getElementById('image-area');
@@ -85,10 +108,10 @@ async function checkViewportRace(page) {
     const native = window.__TAURI__.core.invoke;
     window.visibleTiles = 0;
     const tile = document.getElementById('develop-region');
-    tile.addEventListener('load', () => { if (!tile.hidden) ++window.visibleTiles; });
+    tile.addEventListener('load', () => { if (!tile.hidden && Math.max(tile.naturalWidth, tile.naturalHeight) > 384) ++window.visibleTiles; });
     window.__TAURI__.core.invoke = async (name, args) => {
       const result = await native(name, args);
-      if (name === 'develop_preview' && args.region && !window.releaseViewport)
+      if (name === 'develop_preview' && args.bound === 0 && args.region && !window.releaseViewport)
         await new Promise(resolve => { window.releaseViewport = resolve; });
       return result;
     };

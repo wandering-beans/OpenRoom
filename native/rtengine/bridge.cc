@@ -299,7 +299,8 @@ public:
 
     void render(const OpenRoomAdjustments& a, OpenRoomFrame& out, uint32_t bound, const uint32_t* region, bool crop_lens_input = true) {
         const bool repeated_render = output != nullptr;
-        if (bound > 4096 || (region && (bound || !region[2] || !region[3] ||
+        const bool draft_region = region && bound == 384;
+        if (bound > 4096 || (region && ((bound && !draft_region) || !region[2] || !region[3] ||
             uint64_t(region[0]) + region[2] > uint32_t(source_width) ||
             uint64_t(region[1]) + region[3] > uint32_t(source_height))))
             throw std::runtime_error("Invalid rtengine preview area");
@@ -386,14 +387,22 @@ public:
                 profile_gain = red;
             }
         }
-        const int skip = bound ? std::max(1, std::max(source_width, source_height) / int(bound)) : 1;
         const bool lens_geometry = lens_flags & 3;
         const bool needs_detail = lens_geometry || a.sharpen > 0 || a.noise_luma > 0 || a.noise_color > 0 || a.ca_red != 0 || a.ca_blue != 0 || a.defringe;
         const auto* sensor = dynamic_cast<const RawImageSource*>(initial->getImageSource());
+        const int source_edge = std::max(source_width, source_height);
+        int skip = bound ? std::max(1, source_edge / int(bound)) : 1;
+        if (draft_region) {
+            skip = int((std::max(region[2], region[3]) + bound - 1) / bound);
+            // Some sensors and spatial corrections need the surrounding projection.
+            // A tight zoom must never turn a drag into a full-resolution denoise.
+            if (needs_detail || !sensor || !sensor->supportsPreviewRegion())
+                skip = std::max(skip, (source_edge + 1599) / 1600);
+        }
         const auto& area = processor->openroomRegion;
         // A gain or downstream color change can use the display's existing projection. Keep
         // the larger buffers in place so the settled frame can reuse them after the drag.
-        if (bound == 384 && original_bound != 384 && !first && params == previous && !area.getWidth() && linear) {
+        if (!region && bound == 384 && original_bound != 384 && !first && params == previous && !area.getWidth() && linear) {
             const auto size = std::max(linear->getWidth(), linear->getHeight());
             const bool detail_ready = detailed && detail_profile == selected && detail_rect[2] == linear->getWidth() &&
                 detail_rect[3] == linear->getHeight() && detail_key == detailKey(a, float(size) / std::max(source_width, source_height));
@@ -410,8 +419,8 @@ public:
         // Spatial filters need their original neighbors. A ready full projection can be sliced directly.
         const bool geometry_only = (lens_geometry || a.ca_red != 0 || a.ca_blue != 0) &&
             !a.defringe && a.sharpen == 0 && a.noise_luma == 0 && a.noise_color == 0;
-        const bool project_region = region && sensor && sensor->supportsPreviewRegion() && !full_ready &&
-            (!needs_detail || (geometry_only && crop_lens_input));
+        const bool project_region = region && sensor && sensor->supportsPreviewRegion() && (!full_ready || draft_region) &&
+            (!needs_detail || (!draft_region && geometry_only && crop_lens_input));
         int x = 0, y = 0, w = 0, h = 0;
         if (project_region) {
             // Lensfun may sample outside the displayed rectangle. Verify actual sample support
@@ -458,7 +467,7 @@ public:
             detail_profile = selected;
         }
         std::array<int, 4> detail_area{0, 0, linear->getWidth(), linear->getHeight()};
-        if (region && geometry_only && (project_region || !(detailed && key == detail_key && detail_rect == detail_area))) {
+        if (region && !draft_region && geometry_only && (project_region || !(detailed && key == detail_key && detail_rect == detail_area))) {
             // Sample the original projected image, with its full coordinate system and interpolation neighbors.
             detail_area = {int(region[0]), int(region[1]), int(region[2]), int(region[3])};
         }
@@ -546,6 +555,12 @@ public:
         copy_rect = region ? std::array<int, 4>{int(region[0]) - (needs_detail ? detail_area[0] : x),
                                                 int(region[1]) - (needs_detail ? detail_area[1] : y), int(region[2]), int(region[3])}
                            : std::array<int, 4>{0, 0, output->getWidth(), output->getHeight()};
+        if (draft_region) {
+            // A spatial correction needs the whole reduced projection. Pointwise edits
+            // can project the requested sensor rectangle directly at the draft scale.
+            copy_rect = {project_region ? 0 : int(region[0]) / skip, project_region ? 0 : int(region[1]) / skip,
+                         (int(region[2]) + skip - 1) / skip, (int(region[3]) + skip - 1) / skip};
+        }
         if (copy_rect[0] < 0 || copy_rect[1] < 0 || copy_rect[0] + copy_rect[2] > output->getWidth() ||
             copy_rect[1] + copy_rect[3] > output->getHeight())
             throw std::runtime_error("Unexpected rtengine preview dimensions");

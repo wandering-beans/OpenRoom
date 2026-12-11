@@ -213,7 +213,8 @@ pub struct Store {
     usage: Mutex<Usage>,
     queue: crate::preview_queue::Queue,
     workspace: std::sync::RwLock<()>,
-    shared_outputs: Mutex<()>,
+    // The last displayed PNG and its decoded base, protected during the next handoff.
+    shared_outputs: Mutex<Option<[PathBuf; 2]>>,
     early: Mutex<HashMap<i64, (String, serde_json::Value)>>,
     pub(super) last_develop: Mutex<Option<crate::develop::DisplayHandoff>>,
     avif: AtomicBool,
@@ -340,12 +341,14 @@ fn working_files(cache: &Path) -> Result<Vec<PathBuf>> {
 }
 
 // Call with the shared output lock held. Private job directories are never pruned here.
-fn reclaim_work_space(cache: &Path) -> Result<()> {
+fn reclaim_work_space(cache: &Path, published: &[&Path]) -> Result<()> {
     let mut paths = working_files(cache)?;
     paths.sort_by_cached_key(|path| {
-        std::fs::metadata(path)
+        let modified = std::fs::metadata(path)
             .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        // A rename preserves the staging timestamp, which can predate another completed job.
+        (published.contains(&path.as_path()), modified)
     });
     let mut retained = std::collections::HashSet::new();
     // Preserve both ends of a display handoff and recently used decoded bases.
@@ -513,21 +516,25 @@ impl Store {
     }
 
     pub fn lookup(&self, catalog: &Catalog, id: i64, bound: u32) -> Result<Option<Preview>> {
-        let preview = self.lookup_stored(catalog, id, bound)?;
+        self.lookup_recipe(catalog, id, bound, None, false)
+    }
+
+    // Only viewing a preview should refresh its eviction age, not a background import check.
+    fn lookup_stored(&self, catalog: &Catalog, id: i64, bound: u32) -> Result<Option<Preview>> {
+        self.find_recipe(catalog, id, bound, None, false)
+    }
+
+    pub(super) fn lookup_recipe(&self, catalog: &Catalog, id: i64, bound: u32, revision: Option<i64>, allow_previous_renderer: bool) -> Result<Option<Preview>> {
+        let preview = self.find_recipe(catalog, id, bound, revision, allow_previous_renderer)?;
         // Only large previews participate in age-based eviction.
         if bound == 1600 && let Some(preview) = &preview {
-            let _ = std::fs::File::open(&preview.path)
+            let _ = std::fs::File::options().write(true).open(&preview.path)
                 .and_then(|file| file.set_modified(SystemTime::now()));
         }
         Ok(preview)
     }
 
-    // Only viewing a preview should refresh its eviction age, not a background import check.
-    fn lookup_stored(&self, catalog: &Catalog, id: i64, bound: u32) -> Result<Option<Preview>> {
-        self.lookup_recipe(catalog, id, bound, None, false)
-    }
-
-    pub(super) fn lookup_recipe(&self, catalog: &Catalog, id: i64, bound: u32, revision: Option<i64>, allow_previous_renderer: bool) -> Result<Option<Preview>> {
+    fn find_recipe(&self, catalog: &Catalog, id: i64, bound: u32, revision: Option<i64>, allow_previous_renderer: bool) -> Result<Option<Preview>> {
         ensure!(
             [384, 1600].contains(&bound),
             "ライブラリの表示サイズが不正です。"
@@ -754,19 +761,28 @@ impl Store {
         state: &AppState,
         operation: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        self.with_private_workspace(|| self.publish_work(state, operation))
+        self.with_private_workspace(|| self.publish_work(state, None, operation))
+    }
+
+    pub(crate) fn read_displayed_work<T>(&self, paths: [&Path; 2], read: impl FnOnce() -> Option<T>) -> Option<T> {
+        // A resident render on a cache miss must not wait for another job to publish.
+        if !paths[0].is_file() { return None; }
+        let mut displayed = self.shared_outputs.lock().unwrap();
+        let frame = read()?;
+        *displayed = Some(paths.map(Path::to_owned));
+        Some(frame)
     }
 
     // Caller holds a workspace read guard. Only publication and pruning touch shared render files.
     pub(crate) fn publish_work<T>(
         &self,
         state: &AppState,
+        published: Option<[&Path; 2]>,
         operation: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let wait = advanced_explorer_develop::timing::start("publish-lock");
-        let _outputs = self.shared_outputs.lock().unwrap();
+        let mut displayed = self.shared_outputs.lock().unwrap();
         drop(wait);
-        reclaim_work_space(&state.cache)?;
         let before = working_files(&state.cache)?
             .into_iter()
             .map(|path| {
@@ -784,7 +800,13 @@ impl Store {
                 }
             }
         }
-        reclaim_work_space(&state.cache)?;
+        let published = published.filter(|_| result.is_ok());
+        let keep: Vec<_> = displayed.iter().flatten().map(PathBuf::as_path)
+            .chain(published.iter().flatten().copied()).collect();
+        reclaim_work_space(&state.cache, &keep)?;
+        if let Some(paths) = published {
+            *displayed = Some(paths.map(Path::to_owned));
+        }
         result
     }
 
@@ -824,14 +846,22 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     pub fn remove_catalog_items(
+        &self, state: &AppState, selection: &advanced_explorer::removal::Removal,
+    ) -> Result<usize> {
+        self.remove_catalog_items_at_generation(state, selection, None)
+    }
+
+    pub fn remove_catalog_items_at_generation(
         &self,
         state: &AppState,
         selection: &advanced_explorer::removal::Removal,
+        generation: Option<i64>,
     ) -> Result<usize> {
         let _workspace = self.workspace.write().unwrap();
         let mut usage = self.usage.lock().unwrap();
-        Catalog::open(&state.db)?.remove_catalog_items(selection, |catalog| {
+        Catalog::open(&state.db)?.remove_catalog_items_at_generation(selection, generation, |catalog| {
             let full = !matches!(selection, advanced_explorer::removal::Removal::Photos { .. });
             self.clean_removed_previews(&state.cache, catalog, &mut usage, full)
         })
@@ -1142,9 +1172,10 @@ impl Store {
         // Concurrent import workers own their directories; only tidy shared render outputs
         // before the first job starts. Working bytes never consume the stored-preview budget.
         if usage.reserved == 0
-            && let Ok(_outputs) = self.shared_outputs.try_lock()
+            && let Ok(displayed) = self.shared_outputs.try_lock()
         {
-            reclaim_work_space(&state.cache)?;
+            let keep = displayed.as_ref().map(|paths| paths.each_ref().map(PathBuf::as_path));
+            reclaim_work_space(&state.cache, keep.as_ref().map_or(&[], |paths| paths.as_slice()))?;
         }
         let _publication = self.reserve(state, &mut usage, required, evict)?;
         usage.reserved += IMPORT_RESERVE;
@@ -1743,12 +1774,12 @@ mod tests {
         let owned = tempfile::Builder::new().prefix("develop-prefetch-").tempdir_in(dir.path()).unwrap();
         let base = owned.path().join("base.tif");
         std::fs::write(&base, b"active prefetch").unwrap();
-        reclaim_work_space(dir.path()).unwrap();
+        reclaim_work_space(dir.path(), &[]).unwrap();
         assert_eq!(std::fs::read(&base).unwrap(), b"active prefetch");
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&base, dir.path().join("link.png")).unwrap();
-            assert!(reclaim_work_space(dir.path()).is_err());
+            assert!(reclaim_work_space(dir.path(), &[]).is_err());
             assert!(clear_work_space(dir.path()).is_err());
             assert_eq!(std::fs::read(&base).unwrap(), b"active prefetch");
         }
@@ -2790,6 +2821,70 @@ mod tests {
         assert!(result.is_err());
         assert!(!existing.exists() && !created.exists());
         assert_eq!(std::fs::read(prefetched).unwrap(), b"prefetch");
+    }
+
+    #[test]
+    fn viewing_a_stored_develop_preview_refreshes_its_eviction_age() {
+        let (_dir, state, _) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        assert!(state.library.generate(&state, id, &|| false, false).unwrap());
+        let preview = state.library.lookup_stored(&catalog, id, 1600).unwrap().unwrap();
+        let file = std::fs::File::options().write(true).open(&preview.path).unwrap();
+        file.set_modified(SystemTime::now() - std::time::Duration::from_secs(120)).unwrap();
+        drop(file);
+        let modified = || std::fs::metadata(&preview.path).unwrap().modified().unwrap();
+        let old = modified();
+        assert!(state.library.lookup_stored(&catalog, id, 1600).unwrap().is_some());
+        assert_eq!(modified(), old);
+        assert!(state.library.lookup_recipe(&catalog, id, 1600, Some(0), false).unwrap().is_some());
+        assert!(modified() > old);
+    }
+
+    #[test]
+    fn publishing_an_older_staged_frame_keeps_its_image_and_metadata() {
+        let (_dir, state, _) = fixture();
+        for ext in ["png", "tif"] {
+            for name in ["recent-a", "recent-b"] {
+                std::fs::write(state.cache.join(format!("{name}.{ext}")), b"recent").unwrap();
+            }
+        }
+        let image = state.cache.join("develop-current.png");
+        let base = state.cache.join("base-current.tif");
+        let staged_at = SystemTime::now() - std::time::Duration::from_secs(60);
+        state.library.publish_work(&state, Some([&image, &base]), || {
+            for path in [&image, &base] {
+                let file = std::fs::File::create(path)?;
+                file.set_modified(staged_at)?;
+                std::fs::write(path.with_extension("json"), b"current")?;
+            }
+            Ok(())
+        }).unwrap();
+        let paths = working_files(&state.cache).unwrap();
+        for path in [&image, &base] {
+            assert!(path.is_file() && path.with_extension("json").is_file());
+            assert_eq!(paths.iter().filter(|p| p.extension() == path.extension()).count(), 2);
+        }
+
+        let next = state.cache.join("develop-next.png");
+        state.library.publish_work(&state, Some([&next, &base]), || {
+            std::fs::write(&next, b"next")?;
+            std::fs::write(next.with_extension("json"), b"next metadata")?;
+            Ok(())
+        }).unwrap();
+        assert!(image.is_file() && image.with_extension("json").is_file(),
+            "the previous frame must remain available while the new one loads");
+        assert!(next.is_file() && base.is_file());
+
+        // Return to the older cached frame, then start a different edit.
+        state.library.read_displayed_work([&image, &base], || std::fs::read(&image).ok()).unwrap();
+        let third = state.cache.join("develop-third.png");
+        state.library.publish_work(&state, Some([&third, &base]), || {
+            std::fs::write(&third, b"third")?;
+            Ok(())
+        }).unwrap();
+        assert!(image.is_file() && third.is_file() && !next.exists());
+        assert!(image.with_extension("json").is_file() && !next.with_extension("json").exists());
     }
 
     #[test]

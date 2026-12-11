@@ -56,7 +56,7 @@ export function createDevelop({
   invoke: Invoke;
   show(result: DevelopedPreview, interactive: boolean, current: () => boolean, recipe: Settings, keepTile?: boolean): Promise<boolean>;
   viewport(): PreviewRegion | undefined;
-  showRegion(result: DevelopedPreview, current: () => boolean): Promise<boolean>;
+  showRegion(result: DevelopedPreview, current: () => boolean, draft: boolean): Promise<boolean>;
   clearRegion(): void;
   placeholder(item: Photo | null, current: () => boolean): void;
   showStored(item: Photo, revision: number, current: () => boolean): Promise<void>;
@@ -68,7 +68,7 @@ export function createDevelop({
   error: ErrorHandler;
   selectedIds(): number[];
   photoInfo(item: Photo): Promise<PhotoMetadata>;
-  fitPreviewBound(size?: {width: number; height: number}, renderedBound?: 1600 | 4096): 0 | 1600 | 4096;
+  fitPreviewBound(size?: {width: number; height: number}, renderedBound?: number): number;
 }) {
   let active = false, item: Photo | null = null, settings: Settings | null = null, defaults: Settings | null = null, baseline: Settings | null = null, revision = 0;
   let conflict: Recipe | null = null;
@@ -315,7 +315,9 @@ export function createDevelop({
   }
   function requestSettledFrame() {
     if (running && running.bound === 384) running = false;
-    schedule();
+    // The last zoom draft covers this same view while its full-resolution tile renders.
+    if (tiled) ++renderToken;
+    schedule(tiled);
   }
   function changed(controlKeys?: string[]) {
     setGrayMode('off');
@@ -592,7 +594,7 @@ export function createDevelop({
     }
     function nextSize(result: DevelopedPreview, size: number) {
       // A crop may leave too few pixels for Fit. Stop once the original is exhausted.
-      if (bound !== 'fit' || (size !== 1600 && size !== 4096)
+      if (bound !== 'fit' || (size < 1600 || size > 4096)
           || Math.max(result.base.source_width, result.base.source_height) <= size) return size;
       return fitPreviewBound(result.info, size);
     }
@@ -609,14 +611,14 @@ export function createDevelop({
     }
     async function preview(recipe: Settings, size: number, main = false) {
       const args = {id, settings: recipe, bound: size};
-      let region = main && size === 0 && !whole && rawInfo && !showingBefore && !tools.comparison()
+      let region = main && (size === 0 || gestureRender) && !whole && rawInfo && !showingBefore && !tools.comparison()
         && tools.matchesDisplayedGeometry(recipe) ? viewport() : undefined;
       let result: DevelopedPreview;
       if (region) {
         flight.viewport = true;
         // The overview supplies current colors while panning and a whole-photo histogram.
         // A finished drag draft or a prior pan usually already supplies it.
-        if (!overviewRecipe || !equal(recipe.crop, overviewRecipe.crop)) {
+        if (!gestureRender && (!overviewRecipe || !equal(recipe.crop, overviewRecipe.crop))) {
           const overview = await draft(recipe);
           if (!await display(recipe, overview, true)) throw new Error('Preview cancelled');
           region = viewport();
@@ -625,9 +627,9 @@ export function createDevelop({
           const first = await invoke('develop_preview', {...args, region}).catch(() => null);
           if (!current()) throw new Error('Preview cancelled');
           if (first && !first.region) return {result:first, size};
-          if (first && await showRegion(first, current).catch(() => false)) {
+          if (first && await showRegion(first, current, gestureRender).catch(() => false)) {
             tiled = true;
-            if (!overviewRecipe || !equal(recipe, overviewRecipe)) {
+            if (!gestureRender && (!overviewRecipe || !equal(recipe, overviewRecipe))) {
               // A slow whole-photo draft must never delay sharp pixels or the next pan.
               void draft(recipe).then(overview => display(recipe, overview, true, true)).catch(() => {});
             }
@@ -1014,8 +1016,11 @@ export function createDevelop({
   buttons();
   return {
     get active() { return active; },
+    get ready() { return active && !!settings && !loading; },
     get grayPicking() { return grayMode !== 'off'; },
     sampleGray,
+    applyBuiltin: tools.applyBuiltin,
+    compareSettings: tools.reference,
     get dirty() { return dirty() || Boolean(pendingSync); },
     get busy() { return loading || saving || exporting || leaving || Boolean(gesture); },
     select,

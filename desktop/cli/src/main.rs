@@ -76,7 +76,7 @@ struct Call {
     /// Read a JSON object from a file, or from standard input with '-'.
     #[arg(long)]
     input: Option<PathBuf>,
-    /// Save a JPEG preview (otherwise the JSON result) to a new file.
+    /// Save a JPEG or PNG preview (otherwise the JSON result) to a new file.
     #[arg(long)]
     out: Option<PathBuf>,
     /// Require the catalog path returned by get_app_state or preview_photo.
@@ -258,7 +258,7 @@ fn result_value(
         .unwrap_or_else(|| json!({"content":response.content}));
     if let Some((path, mut file)) = output {
         if let Some(image) = image {
-            ensure!(image.mime_type == "image/jpeg", "Expected a JPEG image");
+            ensure!(matches!(image.mime_type.as_str(), "image/jpeg" | "image/png"), "Expected a JPEG or PNG image");
             let bytes = STANDARD.decode(&image.data)?;
             file.write_all(&bytes)?;
         } else {
@@ -275,10 +275,11 @@ fn result_value(
 }
 
 fn job_exit(job: &Value) -> u8 {
-    let failed_items = job
-        .pointer("/result/errors")
-        .and_then(Value::as_array)
-        .is_some_and(|errors| !errors.is_empty());
+    let failed_items = ["/result/errors", "/result/scan/errors"].iter().any(|path| {
+        job.pointer(path)
+            .and_then(Value::as_array)
+            .is_some_and(|errors| !errors.is_empty())
+    });
     let failed_previews = job
         .pointer("/result/previews/failed")
         .and_then(Value::as_u64)

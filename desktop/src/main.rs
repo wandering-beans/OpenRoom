@@ -346,8 +346,9 @@ fn cached_preview(request: &RenderRequest) -> Option<Preview> {
     if !request.image.is_file() {
         return None;
     }
-    let _ = std::fs::File::open(&request.image).and_then(|f| f.set_modified(SystemTime::now()));
-    let _ = std::fs::File::open(&request.metadata).and_then(|f| f.set_modified(SystemTime::now()));
+    for path in [&request.image, &request.metadata] {
+        let _ = std::fs::File::options().write(true).open(path).and_then(|f| f.set_modified(SystemTime::now()));
+    }
     Some(Preview {
         path: request.image.to_string_lossy().into_owned(),
         ..value
@@ -761,11 +762,13 @@ fn main() {
             develop::develop_history,
             develop::history_settings,
             catalogs::choose_catalog,
+            catalogs::select_picked_catalog,
             catalogs::catalog_needs_creation,
             catalogs::restart_catalog,
             develop::develop_preview,
             develop::recipe_thumbnail,
             develop::gray_point::gray_point_balance,
+            develop::gray_point::gray_point_patch,
             develop::warm_develop_preview,
             develop::stored_develop_preview,
             develop::cancel_develop_preview,
@@ -936,7 +939,7 @@ mod tests {
             .items
             .remove(0);
         let cached = render(db.clone(), cache.clone(), renderer.clone(), item.id, false).unwrap();
-        std::fs::File::open(&path)
+        std::fs::File::options().write(true).open(&path)
             .unwrap()
             .set_modified(SystemTime::now() + Duration::from_secs(1))
             .unwrap();

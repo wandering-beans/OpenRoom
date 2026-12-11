@@ -240,7 +240,7 @@ impl Session {
 
     /// Reproject the current demosaic. Regions are in full-size, oriented sensor coordinates.
     pub fn render_view(&mut self, adjustments: &Adjustments, bound: u32, region: Option<[u32; 4]>) -> Result<Rendered> {
-        ensure!(bound <= 4096 && (region.is_none() || bound == 0), "Invalid RAW preview view");
+        ensure!(bound <= 4096 && (region.is_none() || matches!(bound, 0 | 384)), "Invalid RAW preview view");
         let _guard = ENGINE
             .lock()
             .map_err(|_| anyhow::anyhow!("rtengine session failed"))?;

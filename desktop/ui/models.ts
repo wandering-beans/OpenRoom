@@ -122,10 +122,24 @@ export interface PreviewProgress { total: number; ready: number; generated: numb
 export interface ScanProgress { visited: number; indexed: number; unchanged: number; missing: number; errors: string[]; cancelled: boolean }
 export interface IndexProgress { after: number; processed: number; failed: number; remaining: boolean }
 export interface Facet { value: string; count: number }
-export type WorkflowRequest = { action: 'list'; item_id: number | null } | { action: 'store'; item_id: number | null; name: string; settings: Settings; fields: string[] } | { action: 'rename'; id: number; name: string } | { action: 'delete'; id: number } | { action: 'rename_history'; item_id: number; id: number; name: string } | { action: 'apply'; ids: number[]; settings: Settings; fields: string[] };
+export type WorkflowRequest = { action: 'list'; item_id: number | null } | { action: 'store'; item_id: number | null; name: string; settings: SettingsPatch; fields: string[] } | { action: 'rename'; id: number; name: string } | { action: 'delete'; id: number } | { action: 'rename_history'; item_id: number; id: number; name: string } | { action: 'apply'; ids: number[]; settings: Settings; fields: string[] };
 export type WorkflowResult<R extends WorkflowRequest> = R['action'] extends 'list' ? SavedRecipe[] : R['action'] extends 'store' ? number : R['action'] extends 'apply' ? number[] : null;
-export interface UiState { selected_ids: number[]; active_id: number | null; view: ViewMode | 'develop'; query: Query; unsaved: { annotations: boolean; develop: boolean } }
-export interface McpRequest { name: string; arguments: { ids: number[]; view: ViewMode | 'develop' } }
+export interface UiState {
+  selected_ids: number[]; active_id: number | null; view: ViewMode | 'develop'; query: Query;
+  unsaved: {annotations:boolean; develop:boolean};
+  display: {zoom:number; panels:Record<'left' | 'right' | 'bottom' | 'top' | 'filters', boolean>};
+}
+export interface McpRequest {
+  name: string;
+  remaining_ms: number;
+  arguments: {
+    ids: number[]; id: number; view: ViewMode | 'develop'; mode?: string; action?: string;
+    create?: boolean; install?: boolean; language?: 'ja' | 'en'; enabled?: boolean; port?: number;
+    query?: Partial<Query>; zoom?: number; center?: Point; panel?: string; visible?: boolean;
+    point?: Point; kind?: string; index?: number; preset?: string; snapshot_id?: number;
+    name?: string; root_id?: number; root_ids?: number[]; folder?: string; history_id?: number;
+  };
+}
 export interface McpResult { updated_ids?: number[]; ui_updated?: boolean; ui_error?: string; [key: string]: unknown }
 export interface McpJob { kind: string; status: string; error?: string }
 export type ErrorHandler = (failure: unknown) => void;

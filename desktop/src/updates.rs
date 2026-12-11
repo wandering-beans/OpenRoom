@@ -269,7 +269,7 @@ fn ensure_idle(app: &tauri::AppHandle) -> Reply<()> {
 }
 
 #[tauri::command]
-pub async fn install_app_update(app: tauri::AppHandle, state: State<'_, UpdateState>) -> Reply<()> {
+pub async fn install_app_update(app: tauri::AppHandle, state: State<'_, UpdateState>, expected_version: Option<String>) -> Reply<()> {
     // Only a packaged app may replace itself; never replace a development target directory.
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let target = update_target()?;
@@ -279,6 +279,9 @@ pub async fn install_app_update(app: tauri::AppHandle, state: State<'_, UpdateSt
     ensure_idle(&app)?;
     let mut pending = state.pending.try_lock().map_err(|_| "更新処理が進行中です。")?;
     let update = pending.as_ref().ok_or("先に更新を確認してください。")?;
+    if expected_version.as_ref().is_some_and(|version| version != &update.version) {
+        return Err("更新バージョンが変わりました。もう一度更新を確認してください。".into());
+    }
     validate_release(update)?;
     let mut downloaded = 0;
     let mut emitted = 0;

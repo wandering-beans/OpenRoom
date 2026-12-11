@@ -19,6 +19,7 @@ pub struct UiRequest {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    pub remaining_ms: u64,
 }
 struct Pending {
     request: UiRequest,
@@ -27,6 +28,7 @@ struct Pending {
     executing: bool,
     operation_error: Option<anyhow::Error>,
     stop: CancellationToken,
+    client: CancellationToken,
     reply: oneshot::Sender<Result<Value>>,
 }
 #[derive(Default)]
@@ -42,31 +44,42 @@ impl Bridge {
         name: String,
         arguments: Value,
         stop: CancellationToken,
+        client: CancellationToken,
     ) -> Result<Value> {
-        let _serial = self.serial.lock().await;
+        let _serial = tokio::select! {
+            guard = self.serial.lock() => guard,
+            _ = client.cancelled() => anyhow::bail!("MCP request cancelled"),
+        };
         ensure!(!stop.is_cancelled(), "MCP server is stopped");
+        let timeout = Duration::from_secs(match name.as_str() {
+            "request_photo_removal" | "request_catalog_switch" | "request_update" | "preferences_action" => 120,
+            _ => 30,
+        });
         let id = format!("ui-{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
         let request = UiRequest {
             id: id.clone(),
             name,
             arguments,
+            remaining_ms: timeout.as_millis() as u64,
         };
         let (reply, mut receiver) = oneshot::channel();
         self.pending.lock().unwrap().insert(
             id.clone(),
             Pending {
                 request: request.clone(),
-                deadline: Instant::now() + Duration::from_secs(30),
+                deadline: Instant::now() + timeout,
                 claimed: false,
                 executing: false,
                 operation_error: None,
                 stop,
+                client: client.clone(),
                 reply,
             },
         );
         let _cleanup = PendingGuard {
             bridge: self.clone(),
             id: id.clone(),
+            app: app.cloned(),
         };
         if let Some(app) = app
             && let Err(error) = app.emit("mcp-request", &request)
@@ -75,12 +88,19 @@ impl Bridge {
             return Err(error.into());
         }
         let result = tokio::select! {
-            result=&mut receiver=>result,
-            _=tokio::time::sleep(Duration::from_secs(30))=>{
+            result = &mut receiver => Some(result),
+            _ = tokio::time::sleep(timeout) => None,
+            _ = client.cancelled() => None,
+        };
+        let result = match result {
+            Some(reply) => reply,
+            None => {
                 {
-                    let mut pending=self.pending.lock().unwrap();
-                    let executing=pending.get(&id).is_some_and(|request|request.executing);
-                    if !executing {pending.remove(&id);return Err(anyhow::anyhow!("UI request expired; no MCP change was executed"));}
+                    let mut pending = self.pending.lock().unwrap();
+                    if pending.get(&id).is_some_and(|request| !request.executing) {
+                        pending.remove(&id);
+                        anyhow::bail!("UI request expired or cancelled; no MCP change was executed");
+                    }
                 }
                 tokio::time::timeout(Duration::from_secs(120), receiver).await
                     .context("UI response lost after execution started; inspect the catalog before retrying")?
@@ -95,11 +115,13 @@ impl Bridge {
             .get_mut(id)
             .ok_or_else(|| anyhow::anyhow!("UI request expired"))?;
         ensure!(
-            !request.claimed && Instant::now() < request.deadline,
+            !request.claimed && !request.client.is_cancelled() && Instant::now() < request.deadline,
             "UI request expired or already claimed"
         );
         request.claimed = true;
-        Ok(request.request.clone())
+        let mut claimed = request.request.clone();
+        claimed.remaining_ms = request.deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+        Ok(claimed)
     }
     pub fn begin(&self, id: &str) -> Result<UiRequest> {
         let mut pending = self.pending.lock().unwrap();
@@ -110,6 +132,7 @@ impl Bridge {
             request.claimed
                 && !request.executing
                 && !request.stop.is_cancelled()
+                && !request.client.is_cancelled()
                 && Instant::now() < request.deadline,
             "UI request expired or already executed"
         );
@@ -132,11 +155,10 @@ impl Bridge {
             .remove(id)
             .ok_or_else(|| anyhow::anyhow!("UI request expired"))?;
         let error = pending.operation_error.or_else(|| error.map(anyhow::Error::msg));
-        let _ = pending.reply.send(match error {
+        pending.reply.send(match error {
             Some(error) => Err(error),
             None => Ok(value),
-        });
-        Ok(())
+        }).map_err(|_| anyhow::anyhow!("MCP client disconnected before acknowledgement"))
     }
     #[cfg(test)]
     pub fn queued(&self) -> Vec<UiRequest> {
@@ -168,10 +190,14 @@ use anyhow::Context;
 struct PendingGuard {
     bridge: Arc<Bridge>,
     id: String,
+    app: Option<tauri::AppHandle>,
 }
 impl Drop for PendingGuard {
     fn drop(&mut self) {
         self.bridge.pending.lock().unwrap().remove(&self.id);
+        if let Some(app) = &self.app {
+            let _ = app.emit("mcp-request-closed", &self.id);
+        }
     }
 }
 
@@ -190,12 +216,14 @@ mod tests {
                     id: "expired".into(),
                     name: "set_view".into(),
                     arguments: Value::Null,
+                    remaining_ms: 0,
                 },
                 deadline: Instant::now(),
                 claimed: false,
                 executing: false,
                 operation_error: None,
                 stop: CancellationToken::new(),
+                client: CancellationToken::new(),
                 reply,
             },
         );

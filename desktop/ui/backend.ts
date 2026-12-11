@@ -52,13 +52,13 @@ export interface Commands {
   take_startup_update_check: { args: undefined; result: boolean };
   app_version: { args: undefined; result: string };
   check_app_update: { args: undefined; result: AvailableUpdate | null };
-  install_app_update: { args: undefined; result: void };
+  install_app_update: { args: { expectedVersion?: string }; result: void };
   roots: { args: undefined; result: Root[] };
   folders: { args: undefined; result: Folder[] };
   relink_folder: { args: { selection: FolderSelection }; result: { linked: number; not_found: number; conflicts: number; unreadable: number; first_id: number | null } | null };
   plan_disk_removal: { args: { selection: CatalogRemoval }; result: TrashPlan };
   trash_photos: { args: { plan: TrashPlan }; result: { removed: number; failed: number; errors: string[] } };
-  remove_from_catalog: { args: { selection: CatalogRemoval }; result: number };
+  remove_from_catalog: { args: { selection: CatalogRemoval; generation?: number }; result: number };
   search: { args: { query: Query; cursor: Cursor | null }; result: Page };
   count: { args: { query: Query }; result: number };
   detail: { args: { id: number }; result: Detail };
@@ -66,7 +66,8 @@ export interface Commands {
   set_photo_attributes: { args: { ids: number[]; rating: number | null; flag: number | null; label: string | null }; result: void };
   catalog_path: { args: undefined; result: string };
   catalog_needs_creation: { args: undefined; result: boolean };
-  choose_catalog: { args: { create: boolean }; result: string | null };
+  choose_catalog: { args: { create: boolean; pickOnly?: boolean }; result: string | null };
+  select_picked_catalog: { args: { create: boolean; path: string }; result: string };
   restart_catalog: { args: undefined; result: void };
   reveal_catalog: { args: undefined; result: void };
   save_catalog_copy: { args: undefined; result: string | null };
@@ -90,6 +91,7 @@ export interface Commands {
   history_settings: { args: { id: number; historyId: number }; result: Settings };
   develop_preview: { args: { id: number; settings: Settings; bound: number; region?: PreviewRegion }; result: DevelopedPreview };
   gray_point_balance: { args: { id: number; settings: Settings; point: [number, number] }; result: [number, number] };
+  gray_point_patch: { args: { id: number; settings: Settings; point: [number, number] }; result: SettingsPatch };
   recipe_thumbnail: { args: { id: number; settings: Settings; bound?: number }; result: DevelopedPreview };
   warm_develop_preview: { args: { id: number; settings: Settings }; result: void };
   stored_develop_preview: { args: { id: number; revision: number; navigation?: boolean }; result: Preview | null };

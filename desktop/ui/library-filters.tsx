@@ -274,6 +274,7 @@ export function createLibraryFilters({
         });
         sync();
         loadFacets();
+        if (mode === 'color' || filters.photo_color) void indexColors();
       }
     },
     refresh() {

@@ -27,8 +27,7 @@ function orient([x, y]: Point, s: Settings, inverse: boolean): Point {
   return [x, y];
 }
 
-function previewPixels() {
-  const image = $('full-image');
+function previewPixels(image: HTMLImageElement) {
   if (!image.naturalWidth) return null;
   const canvas = document.createElement('canvas');
   const scale = 256 / Math.max(image.naturalWidth, image.naturalHeight);
@@ -51,9 +50,10 @@ function previewPixels() {
   return { data, index };
 }
 
-function sampleSource(spot: RepairSpot, s: Settings, previous?: Point): Point {
-  const rect = $('develop-overlay').getBoundingClientRect();
+export function sampleSource(spot: RepairSpot, s: Settings, retry = false, image = $('full-image'),
+  rect: Pick<DOMRect, 'width' | 'height'> = $('develop-overlay').getBoundingClientRect()): Point {
   if (!rect.width || !rect.height) return spot.source;
+  const previous = retry ? orient(spot.source, s, false) : undefined;
   const radius = spot.radius * Math.min(rect.width, rect.height);
   const rx = radius / rect.width, ry = radius / rect.height;
   const target = orient(spot.target, s, false);
@@ -67,7 +67,7 @@ function sampleSource(spot: RepairSpot, s: Settings, previous?: Point): Point {
     return [inset - min, 1 - inset - max];
   }
   const [left, right] = bounds(xs, rx), [top, bottom] = bounds(ys, ry);
-  const pixels = previewPixels();
+  const pixels = previewPixels(image);
   // Match the brush perimeter at several positions along the finished stroke.
   const probes: Point[] = [];
   for (let j = 0, count = Math.min(9, path.length); j < count; j++) {
@@ -186,7 +186,7 @@ export function createRepairTool(
     const spot = s?.repairs[index];
     if (!s || !spot) return;
     if (!viewReady(s)) return;
-    const source = sampleSource(spot, s, orient(spot.source, s, false));
+    const source = sampleSource(spot, s, true);
     if (source[0] === spot.source[0] && source[1] === spot.source[1]) return;
     edit((current) => { current.repairs[index].source = source; }, t('参照元を選び直す'));
   }

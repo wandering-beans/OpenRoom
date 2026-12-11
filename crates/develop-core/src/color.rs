@@ -6,8 +6,12 @@ use crate::Settings;
 ))]
 #[path = "gpu.rs"]
 mod gpu;
+#[cfg(all(target_os = "windows", feature = "direct3d", feature = "rtengine"))]
+pub(crate) use gpu::release_input;
 
 pub struct ColorTransform {
+    #[cfg(all(target_os = "windows", feature = "direct3d"))]
+    pub(crate) input_generation: u64,
     /// Tile origin and canvas size in cropped output pixels.
     pub(crate) preview_view: Option<[u32; 4]>,
     camera_saturation: f32,
@@ -100,6 +104,8 @@ impl ColorTransform {
         let wide_profile = moxcms::ColorProfile::new_pro_photo_rgb();
         let active_grades = settings.grading.map(|[_, s, l]| s != 0. || l != 0.);
         Self {
+            #[cfg(all(target_os = "windows", feature = "direct3d"))]
+            input_generation: 0,
             preview_view: None,
             camera_saturation: 1.,
             raster: None,

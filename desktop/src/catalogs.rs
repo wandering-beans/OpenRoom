@@ -92,6 +92,7 @@ pub async fn choose_catalog(
     state: State<'_, AppState>,
     selection: State<'_, CatalogSelection>,
     create: bool,
+    pick_only: Option<bool>,
 ) -> Reply<Option<String>> {
     if state.scanning.load(Ordering::SeqCst) || state.library.batch.try_lock().is_err() {
         return Err("読み込みが終わってから切り替えてください。".into());
@@ -121,16 +122,32 @@ pub async fn choose_catalog(
         let Some(chosen) = chosen else {
             return Ok(None);
         };
-        let path = prepare_catalog(
-            &chosen
-                .into_path()
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?,
-            create,
-        )?;
-        remember_catalog(&data, &path)?;
+        let path = chosen.into_path().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if pick_only == Some(true) {
+            return Ok(Some(path.to_string_lossy().into_owned()));
+        }
+        let path = select_catalog(&data, &path, create)?;
         Ok(Some(path.to_string_lossy().into_owned()))
     })
     .await
+}
+
+fn select_catalog(data: &Path, path: &Path, create: bool) -> Result<PathBuf> {
+    let path = prepare_catalog(path, create)?;
+    remember_catalog(data, &path)?;
+    Ok(path)
+}
+
+#[tauri::command]
+pub async fn select_picked_catalog(
+    state: State<'_, AppState>, selection: State<'_, CatalogSelection>, mcp: State<'_, crate::mcp::McpState>,
+    path: PathBuf, create: bool,
+) -> Reply<PathBuf> {
+    if state.scanning.load(Ordering::SeqCst) || state.library.batch.try_lock().is_err() || mcp.has_running_jobs() {
+        return Err("処理が終わってからカタログを切り替えてください。".into());
+    }
+    let data = selection.data.clone();
+    work(move || select_catalog(&data, &path, create)).await
 }
 
 #[tauri::command]

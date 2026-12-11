@@ -325,3 +325,15 @@ index fb97711..8790731 100644
                  /* Build homogeneity maps from the derivatives:         */
  #if defined(__SSE2__) || defined(RT_SIMDE)
                  vfloat eightv = F2V(8.f);
+diff --git a/rtengine/rawimage.cc b/rtengine/rawimage.cc
+index 9d4092e..74d707f 100644
+--- a/rtengine/rawimage.cc
++++ b/rtengine/rawimage.cc
+@@ -640,2 +640,3 @@ int RawImage::loadRaw(bool loadData, unsigned int imageNum, bool closeFile, Prog
+             libraw->imgdata.rawparams.shot_select = shot_select;
++            libraw->recycle_datastream();
+             err = libraw->open_buffer(ifp->data, ifp->size);
+@@ -923,2 +924,3 @@ int RawImage::loadRaw(bool loadData, unsigned int imageNum, bool closeFile, Prog
+ 
++            libraw->recycle_datastream();
+             int err = libraw->open_buffer(ifp->data, ifp->size);

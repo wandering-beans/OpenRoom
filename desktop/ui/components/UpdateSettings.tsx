@@ -21,6 +21,17 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate }: 
   const busy = useRef(false);
 
   useEffect(() => {
+    const changed = (event: Event) => {
+      const enabled = (event as CustomEvent<boolean>).detail;
+      autoUpdateEnabled.current = enabled;
+      setAutoUpdate(enabled);
+      if (!enabled) setPendingAuto(false);
+    };
+    document.addEventListener('auto-update-changed', changed);
+    return () => document.removeEventListener('auto-update-changed', changed);
+  }, []);
+
+  useEffect(() => {
     let disposed = false;
     let unlisten: Unlisten | undefined;
     command('get_auto_update').then(async enabled => {
@@ -96,7 +107,7 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate }: 
       await prepareUpdate();
       if (!installed) {
         setStatus(t('更新をダウンロードしています…'));
-        await command('install_app_update');
+        await command('install_app_update', {expectedVersion:available?.version});
         setInstalled(true);
       }
       setStatus(t('更新を適用しました。再起動しています…'));

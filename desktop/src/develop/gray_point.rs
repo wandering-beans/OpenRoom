@@ -95,6 +95,29 @@ pub async fn gray_point_balance(
     settings: Settings,
     point: [f32; 2],
 ) -> Reply<[f32; 2]> {
+    measure_balance(state, develop, id, settings, point).await.map(|(balance, _)| balance)
+}
+
+#[tauri::command]
+pub async fn gray_point_patch(
+    state: State<'_, AppState>,
+    develop: State<'_, DevelopState>,
+    id: i64,
+    settings: Settings,
+    point: [f32; 2],
+) -> Reply<serde_json::Value> {
+    let ([temperature, tint], reference) = measure_balance(state, develop, id, settings, point).await?;
+    Ok(match reference {
+        Some(reference) => serde_json::json!({"raster_temperature":temperature, "raster_tint":tint,
+            "raster_reference_temperature":reference, "temperature":0, "tint":0}),
+        None => serde_json::json!({"raw_temperature":temperature, "raw_tint":tint, "temperature":0, "tint":0}),
+    })
+}
+
+async fn measure_balance(
+    state: State<'_, AppState>, develop: State<'_, DevelopState>, id: i64,
+    settings: Settings, point: [f32; 2],
+) -> Reply<([f32; 2], Option<f32>)> {
     if !point.iter().all(|v| (0. ..=1.).contains(v)) {
         return Err("Invalid gray point".into());
     }
@@ -169,7 +192,7 @@ pub async fn gray_point_balance(
                     probe.raw_temperature = Some(k);
                     probe.raw_tint = t;
                     sample(&render(&probe)?.0.image, point)
-                })
+                }).map(|balance| (balance, None))
             } else {
                 let reference = settings.raster_reference_temperature.unwrap_or_else(|| {
                     if settings.raster_temperature.is_some() {
@@ -178,7 +201,7 @@ pub async fn gray_point_balance(
                         base.raster_wb_temperature.unwrap_or(6504.)
                     }
                 });
-                engine::raster_gray_point(rgb, reference).context(UNREACHABLE)
+                engine::raster_gray_point(rgb, reference).context(UNREACHABLE).map(|balance| (balance, Some(reference)))
             }
         })
     })

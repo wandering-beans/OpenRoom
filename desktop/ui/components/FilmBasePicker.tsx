@@ -5,7 +5,7 @@ import { errorText, t } from '../i18n';
 import type { Point, Settings } from '../models';
 
 // Average a small patch at native preview resolution, ignoring transparent and clipped pixels.
-function sampleBase(image: HTMLImageElement, [x, y]: Point): Settings['film_base'] {
+export function sampleBase(image: HTMLImageElement, [x, y]: Point): Settings['film_base'] {
   const cx = Math.min(image.naturalWidth - 1, Math.floor(x * image.naturalWidth));
   const cy = Math.min(image.naturalHeight - 1, Math.floor(y * image.naturalHeight));
   const left = Math.max(0, cx - 2), top = Math.max(0, cy - 2);

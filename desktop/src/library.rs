@@ -61,9 +61,10 @@ pub async fn remove_from_catalog(
     state: State<'_, AppState>,
     develop: State<'_, crate::develop::DevelopState>,
     selection: advanced_explorer::removal::Removal,
+    generation: Option<i64>,
 ) -> Reply<usize> {
     remove_with_guards(&state, &develop, move |s| {
-        s.library.remove_catalog_items(s, &selection)
+        s.library.remove_catalog_items_at_generation(s, &selection, generation)
     })
     .await
 }

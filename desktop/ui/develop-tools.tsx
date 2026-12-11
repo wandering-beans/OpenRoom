@@ -16,8 +16,10 @@ interface GradientEdit { original: Shape; index: number; handle: GradientHandle 
 interface Drag { overlay?: ReturnType<typeof liveBrush>; gradient?: GradientEdit; start: Point; end: Point; original?: Crop; crop?: Crop; anchor?: Point; direction?: Point; ratio?: number; handle?: string; shape?: Shape; pan?: { bounds: DOMRect; offset: Point } }
 import { element as $, context2d } from './dom';
 import { t } from './i18n';
-import { estimateStraighteningAngle } from "./straighten";
+import { straightenedAngle } from "./straighten";
 import { brushOverlay, fullCrop, maskCoverage } from "./mask-preview";
+export const repairGeometry = {angle:0, perspective_h:0, perspective_v:0, scale:100, distortion:0, aspect:0, aspect_vertical:false, offset_x:0, offset_y:0};
+
 // Interaction tools share the same recipe edits and undo/save path as the sliders.
 
 function liveBrush(mask: Mask | undefined, stroke: Shape, width: number, height: number, crop: Crop, space: MaskSpace, pixels?: Point) {
@@ -219,7 +221,7 @@ export function createDevelopTools({
   const overlayView = createView(svg);
   const repair = createRepairTool(() => get().settings, toolViewReady, edit, interact, finishGesture, () => setMode(''), redrawOverlay, status);
   // Work in original coordinates so changing geometry later cannot move a repair off its blemish.
-  const repairGeometry = {angle:0, perspective_h:0, perspective_v:0, scale:100, distortion:0, aspect:0, aspect_vertical:false, offset_x:0, offset_y:0};
+
   const warped = (s: Settings) => Object.entries(repairGeometry).some(([key,v]) => s[key as keyof typeof repairGeometry] !== v);
   const uncroppedTool = (tool: string) => tool === 'crop' || tool === 'straighten' || tool === 'repair';
   const maskMode = () => Boolean(mode) && !uncroppedTool(mode);
@@ -885,14 +887,9 @@ export function createDevelopTools({
     try {
       const image = $('full-image');
       if (!image.complete || !image.naturalWidth) return;
-      const canvas = document.createElement('canvas');
-      const scale = Math.min(1, 512 / Math.max(image.naturalWidth, image.naturalHeight));
-      canvas.width = Math.round(image.naturalWidth * scale); canvas.height = Math.round(image.naturalHeight * scale);
-      const context = canvas.getContext('2d', {willReadFrequently:true})!;
-      context.drawImage(image, 0, 0, canvas.width, canvas.height);
-      const angle = estimateStraighteningAngle(context.getImageData(0, 0, canvas.width, canvas.height));
+      const angle = straightenedAngle(image, settings.angle);
       if (angle == null) { message(t("水平・垂直の基準を判定できません。定規で線を指定してください。")); return; }
-      edit(s => { s.angle = Math.max(-45, Math.min(45, Math.round((s.angle - angle) * 100) / 100)); }, t("角度の自動補正"));
+      edit(s => { s.angle = angle; }, t("角度の自動補正"));
       message(t("写真の直線を基準に角度を補正しました。"));
     } catch (failure) { error(failure); }
   };
@@ -1337,6 +1334,11 @@ export function createDevelopTools({
     refresh();
   };
   return {
+    applyBuiltin(key: string) {
+      const preset = builtinPresets.find(row => row.id === key);
+      if (!preset) throw Error(t("プリセットが見つかりません"));
+      edit(s => Object.assign(s, recipeSettings('preset', key, s, get().defaults!)), t('プリセット：{0}', preset.name));
+    },
     closeTool() { if (mode) setMode(''); },
     toggleRepair() { setMode(mode === 'repair' ? '' : 'repair'); },
     finishCrop() {

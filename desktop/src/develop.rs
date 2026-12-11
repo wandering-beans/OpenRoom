@@ -284,7 +284,7 @@ fn request(
 ) -> Result<Request> {
     settings.validate()?;
     ensure!(
-        [0, 384, 1600, 4096].contains(&bound),
+        matches!(bound, 0 | 384 | 1600..=4096),
         "Invalid preview size"
     );
     // The shared key revalidates the source and includes modification time, size and file identity.
@@ -336,9 +336,6 @@ impl Request {
     }
 }
 fn cached(request: &Request) -> Option<DevelopedPreview> {
-    if !request.image.is_file() {
-        return None;
-    }
     if std::fs::metadata(&request.metadata).ok()?.len() > 8 * 1024 * 1024 {
         return None;
     }
@@ -354,9 +351,6 @@ fn cached(request: &Request) -> Option<DevelopedPreview> {
     }
     if !engine::raw_profile_is_current(&result.base) {
         return None;
-    }
-    for path in [&request.image, &request.base] {
-        let _ = std::fs::File::open(path).and_then(|file| file.set_modified(SystemTime::now()));
     }
     Some(result)
 }
@@ -564,15 +558,15 @@ fn ready_frame(
 
 enum PreviewTarget {
     Display(u32),
-    Viewport([u32; 4]),
+    Viewport(u32, [u32; 4]),
     RecipePreview(u32),
 }
 
 impl PreviewTarget {
     fn display(bound: u32, region: Option<[u32; 4]>) -> Self {
-        if bound == 0 && let Some(rect) = region && rect[2] != 0 && rect[3] != 0
+        if matches!(bound, 0 | 384) && let Some(rect) = region && rect[2] != 0 && rect[3] != 0
             && u64::from(rect[2]) * u64::from(rect[3]) <= 12_000_000 {
-            return Self::Viewport(rect);
+            return Self::Viewport(bound, rect);
         }
         Self::Display(bound)
     }
@@ -588,7 +582,7 @@ async fn render_preview(
 ) -> Reply<DevelopedPreview> {
     let _foreground = state.library.updates.foreground();
     // Releasing a slider can start the final frame while its last draft is still rendering.
-    let bound = match target { PreviewTarget::Display(bound) | PreviewTarget::RecipePreview(bound) => bound, PreviewTarget::Viewport(_) => 0 };
+    let bound = match target { PreviewTarget::Display(bound) | PreviewTarget::RecipePreview(bound) => bound, PreviewTarget::Viewport(bound, _) => bound };
     let selection = develop.selection_generation.clone();
     let selected_version = selection.load(Ordering::SeqCst);
     let generation = match target {
@@ -606,12 +600,15 @@ async fn render_preview(
         state.cache.clone(),
         state.renderer.clone(),
     );
-    let viewport_request = matches!(target, PreviewTarget::Viewport(_));
+    let viewport_request = matches!(target, PreviewTarget::Viewport(..));
     let (request, hit) = work({
         let settings = settings.clone();
+        let library = state.library.clone();
         move || {
             let request = request(db, cache, renderer, id, &settings, bound)?;
-            let hit = if bound == 384 || viewport_request { None } else { cached(&request) };
+            let hit = if bound == 384 || viewport_request { None } else {
+                library.read_displayed_work([&request.image, &request.base], || cached(&request))
+            };
             Ok((request, hit))
         }
     })
@@ -688,14 +685,14 @@ async fn render_preview(
     }
     #[cfg(desktop_rtengine)]
     let region = match target {
-        PreviewTarget::Viewport(rect) if uses_raw_worker(&request.source) && settings.can_render_region() => Some(rect),
+        PreviewTarget::Viewport(_, rect) if uses_raw_worker(&request.source) && settings.can_render_region() => Some(rect),
         _ => None,
     };
     #[cfg(not(desktop_rtengine))]
     let region = None;
     // An obsolete small display frame can finish in its worker, keeping the decoded RAW
     // for the next edit. Full-image and reference renders still yield immediately.
-    let (interrupt_generation, interrupt_version) = if matches!(target, PreviewTarget::Display(384 | 1600 | 4096)) || region.is_some() {
+    let (interrupt_generation, interrupt_version) = if matches!(target, PreviewTarget::Display(384 | 1600..=4096)) || region.is_some() {
         (selection, selected_version)
     } else {
         (generation.clone(), version)
@@ -713,7 +710,7 @@ async fn render_preview(
                 let cancelled = || generation.load(Ordering::SeqCst) != version;
                 let interrupt = || interrupt_generation.load(Ordering::SeqCst) != interrupt_version;
                 let Some((rendered, mut info)) = ready_frame(&request, &settings, bound, region,
-                    matches!(target, PreviewTarget::Display(384)), &resident, &cancelled, &interrupt)? else {
+                    matches!(target, PreviewTarget::Display(384) | PreviewTarget::Viewport(384, _)), &resident, &cancelled, &interrupt)? else {
                     return Ok(None);
                 };
                 ensure!(!cancelled(), "現像対象が変更されました。");
@@ -776,7 +773,7 @@ async fn render_preview(
                     ensure!(current.image == request.source_key, "生成中に原本が変更されました。");
                     Ok(())
                 };
-                if let Some(hit) = cached(&request) {
+                if let Some(hit) = copied.library.read_displayed_work([&request.image, &request.base], || cached(&request)) {
                     check_source()?;
                     return Ok(hit);
                 }
@@ -791,7 +788,7 @@ async fn render_preview(
                 let png = job.path().join("preview.png");
                 let write_frame = |(rendered, info): (engine::RenderedImage, BaseInfo)| -> Result<_> {
                     ensure!(!cancelled(), "現像対象が変更されました。");
-                    if binary && matches!(bound, 0 | 4096) && info.raw.is_some() {
+                    if binary && matches!(bound, 0 | 1601..=4096) && info.raw.is_some() {
                         advanced_explorer_media::write_display_preview(&png, &rendered.image)?;
                     } else {
                         advanced_explorer_media::write_preview(&png, &rendered.image)?;
@@ -799,9 +796,9 @@ async fn render_preview(
                     Ok((rendered.info, info))
                 };
                 #[cfg(desktop_rtengine)]
-                let (frame_info, mut info) = if matches!(bound, 0 | 1600 | 4096) && uses_raw_worker(&request.source) {
+                let (frame_info, mut info) = if matches!(bound, 0 | 1600..=4096) && uses_raw_worker(&request.source) {
                     let interrupt = || interrupt_generation.load(Ordering::SeqCst) != interrupt_version;
-                    if binary && matches!(bound, 0 | 4096) {
+                    if binary && matches!(bound, 0 | 1601..=4096) {
                         let matched = request.camera_match();
                         let result = crate::rtengine_worker::write_raw_display(&request.source, bound,
                             matched.as_ref().and_then(|m| m.gain), &settings, png.clone(), &cancelled, &interrupt)?;
@@ -830,7 +827,7 @@ async fn render_preview(
                 let metadata = job.path().join("preview.json");
                 std::fs::write(&metadata, serde_json::to_vec(&frame)?)?;
                 check_source()?;
-                copied.library.publish_work(&copied, || {
+                copied.library.publish_work(&copied, Some([&request.image, &request.base]), || {
                     ensure!(!cancelled(), "現像対象が変更されました。");
                     if staged_base.exists() {
                         std::fs::rename(staged_base.with_extension("json"), &request.base_info)?;
