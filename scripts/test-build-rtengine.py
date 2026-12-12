@@ -78,8 +78,10 @@ class BuildTests(unittest.TestCase):
     def test_added_hunks_upgrade_a_build_with_overlapping_patches(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            git = ["git", "-C", str(root), "-c", "core.autocrlf=false"]
+            git = ["git", "-C", str(root)]
             subprocess.run([*git, "init", "-q"], check=True)
+            # Match build_engine's checkout for the Git processes started by apply_engine_patches.
+            subprocess.run([*git, "config", "core.autocrlf", "false"], check=True)
             source = root / "preview"
             original = "".join(f"line {i}\n" for i in range(20))
             source.write_bytes(original.encode())
