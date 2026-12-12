@@ -86,7 +86,9 @@ jobs:
       - run: python scripts/test-build-rtengine.py
       - run: cargo test --manifest-path crates/rtengine/Cargo.toml --locked
       - run: python scripts/test-rtengine-contract.py .tools/rtengine/build/libopenroom_rtengine.dylib
-      - run: cargo test --manifest-path crates/develop-core/Cargo.toml --locked
+      # On macOS, libtest's progress writes can race the native engine's stdout
+      # redirection on CI pipes. Only serialize the harness, not the renderer.
+      - run: cargo test --manifest-path crates/develop-core/Cargo.toml --locked -- --test-threads=1
       - name: Verify RAW preview reuse after a folder rename
         run: |
           cargo build --manifest-path desktop/Cargo.toml --workspace --locked
