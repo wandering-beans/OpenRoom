@@ -52,14 +52,14 @@ jobs:
             mv "$curl_opt" "$curl_opt.openroom-ci"
             trap 'mv "$curl_opt.openroom-ci" "$curl_opt"' EXIT
           fi
-          for formula in little-cms2 glib zstd; do
+          for formula in little-cms2 glib zstd xz; do
             expected=$(jq -er --arg name "$formula" '.packages[] | select(.name == $name) | .version' licenses/manifest.json)
             prefix=$(brew --prefix "$formula")
             if [[ -d "$prefix" && "$(basename "$(cd "$prefix" && pwd -P)")" != "$expected" ]]; then
               brew uninstall --force --ignore-dependencies "$formula"
             fi
           done
-          brew install aom inih jpeg-turbo libheif pkgconf cmake ninja gtkmm3 fftw libiptcdata lensfun exiv2 little-cms2 libomp librsvg fmt libraw glib zstd
+          brew install aom inih jpeg-turbo libheif pkgconf cmake ninja gtkmm3 fftw libiptcdata lensfun exiv2 little-cms2 libomp librsvg fmt libraw glib zstd xz
       - run: python3 scripts/audit-macos-dependencies.py
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
