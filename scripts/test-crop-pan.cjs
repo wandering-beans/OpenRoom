@@ -22,7 +22,7 @@ module.exports = async function testCropPan(page, url) {
   close(after.y - before.y, 25, 'zoomed photo follows vertical drag');
   assert.equal(await page.textContent('#zoom-level'), '100%', 'drag release keeps actual size');
   await page.mouse.click(x, y);
-  assert.equal(await page.textContent('#zoom-level'), '', 'a click returns to fit');
+  assert.equal(await page.textContent('#zoom-level'), '全体', 'a click returns to fit');
   await page.locator('[data-tool="crop"]').click();
   await page.selectOption('#crop-ratio', '0');
   const overlay = page.locator('#develop-overlay');

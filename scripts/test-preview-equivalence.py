@@ -24,7 +24,7 @@ def worker(binary):
         process.wait(timeout=10)
 
 
-def render(process, source, bound, settings):
+def render(process, source, bound, settings, *, region=None, shared_draft=False):
     timed_out = threading.Event()
     def timeout():
         timed_out.set()
@@ -33,12 +33,16 @@ def render(process, source, bound, settings):
     timer.start()
     try:
         request = {'source': str(source.resolve()), 'bound': bound, 'settings': settings, 'bytes': 0}
+        if region is not None:
+            request['region'] = region
+        if shared_draft:
+            request['shared_draft'] = True
         process.stdin.write(json.dumps(request).encode() + b'\n')
         process.stdin.flush()
         header = json.loads(process.stdout.readline())
         assert not header.get('error'), header
         info = header['info']
-        assert 0 < info['width'] * info['height'] <= 64000000
+        assert 0 < info['width'] * info['height'] <= 120000000
         assert header['bytes'] == info['width'] * info['height'] * 4
         pixels = process.stdout.read(header['bytes'])
         assert len(pixels) == header['bytes'], 'Truncated resident preview'

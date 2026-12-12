@@ -108,9 +108,9 @@ export function createLibraryFilters({
   function renderHeader() {
     const custom = filters.photo_color || Object.values(filters.metadata).some(values => values.length) || filters.flags.length || filters.labels.length || filters.extensions.length || $('rating-filter').value !== '' || $('search').value;
     headerView.render(<>
-      <strong>{t('ライブラリフィルター：')}</strong><nav id="filter-tabs" aria-label={t('フィルターの種類')}>
+      <strong>{t('ライブラリフィルター：')}</strong><nav id="filter-tabs" className="tool-row" aria-label={t('フィルターの種類')}>
         {(['text', 'attribute', 'metadata', 'color', 'none'] as const).map((key, index) => <button key={key} data-mode={key} aria-pressed={mode === key} onClick={() => setMode(key)}>{[t('テキスト'), t('属性'), t('メタデータ'), t('色検索'), t('なし')][index]}</button>)}
-      </nav><span id="filter-summary">{custom ? t('カスタムフィルター') : t('フィルターなし')}</span>
+      </nav><span id="filter-summary">{custom ? t('カスタムフィルター') : t('絞り込みなし')}</span>
       <div id="metadata-index-status" hidden={mode !== 'metadata'}><span id="metadata-index-message" />
         <button id="metadata-index" aria-label={t('メタデータを更新')} title={t('メタデータを更新')} onClick={() => { void index(); }}>↻</button>
         <button id="metadata-index-cancel" hidden onClick={() => { stop = true; restart = false; invoke('cancel_metadata_index').catch(error); }}>{t('中止')}</button>
@@ -120,17 +120,23 @@ export function createLibraryFilters({
   function renderAttributes() {
     const rating = $('rating-filter').value;
     attributeView.render(<>
-      <span>{t('フラグ：')}</span><div id="flag-filters">{([1, 0, -1] as const).map((value, index) => {
-        const label = [t('採用'), t('フラグなし'), t('除外')][index];
-        return <button key={value} title={label} aria-label={label + t('で絞り込み')} data-flag={value} aria-pressed={filters.flags.includes(value)} onClick={() => { toggle(filters.flags, value); changed(); }}>
-          <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d={value === -1 ? "M5 21V3m0 1c5-4 9 4 14 0v7M14 14l7 7m0-7-7 7" : "M5 21V3m0 1c5-4 9 4 14 0v10c-5 4-9-4-14 0"} fill={value === 1 ? "currentColor" : undefined} /></svg>
-        </button>;
-      })}</div>
-      <span>{t('評価：')}</span><select id="rating-mode" aria-label={t('評価の条件')} value={filters.rating_mode} onChange={event => { filters.rating_mode = event.currentTarget.value; changed(); }}><option value="gte">≥</option><option value="eq">＝</option><option value="lte">≤</option></select>
-      <div id="filter-stars" className="rating-stars">{Array.from({length: 6}, (_, value) => <button key={value} aria-label={t('評価{0}で絞り込み', value)} data-rating={value} className={rating !== '' && value <= Number(rating) ? 'rated' : ''} onClick={() => { $('rating-filter').value = String(value); changed(); }}>
-        {value ? <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z" /></svg> : '0'}
-      </button>)}</div><button id="rating-clear" onClick={() => { $('rating-filter').value = ''; changed(); }}>{t('解除')}</button>
-      <span>{t('カラー：')}</span><div id="label-filters">{Object.entries(colors).map(([value, label]) => <button key={value} className="color-swatch" data-color={value} aria-label={label + t('で絞り込み')} title={label} aria-pressed={filters.labels.includes(value)} onClick={() => { toggle(filters.labels, value); changed(); }} />)}</div>
+      <div>
+        <span>{t('フラグ：')}</span><div id="flag-filters" className="tool-row">{([1, 0, -1] as const).map((value, index) => {
+          const label = [t('採用'), t('フラグなし'), t('除外')][index];
+          return <button key={value} title={label} aria-label={label + t('で絞り込み')} data-flag={value} aria-pressed={filters.flags.includes(value)} onClick={() => { toggle(filters.flags, value); changed(); }}>
+            <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d={value === -1 ? "M5 21V3m0 1c5-4 9 4 14 0v7M14 14l7 7m0-7-7 7" : "M5 21V3m0 1c5-4 9 4 14 0v10c-5 4-9-4-14 0"} fill={value === 1 ? "currentColor" : undefined} /></svg>{label}
+          </button>;
+        })}</div>
+      </div>
+      <div>
+        <span>{t('評価：')}</span><select id="rating-mode" aria-label={t('評価の条件')} value={filters.rating_mode} onChange={event => { filters.rating_mode = event.currentTarget.value; changed(); }}><option value="gte">≥</option><option value="eq">＝</option><option value="lte">≤</option></select>
+        <div id="filter-stars" className="rating-stars">{Array.from({length: 6}, (_, value) => <button key={value} aria-label={t('評価{0}で絞り込み', value)} data-rating={value} className={rating !== '' && value <= Number(rating) ? 'rated' : ''} onClick={() => { $('rating-filter').value = String(value); changed(); }}>
+          {value ? <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z" /></svg> : '0'}
+        </button>)}</div><button id="rating-clear" onClick={() => { $('rating-filter').value = ''; changed(); }}>{t('解除')}</button>
+      </div>
+      <div>
+        <span>{t('カラー：')}</span><div id="label-filters">{Object.entries(colors).map(([value, label]) => <button key={value} className="color-swatch" data-color={value} aria-label={label + t('で絞り込み')} title={label} aria-pressed={filters.labels.includes(value)} onClick={() => { toggle(filters.labels, value); changed(); }} />)}</div>
+      </div>
     </>);
   }
   function toggle<T>(list: T[], value: T) {

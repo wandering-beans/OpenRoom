@@ -88,11 +88,15 @@ impl ColorTransform {
                 };
                 let mut output = contrast(input, settings.contrast);
                 // Compose monotone mappings; overlapping gains from the original input can reverse highlights.
-                output *=
-                    2f32.powf(settings.highlights * 0.01 * srgb(output).clamp(0., 1.).powi(2));
-                output *=
-                    2f32.powf(settings.shadows * 0.018 * (1. - srgb(output).clamp(0., 1.)).powi(2));
-                output *= 2f32.powf(settings.whites * 0.008 * srgb(output).clamp(0., 1.).powi(4));
+                if settings.highlights != 0. {
+                    output *= 2f32.powf(settings.highlights * 0.01 * srgb(output).clamp(0., 1.).powi(2));
+                }
+                if settings.shadows != 0. {
+                    output *= 2f32.powf(settings.shadows * 0.018 * (1. - srgb(output).clamp(0., 1.)).powi(2));
+                }
+                if settings.whites != 0. {
+                    output *= 2f32.powf(settings.whites * 0.008 * srgb(output).clamp(0., 1.).powi(4));
+                }
                 output = black_point(output, settings.blacks);
                 let haze = settings.dehaze / 100.;
                 ((output - haze * 0.025) / (1. - haze * 0.15)).max(0.)
@@ -100,8 +104,14 @@ impl ColorTransform {
             .collect();
         let film_points: [_; 4] = std::array::from_fn(|i| settings.film_look.and_then(|look| look.curve_points(i)));
         let mixer = settings.film_look.map_or(settings.mixer, |look| look.mixer(settings.mixer));
-        let srgb_profile = moxcms::ColorProfile::new_srgb();
-        let wide_profile = moxcms::ColorProfile::new_pro_photo_rgb();
+        // These standard profile matrices are shared by all photos and masks.
+        static MATRICES: std::sync::OnceLock<[[[f32; 3]; 3]; 2]> = std::sync::OnceLock::new();
+        let [curve_to_wide, curve_from_wide] = *MATRICES.get_or_init(|| {
+            let srgb = moxcms::ColorProfile::new_srgb();
+            let wide = moxcms::ColorProfile::new_pro_photo_rgb();
+            [srgb.transform_matrix(&wide), wide.transform_matrix(&srgb)]
+                .map(|matrix| matrix.v.map(|row| row.map(|v| v as f32)))
+        });
         let active_grades = settings.grading.map(|[_, s, l]| s != 0. || l != 0.);
         Self {
             #[cfg(all(target_os = "windows", feature = "direct3d"))]
@@ -145,14 +155,8 @@ impl ColorTransform {
                     }
                 }).collect()
             }),
-            curve_to_wide: srgb_profile
-                .transform_matrix(&wide_profile)
-                .v
-                .map(|row| row.map(|v| v as f32)),
-            curve_from_wide: wide_profile
-                .transform_matrix(&srgb_profile)
-                .v
-                .map(|row| row.map(|v| v as f32)),
+            curve_to_wide,
+            curve_from_wide,
             mixer,
             has_mixer: mixer.iter().flatten().any(|value| *value != 0.),
             has_global_grading: active_grades[3],

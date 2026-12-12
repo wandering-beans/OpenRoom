@@ -37,8 +37,8 @@ pub fn decode(path: &Path) -> Result<DecodedPhoto> {
     let depth = integer(&mut reader, 2)? as usize;
     let mode = integer(&mut reader, 2)?;
     ensure!(
-        u64::from(width) * u64::from(height) <= 64_000_000,
-        "PSD exceeds 64 megapixels"
+        u64::from(width) * u64::from(height) <= crate::MAX_DEVELOP_PIXELS,
+        "PSD exceeds 120 megapixels"
     );
     ensure!(
         [8, 16, 32].contains(&depth) && [1, 3].contains(&mode),

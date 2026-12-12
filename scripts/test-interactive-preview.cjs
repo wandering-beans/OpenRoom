@@ -31,13 +31,16 @@ module.exports = async function testInteractivePreview(page) {
   await page.click('#develop-before');
   await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('-1600'));
   // Input arrives faster than the renderer. Hold each frame so the ordering is deterministic.
-  const dragStart = await page.evaluate(() => {
+  const dragStart = await page.evaluate(async () => {
+    const start = calls.length;
     window.holdDevelopPreview = true;
     const slider = document.getElementById('develop-exposure');
     slider.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true,pointerId:9}));
     slider.value = '0.15'; slider.dispatchEvent(new Event('input', {bubbles:true}));
-    return calls.length;
+    await Promise.resolve();
+    return {start, dispatched: calls.slice(start).some(c => c.command === 'develop_preview')};
   });
+  assert.ok(dragStart.dispatched, 'the first drag preview must start before the next event or paint');
   await page.waitForFunction(() => typeof window.releaseDevelopPreview === 'function');
   await page.evaluate(() => {
     const slider = document.getElementById('develop-exposure');
@@ -56,7 +59,7 @@ module.exports = async function testInteractivePreview(page) {
   await page.waitForFunction(() => document.getElementById('full-image').src.includes('-0.35-1600'));
   await page.evaluate(() => window.releaseDevelopPreview());
   assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview')
-    .map(c => [c.args.bound,c.args.settings.exposure]), dragStart), [[384,.15],[384,.35],[1600,.35]]);
+    .map(c => [c.args.bound,c.args.settings.exposure]), dragStart.start), [[384,.15],[384,.35],[1600,.35]]);
   for (const bound of [1600, 0]) {
     if (bound === 0) await page.click('#zoom-in');
     await page.waitForFunction(bound => document.getElementById('full-image').src.endsWith(`-${bound}`) && document.getElementById('full-image').complete, bound);
@@ -203,22 +206,58 @@ module.exports = async function testInteractivePreview(page) {
   await page.click('#toggle-filmstrip');
   await page.waitForFunction(() => [...document.querySelectorAll('.film-tile')].length > 8 &&
     [...document.querySelectorAll('.film-tile')].every(tile => tile.querySelector('img')?.naturalWidth));
-  // At 100% the visible RAW tile must use the same rounded edge as the saved crop.
+  // A full-image request (e.g. a photo with a warp) can finish after we returned to Fit.
+  await page.setViewportSize({width: 1200, height: 730});
   await page.goto(new URL('/', page.url()).href);
-  await page.evaluate(async () => {
-    window.rawFixture = true;
-    const {settings, revision} = await __TAURI__.core.invoke('get_develop', {id:1});
-    settings.crop = [.12331, .17411, .09331, .04231];
-    settings.crop_from_end = [true, true];
-    await __TAURI__.core.invoke('save_develop', {id:1, settings, expectedRevision:revision,
-      steps:[{settings, label:'Crop'}], undo:[]});
-  });
   await page.click('#module-develop');
-  await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-')
-    && document.querySelector('#develop-status').textContent === '保存済み');
+  await page.waitForFunction(() => document.getElementById('full-image').src.endsWith('-1600'));
+  const zoomStart = await page.evaluate(() => { window.holdOriginalLoad = true; return calls.length; });
   await page.click('#navigator-100');
-  await page.waitForFunction(() => calls.some(c => c.command === 'develop_preview' && c.args.region));
-  const region = await page.evaluate(() => calls.find(c => c.command === 'develop_preview' && c.args.region).args.region);
-  assert.deepEqual(region, [494, 1045, 373, 254], '4000 × 6000 RAW crop rounded from the right and bottom edges');
+  await page.waitForFunction(() => typeof window.releaseOriginalLoad === 'function');
+  await page.click('#navigator-fit');
+  await page.evaluate(() => window.releaseOriginalLoad());
+  await page.waitForFunction(() => window.originalLoadFinished);
+  await page.waitForTimeout(100);
+  assert.ok((await page.locator('#full-image').getAttribute('src')).endsWith('-1600'),
+    'a late original must not replace an unchanged Fit frame');
+  assert.equal(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview').length, zoomStart),
+    1, 'Fit should reuse its existing pixels');
+  await page.setViewportSize(initialViewport);
+  // At 100% the visible RAW tile must use the same rounded edge as the saved crop.
+  for (const [turns, expected] of [[0, [494, 1045, 373, 254]], [1, [740, 697, 560, 169]]]) {
+    await page.goto(new URL('/', page.url()).href);
+    await page.evaluate(async turns => {
+      window.rawFixture = true;
+      const {settings, revision} = await __TAURI__.core.invoke('get_develop', {id:1});
+      settings.crop = [.12331, .17411, .09331, .04231];
+      settings.quarter_turns = turns; settings.flip_h = !!turns;
+      if (turns) {
+        settings.angle = -8.3;
+        settings.distortion = 12;
+        settings.repairs = [{mode:'heal', target:[.4,.5], source:[.51,.63], radius:.04, feather:.3, opacity:.8}];
+      }
+      settings.crop_from_end = [true, true];
+      await __TAURI__.core.invoke('save_develop', {id:1, settings, expectedRevision:revision,
+        steps:[{settings, label:'Crop'}], undo:[]});
+    }, turns);
+    await page.click('#module-develop');
+    await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-')
+      && document.querySelector('#develop-status').textContent === '保存済み');
+    await page.click('#navigator-100');
+    await page.waitForFunction(() => calls.some(c => c.command === 'develop_preview' && c.args.region));
+    const region = await page.evaluate(() => calls.find(c => c.command === 'develop_preview' && c.args.region).args.region);
+    assert.deepEqual(region, expected, '100% RAW uses the oriented crop rounded from the far edges');
+  }
+  // A larger Fit should prepare its projection without waiting for an edit.
+  await page.setViewportSize({width: 2048, height: 1120});
+  await page.goto(new URL('/', page.url()).href);
+  await page.evaluate(() => { window.rawFixture = true; });
+  await page.click('#module-develop');
+  await page.waitForFunction(() => calls.some(c => c.command === 'warm_develop_preview'));
+  const sizes = await page.evaluate(() => calls.filter(c => c.command === 'develop_preview').map(c => c.args.bound));
+  assert.equal(sizes[0], 1600);
+  assert.equal(sizes.length, 2);
+  assert.ok(sizes[1] > 1600 && sizes[1] <= 2048 && sizes[1] % 128 === 0);
+  assert.ok((await page.locator('#full-image').getAttribute('src')).endsWith('-' + sizes[1]));
   console.log('Interactive preview: lightweight drag, final quality, stable zoom, and superseded render checks passed.');
 };

@@ -173,14 +173,37 @@ impl Settings {
             || self.offset_x != 0. || self.offset_y != 0.
     }
 
-    /// The viewport path maps axis-aligned crops and vignettes to output coordinates
-    /// and supplies neighbors for texture and clarity. Other transforms need a full frame.
+    pub(crate) fn has_orientation(&self) -> bool {
+        self.quarter_turns != 0 || self.flip_h || self.flip_v
+    }
+
+    pub(crate) fn canvas_size(&self, width: u32, height: u32) -> (u32, u32) {
+        if self.quarter_turns % 2 == 1 { (height, width) } else { (width, height) }
+    }
+
+    /// Undo the integer transforms on a rectangle already validated against the canvas.
+    pub(crate) fn source_rect(&self, [x, y, w, h]: [u32; 4], sw: u32, sh: u32) -> [u32; 4] {
+        let (cw, ch) = self.canvas_size(sw, sh);
+        let left = if self.flip_h { cw - x - w } else { x };
+        let top = if self.flip_v { ch - y - h } else { y };
+        match self.quarter_turns {
+            1 => [top, sh - left - w, h, w],
+            2 => [sw - left - w, sh - top - h, w, h],
+            3 => [sw - top - h, left, h, w],
+            _ => [left, top, w, h],
+        }
+    }
+
+    /// Finding an opaque constrained crop requires the full image's alpha.
     pub fn can_render_region(&self) -> bool {
-        self.quarter_turns == 0 && !self.flip_h && !self.flip_v
-            && !self.has_geometry_transform() && !self.constrain_crop
-            && self.grain == 0.
+        !self.constrain_crop
+    }
+
+    /// A draft can be subsampled. Repairs and warps need a consistent sampling
+    /// grid, so keep the whole-photo draft until the 1:1 tile is available.
+    pub fn can_render_draft_region(&self) -> bool {
+        self.can_render_region() && !self.has_geometry_transform()
             && self.repairs.iter().all(|spot| spot.opacity == 0.)
-            && self.film_look.is_none() && !self.masks.iter().any(|mask| mask.affects_pixels())
     }
 
     pub fn preview_cache_recipe(&self) -> Result<String> {

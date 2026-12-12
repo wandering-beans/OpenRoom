@@ -146,7 +146,7 @@ impl Entry {
         );
         // The UI may finish loading after navigation has already deleted this entry.
         frame.path.clear();
-        frame.png = std::fs::read(path)?;
+        frame.encoded = std::fs::read(path)?;
         Ok(frame)
     }
 }
@@ -264,8 +264,6 @@ fn prepare(
         let directory = tempfile::Builder::new()
             .prefix("develop-prefetch-")
             .tempdir_in(&state.cache)?;
-        let recipe = directory.path().join("recipe.json");
-        std::fs::write(&recipe, serde_json::to_vec(settings)?)?;
         let matched = request.camera_match();
         let gain = matched.as_ref().and_then(|m| m.gain);
         #[cfg(desktop_rtengine)]
@@ -279,6 +277,8 @@ fn prepare(
         } else if cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none() {
             render_worker(&request.source, directory.path(), settings, gain)?
         } else {
+            let recipe = directory.path().join("recipe.json");
+            std::fs::write(&recipe, serde_json::to_vec(settings)?)?;
             let mut command = std::process::Command::new(media::worker_executable()?);
             command
                 .arg("--develop-prefetch")
@@ -332,13 +332,13 @@ pub(super) fn render_worker(
 
 fn write_frame(directory: &Path, rendered: engine::RenderedImage, mut info: BaseInfo) -> Result<DevelopedPreview> {
     let output = directory.join("preview.png");
-    advanced_explorer_media::write_preview(&output, &rendered.image)?;
+    advanced_explorer_media::write_display_preview(&output, rendered.image)?;
     engine::refresh_raw_profile(&mut info);
     Ok(DevelopedPreview {
         region: None,
         source_version: String::new(), // The parent attaches its validated source key on delivery.
         path: output.to_string_lossy().into_owned(),
-        png: Vec::new(),
+        encoded: Vec::new(),
         image_bytes: std::fs::metadata(output)?.len(),
         info: rendered.info,
         base: info,
@@ -416,6 +416,7 @@ mod tests {
         #[cfg(desktop_rtengine)]
         {
             assert!(!entry.directory.path().join("base.tif").exists());
+            assert!(!entry.directory.path().join("recipe.json").exists());
             assert!(crate::rtengine_worker::display_loaded(&request.source));
         }
         develop
@@ -427,7 +428,7 @@ mod tests {
             tauri::async_runtime::block_on(preview_inner(&state, &develop, id, settings, 1600))
                 .unwrap();
         let warm_ms = started.elapsed().as_secs_f64() * 1000.;
-        let png = warm.png;
+        let png = warm.encoded;
         assert_eq!(
             image::load_from_memory(&png).unwrap().into_rgba8(),
             expected
@@ -539,7 +540,7 @@ mod tests {
             1600,
         ))
         .unwrap();
-        let png = frame.png;
+        let png = frame.encoded;
         assert_eq!(png, expected);
         assert_eq!(
             image::load_from_memory(&png).unwrap().into_rgba8(),
@@ -653,7 +654,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap()
-                    .png
+                    .encoded
                     .is_empty()
             );
         });

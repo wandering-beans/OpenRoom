@@ -6,11 +6,23 @@ module.exports = async function testExportDefaults(page, url) {
     await page.locator('.film-tile.selected').click({button:'right'});
     await page.click('#photo-export');
   }
-  await openExport();
+  await page.locator('.film-tile.selected').waitFor();
+  await page.focus('#export-selected');
+  await page.keyboard.press('Enter');
   assert.equal(await page.inputValue('#export-quality'), '100');
+  assert.equal(await page.isDisabled('#export-start'), true);
+  assert.equal(await page.isVisible('#export-hint'), true);
+  const startColor = () => page.locator('#export-start').evaluate(button => getComputedStyle(button).color);
+  const disabledColor = await startColor();
+  await page.evaluate(() => { window.cancelExportFolder = true; });
+  await page.click('#export-browse');
+  assert.equal(await page.isDisabled('#export-start'), true, 'cancelling the first destination prompt keeps export disabled');
+  assert.equal(await page.evaluate(() => calls.some(c => c.command === 'export_develop_batch')), false);
+  await page.evaluate(() => { window.cancelExportFolder = false; });
   assert.equal(await page.inputValue('#export-folder'), '');
   await page.click('#export-browse');
   assert.equal(await page.inputValue('#export-folder'), '/exports');
+  assert.notEqual(await startColor(), disabledColor, 'choosing a destination visibly enables the action');
   await page.click('#export-start');
   await page.waitForFunction(() => document.querySelector('#export-result').textContent.includes('1/1'));
   const request = await page.evaluate(() => calls.filter(c=>c.command==='export_develop_batch').at(-1).args.request);
@@ -18,6 +30,7 @@ module.exports = async function testExportDefaults(page, url) {
   assert.equal(request.options.quality, 100);
   await page.fill('#export-quality', '85');
   await page.click('#export-close');
+  await page.locator('#export-selected:focus').waitFor();
   await openExport();
   assert.equal(await page.inputValue('#export-folder'), '/exports');
   assert.equal(await page.inputValue('#export-quality'), '85', 'keep explicit quality changes in the current session');
@@ -53,8 +66,8 @@ module.exports = async function testExportDefaults(page, url) {
   await page.click('#export-close');
   const rawTile = page.locator('.film-tile[title$=".raf"]').first();
   await rawTile.click({modifiers:['ControlOrMeta']});
-  await rawTile.click({button:'right'});
-  await page.click('#photo-export');
+  await page.click('#export-selected');
+  assert.match(await page.textContent('#export-selection'), /2枚/, 'the sidebar uses the complete selection');
   assert.equal(await page.locator('#export-naming').isVisible(), false);
   assert.equal(await page.locator('#export-border').isVisible(), false);
   assert.match(await page.locator('#export-settings').innerText(), /RAW以外の1枚/);

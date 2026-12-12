@@ -32,8 +32,9 @@ struct Parameters {
     grading: [[f32; 4]; 4],
     mixer: [[f32; 4]; 8],
     mask: MaskParameters,
+    preview_rect: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<Parameters>() == 31 * 16);
+const _: () = assert!(std::mem::size_of::<Parameters>() == 32 * 16);
 unsafe extern "C" {
     #[cfg(all(target_os = "windows", feature = "rtengine"))]
     fn openroom_d3d_release_input();
@@ -55,6 +56,8 @@ unsafe extern "C" {
         #[cfg(any(target_os = "macos", target_os = "windows"))] preview_input: *const f32,
         #[cfg(any(target_os = "macos", target_os = "windows"))] rgba: *mut u8,
         #[cfg(any(target_os = "macos", target_os = "windows"))] histogram: *mut u32,
+        #[cfg(target_os = "macos")] input_capacity: usize,
+        #[cfg(target_os = "macos")] output_capacity: usize,
         #[cfg(target_os = "windows")] input_generation: u64,
         #[cfg(target_os = "linux")] allow_test_cpu_device: bool,
     ) -> bool;
@@ -78,10 +81,10 @@ impl ColorTransform {
     pub(crate) fn gpu_preview(&self, pixels: &Rgba32FImage, settings: &Settings)
         -> Option<(image::RgbaImage, [Vec<u32>; 3])> {
         let (width, height) = pixels.dimensions();
-        if u64::from(width) * u64::from(height) > 64_000_000 || !self.gpu_supported(pixels)
+        if u64::from(width) * u64::from(height) > advanced_explorer_media::MAX_DEVELOP_PIXELS || !self.gpu_supported(pixels)
             || std::env::var_os("AE_BENCH_FLOAT_PREVIEW").is_some() { return None; }
         let _stage = crate::timing::start("gpu-packed-preview");
-        let mut image = image::RgbaImage::new(width, height);
+        let mut image = image::RgbaImage::from_raw(width, height, crate::frame_buffer(width, height))?;
         let mut histogram = [[0u32; 256]; 3];
         self.apply_gpu_color(Frame::Preview(pixels, &mut image, &mut histogram), settings, 0, MaskParameters::default())
             .then(|| (image, histogram.map(Vec::from)))
@@ -141,9 +144,6 @@ impl ColorTransform {
         if !self.gpu_supported(pixels) {
             return false;
         }
-        // Local masks and independent preview tiles are mutually exclusive.
-        let mut mask = mask;
-        if let Some(view) = self.preview_view { mask.crop = view.map(|v| v as f32); }
         let flags = (u32::from(self.preview_view.is_some()) << 17) | mask_flags
             | u32::from(self.has_tone)
             | (u32::from(self.raster_wb.is_some()) << 1)
@@ -162,6 +162,7 @@ impl ColorTransform {
             | (u32::from(settings.film_base.is_some()) << 16);
         let params = Parameters {
             mask,
+            preview_rect: self.preview_view.unwrap_or([0, 0, pixels.width(), pixels.height()]).map(|v| v as f32),
             dimensions_flags: [pixels.width(), pixels.height(), flags, 0],
             gains: padded(self.gains),
             saturation: [
@@ -192,11 +193,21 @@ impl ColorTransform {
                 [h, s, l, [0., 30., 60., 120., 180., 240., 270., 300.][i]]
             }),
         };
-        let mut curves: Vec<f32> = (0..4)
-            .flat_map(|channel| {
-                (0..=4096).map(move |i| self.map_curve(i as f32 / 4096., channel, settings))
-            })
-            .collect();
+        // The shader only reads enabled channels. Keep its fixed offsets without
+        // recomputing 16,388 identity samples on every ordinary slider frame.
+        let mut curves = Vec::new();
+        if self.has_curves.contains(&true) || self.raster.is_some() {
+            curves.reserve_exact(if self.raster.is_some() { 8 * 4097 } else { 4 * 4097 });
+            for channel in 0..4 {
+                if !self.has_curves[channel] {
+                    curves.resize(curves.len() + 4097, 0.);
+                } else if self.curve_tables[channel].is_empty() {
+                    curves.extend((0..=4096).map(|i| self.map_curve(i as f32 / 4096., channel, settings)));
+                } else {
+                    curves.extend_from_slice(&self.curve_tables[channel]);
+                }
+            }
+        }
         if let Some(raster) = &self.raster {
             // Preserve the calibrated JPEG response: reuse its exact CPU samples in ProPhoto RGB.
             for channel in 0..3 {
@@ -204,6 +215,8 @@ impl ColorTransform {
             }
             curves.extend_from_slice(&raster.tone);
         }
+        // One sample denotes an unused binding, just as for the tone table.
+        let curves = if curves.is_empty() { &[0.][..] } else { &curves[..] };
         // Reuse the CPU transfer samples, including their interpolation and extended-range behavior.
         static TRANSFER: OnceLock<Vec<f32>> = OnceLock::new();
         let transfer = TRANSFER.get_or_init(|| {
@@ -248,6 +261,11 @@ impl ColorTransform {
         let allow_test_cpu_device =
             cfg!(test) && std::env::var("OPENROOM_TEST_VULKAN_CPU").as_deref() == Ok("1");
         let pixel_bytes = pixels.len() * 4;
+        #[cfg(target_os = "macos")]
+        let (input_capacity, output_capacity) = match &frame {
+            Frame::Preview(input, output, _) => (input.as_raw().capacity() * 4, output.as_raw().capacity()),
+            Frame::InPlace(_) => (0, 0),
+        };
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let (in_place, preview_input, rgba, histogram) = match frame {
             Frame::InPlace(image) => (image.as_mut_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()),
@@ -282,6 +300,10 @@ impl ColorTransform {
                 rgba,
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 histogram,
+                #[cfg(target_os = "macos")]
+                input_capacity,
+                #[cfg(target_os = "macos")]
+                output_capacity,
                 #[cfg(target_os = "windows")]
                 self.input_generation,
                 #[cfg(target_os = "linux")]
@@ -348,6 +370,15 @@ mod tests {
                 let mut transform = ColorTransform::new(&edit);
                 let expected = transform.gpu_preview(&input, &edit).unwrap();
                 transform.input_generation = generation;
+                assert!(transform.gpu_preview(&input, &edit).unwrap() == expected);
+                // A zoom draft must not disturb the larger, multi-tile input.
+                let mut draft_transform = ColorTransform::new(&edit);
+                draft_transform.preview_view = Some([39, 23, input.width(), input.height()]);
+                draft_transform.input_generation = u64::MAX - 2;
+                let draft = image::imageops::crop_imm(&input, 39, 23, 381, 227).to_image();
+                let (image, bins) = draft_transform.gpu_preview(&draft, &edit).unwrap();
+                assert!(image == image::imageops::crop_imm(&expected.0, 39, 23, 381, 227).to_image());
+                assert_eq!(bins, crate::histogram(&image));
                 assert!(transform.gpu_preview(&input, &edit).unwrap() == expected);
             }
             #[cfg(feature = "rtengine")]
@@ -451,7 +482,7 @@ mod tests {
             ..Default::default()
         };
         let transform = ColorTransform::new(&settings);
-        // Cross the D3D11 limit of 65535 groups in one dispatch dimension.
+        // Cross multiple 32 MiB Direct3D tiles and the single-axis dispatch limit.
         let (width, height) = (4103, 4093);
         let source = |x: u32, y: u32| {
             Rgba([
@@ -466,7 +497,7 @@ mod tests {
         let count = width * height;
         for i in (0..count)
             .step_by(104729)
-            .chain([65535 * 256 - 1, 65535 * 256, count - 1])
+            .chain([2_097_151, 2_097_152, 2_097_153, 65535 * 256 - 1, 65535 * 256, count - 1])
         {
             let (x, y) = (i % width, i / width);
             let input = source(x, y);
@@ -519,6 +550,11 @@ mod tests {
                 let weights = mask.weights(&input, crop, aspect);
                 let mut gpu = input.clone();
                 assert!(transform.apply_gpu_mask(&mut gpu, &local, &mask, crop, aspect));
+                let mut tile = image::imageops::crop_imm(&input, 41, 67, 321, 165).to_image();
+                let mut projected = crate::masks::transform(&local);
+                projected.preview_view = Some([41, 67, input.width(), input.height()]);
+                assert!(projected.apply_gpu_mask(&mut tile, &local, &mask, crop, aspect));
+                assert!(tile == image::imageops::crop_imm(&gpu, 41, 67, 321, 165).to_image(), "{kind}");
                 for ((source, result), w) in input.pixels().zip(gpu.pixels()).zip(weights) {
                     let rgb = [source[0], source[1], source[2]];
                     let adjusted = transform.apply(rgb, &local, 0., 0.).map(linear);

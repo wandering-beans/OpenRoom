@@ -75,6 +75,37 @@ class BuildTests(unittest.TestCase):
                 build.apply_patch(root, patch)
             self.assertEqual(source.read_text(), conflict)
 
+    def test_added_hunks_upgrade_a_build_with_overlapping_patches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = ["git", "-C", str(root), "-c", "core.autocrlf=false"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            source = root / "preview"
+            original = "".join(f"line {i}\n" for i in range(20))
+            source.write_bytes(original.encode())
+            subprocess.run([*git, "add", "preview"], check=True)
+            subprocess.run([*git, "-c", "user.email=test@example.org", "-c", "user.name=test",
+                            "commit", "--no-gpg-sign", "-qm", "base"], check=True)
+            first, second = root / "first.patch", root / "second.patch"
+            intermediate = original.replace("line 2\n", "early fix\n")
+            source.write_bytes(intermediate.encode())
+            first.write_bytes(subprocess.check_output([*git, "diff"]))
+            subprocess.run([*git, "add", "preview"], check=True)
+            previous = intermediate.replace("line 3\n", "later fix\n")
+            latest = previous.replace("line 17\n", "new fix\n")
+            source.write_bytes(latest.encode())
+            second.write_bytes(subprocess.check_output([*git, "diff"]))
+            for data in (previous, latest, original):
+                source.write_bytes(data.encode())
+                build.apply_engine_patches(root, [first, second])
+                self.assertEqual(source.read_bytes(), latest.encode())
+            conflict = latest.replace("early fix", "local edit")
+            source.write_bytes(conflict.encode())
+            with self.assertRaisesRegex(RuntimeError, "outside the recorded patches"):
+                build.apply_engine_patches(root, [first, second])
+            self.assertEqual(source.read_bytes(), conflict.encode())
+            self.assertEqual(subprocess.check_output([*git, "show", ":preview"]), intermediate.encode())
+
     def test_dll_closure_handles_cycles_and_rejects_missing_dependencies(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

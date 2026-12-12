@@ -9,6 +9,7 @@ interface Controls {
   'import-folders': HTMLButtonElement;
   'add': HTMLButtonElement;
   'add-small': HTMLButtonElement;
+  'export-selected': HTMLButtonElement;
   'ai-selection-clear': HTMLButtonElement;
   'all': HTMLButtonElement;
   'annotation-form': HTMLFormElement;

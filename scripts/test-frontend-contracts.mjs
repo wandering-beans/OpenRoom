@@ -51,8 +51,9 @@ new DataView(packet.buffer).setUint32(packet.length - 4, json.length, true);
 const viewer = new PreviewSource(), reference = new PreviewSource();
 for (previewResponse of [packet.buffer, Array.from(packet)]) {
   const frame = await invoke('develop_preview', photoArgs);
-  assert.deepEqual(calls.pop().args, {...photoArgs, binary:true});
+  assert.deepEqual(calls.pop().args, {...photoArgs, binary:true, acceptsBitmap:true});
   assert.equal(frame.source_version, metadata.source_version);
+  assert.equal(frame.blob.type, 'image/png');
   assert.deepEqual(new Uint8Array(await frame.blob.arrayBuffer()), png);
   const url = viewer.get(frame), other = reference.get(frame);
   assert.equal(viewer.get(frame), url);
@@ -61,6 +62,13 @@ for (previewResponse of [packet.buffer, Array.from(packet)]) {
   assert.deepEqual(new Uint8Array(await (await fetch(other)).arrayBuffer()), png);
 }
 reference.clear();
+const bmpPacket = packet.slice();
+bmpPacket.set([0x42, 0x4d, 0, 0]);
+for (previewResponse of [bmpPacket.buffer, Array.from(bmpPacket)]) {
+  const frame = await invoke('develop_preview', photoArgs);
+  assert.equal(frame.blob.type, 'image/bmp');
+  assert.deepEqual(new Uint8Array(await frame.blob.arrayBuffer()), bmpPacket.slice(0, metadata.image_bytes));
+}
 previewResponse = {path:'/disk.png'};
 assert.equal(viewer.get(await invoke('develop_preview', photoArgs)), 'asset:/disk.png');
 previewResponse = packet.buffer.slice(1);

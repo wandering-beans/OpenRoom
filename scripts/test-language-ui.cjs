@@ -86,8 +86,10 @@ module.exports = async function testLanguage(page, url) {
   await page.click('#module-develop');
   await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-'));
   assert.equal(await page.locator('#develop-exposure-value').getAttribute('aria-label'), 'Exposure value');
+  assert.equal(await page.textContent('[data-grading-mode="3"]'), 'Global');
   await page.click('.develop-toolstrip [data-tool=crop]');
-  assert.equal(await page.locator('.crop-panel > summary').evaluate(element => getComputedStyle(element,'::before').content), '"Tool:"');
+  assert.equal(await page.locator('.crop-panel > summary').innerText(), 'Crop & Straighten');
+  assert.equal(await page.locator('#crop-straighten').innerText(), 'Draw Level Line');
   await page.click('.develop-toolstrip [data-tool=brush]');
   assert.ok((await page.locator('#mask-new').innerText()).includes('Create New Mask'));
   assert.equal(await page.locator('#local-heading').innerText(), 'Mask Adjustments');

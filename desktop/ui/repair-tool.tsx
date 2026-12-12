@@ -211,7 +211,7 @@ export function createRepairTool(
     }
     panel.render(
       <>
-        <div className="repair-modes" role="group" aria-label={t('モード')}>
+        <div className="repair-modes tool-row" role="group" aria-label={t('モード')}>
           {(['heal', 'clone'] as const).map((mode) => (
             <button
               key={mode}
@@ -243,16 +243,16 @@ export function createRepairTool(
           {t('修復ピンを表示')}
         </label>
         <p className="panel-note">
-          {t('消したい箇所をクリックするか、ドラッグでなぞります。参照元は円をドラッグして変更できます。')}
+          {t('消したい部分をクリックするか、なぞります。参照元は円をドラッグして移動できます。')}
         </p>
-        <div className="develop-actions">
+        <div className="develop-actions tool-row">
           <button disabled={!selected} onClick={resample}>
             {t('参照元を選び直す')}
           </button>
           <button disabled={!selected} onClick={remove}>
             {t('修復箇所を削除')}
           </button>
-          <button onClick={close}>{t('閉じる')}</button>
+          <button onClick={close}>{t('完了')}</button>
         </div>
       </>,
     );

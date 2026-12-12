@@ -1,0 +1,15 @@
+diff --git a/rtengine/amaze_demosaic_RT.cc b/rtengine/amaze_demosaic_RT.cc
+--- a/rtengine/amaze_demosaic_RT.cc
++++ b/rtengine/amaze_demosaic_RT.cc
+@@ -195,6 +195,11 @@
+ 
+         for (int top = winy - 16; top < winy + height; top += ts - 32) {
+             for (int left = winx - 16; left < winx + width; left += ts - 32) {
++                // These planes also hold diagonal interpolation data later in the tile.
++                // Stencils at the edges can read outside the freshly written interior.
++                // Restore the first tile's zero padding regardless of OpenMP scheduling.
++                memset(vcd, 0, sizeof(*vcd) * ts * ts);
++                memset(cddiffsq, 0, sizeof(*cddiffsq) * ts * ts);
+                 memset(&nyquist[3 * tsh], 0, sizeof(unsigned char) * (ts - 6) * tsh);
+                 //location of tile bottom edge
+                 int bottom = min(top + ts, winy + height + 16);

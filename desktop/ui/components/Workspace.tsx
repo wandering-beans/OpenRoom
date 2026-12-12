@@ -9,7 +9,7 @@ export function Workspace() {
   <header id="module-bar" className="module-bar">
     <div className="identity"><img draggable={false} className="app-mark" src="branding/openroom-icon-small.png" width="40" height="40" alt="" /><div><small>OpenRoom</small></div></div>
     <nav aria-label="モジュール">
-      <button id="module-library" className="module active" aria-current="page">ライブラリ</button>
+      <button id="module-library" className="module" aria-current="page">ライブラリ</button>
       <button id="module-develop" className="module" title="現像 (D)">現像</button>
     </nav>
   </header>
@@ -19,7 +19,7 @@ export function Workspace() {
     <div id="workspace" className="workspace">
       <aside id="sidebar" className="sidebar" aria-label="ライブラリとフォルダ">
         <details id="navigator-panel" className="navigator panel" open>
-          <summary className="panel-heading"><h2>ナビゲーター</h2><div className="navigator-zoom"><button id="navigator-fit" className="active">全体</button><button id="navigator-100">100%</button><button id="navigator-50">50%</button></div></summary>
+          <summary className="panel-heading"><h2>ナビゲーター</h2><div className="navigator-zoom tool-row"><button id="navigator-fit" aria-pressed="true">全体</button><button id="navigator-100" aria-pressed="false">100%</button><button id="navigator-50" aria-pressed="false">50%</button></div></summary>
           <div id="navigator-preview" className="navigator-preview"><img draggable={false} id="navigator-image" alt="選択した写真" hidden /><div id="navigator-viewport" aria-hidden="true" hidden></div><span id="navigator-empty">写真を選択してください</span></div>
           <div id="navigator-resize" className="panel-resize" role="separator" tabIndex={0} aria-label="ナビゲーターの高さ" aria-orientation="horizontal" aria-controls="navigator-preview" title="ドラッグまたは上下キーで高さを調整"></div>
         </details>
@@ -57,7 +57,14 @@ export function Workspace() {
             </details></fieldset>
           <details id="develop-history-panel" className="panel" open hidden><summary>ヒストリー</summary><details className="history-options"><summary>履歴の操作</summary><label>履歴クリック時<select id="history-action"><option value="restore">復元</option><option value="reference">比較基準に指定</option><option value="rename">名前変更</option></select></label><input id="history-name" maxLength={80} placeholder="新しい名前" aria-label="新しい名前" hidden /></details><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
         </div>
-        <div className="import-actions"><button id="add" aria-haspopup="dialog">読み込み…</button></div>
+        <div className="import-actions tool-row">
+          <button id="add" aria-haspopup="dialog">
+            <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v13m-4-4 4 4 4-4M4 15v5h16v-5" /></svg>読み込み
+          </button>
+          <button id="export-selected" aria-haspopup="dialog" disabled>
+            <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-4 4 4-4 4 4M4 15v5h16v-5" /></svg>書き出し
+          </button>
+        </div>
       </aside>
       <div id="sidebar-resize" className="panel-resize sidebar-resize" role="separator" tabIndex={0} aria-label="左パネルの幅" aria-orientation="vertical" aria-controls="sidebar" title="ドラッグまたは左右キーで幅を調整"></div>
 
@@ -80,32 +87,40 @@ export function Workspace() {
           <div id="empty" hidden><h1 id="empty-title">写真またはフォルダーを読み込んでください</h1><p id="empty-description">原本を移動せず、写真をカタログで管理できます。</p><button id="empty-add" aria-haspopup="dialog">読み込み…</button></div>
         </div>
         <div className="view-tools" aria-label="表示ツール">
-          <div className="view-modes library-tool"><button id="grid-view" className="tool" aria-label="グリッド表示" aria-pressed="false" title="グリッド表示 (G)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1" /><path d="M9 4v16M15 4v16M3 12h18" /></svg></button><button id="loupe-view" className="tool active" aria-label="ルーペ表示" aria-pressed="true" title="ルーペ表示 (E)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1" /><rect x="6" y="7" width="12" height="10" /></svg></button><button id="compare-view" className="tool" aria-label="比較表示" aria-pressed="false" title="比較表示 (C)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="8" height="14" rx="1" /><rect x="14" y="5" width="8" height="14" rx="1" /><path d="M12 3v18" /></svg></button><button id="survey-view" className="tool" aria-label="選別表示" aria-pressed="false" title="選別表示 (N)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="8" height="7" rx="1" /><rect x="14" y="4" width="7" height="7" rx="1" /><rect x="6" y="14" width="12" height="6" rx="1" /></svg></button></div>
-          <span className="tool-divider library-tool"></span>
-          <div className="library-tool" id="photo-flags" aria-label="選択した写真のフラグ"><button data-flag="1" title="採用 (P)" aria-label="採用"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5 21V3m0 1c5-4 9 4 14 0v10c-5 4-9-4-14 0" /></svg></button><button data-flag="-1" title="除外 (X)" aria-label="除外"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V3m0 1c5-4 9 4 14 0v7M14 14l7 7m0-7-7 7" /></svg></button></div><select className="library-tool" id="photo-label" aria-label="カラーラベル"><option value="">ラベルなし</option><option value="red">レッド</option><option value="yellow">イエロー</option><option value="green">グリーン</option><option value="blue">ブルー</option><option value="purple">パープル</option></select><div id="rating-stars" className="rating-stars library-tool" aria-label="選択した写真の評価"><button data-rating="1" aria-label="評価1"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z" /></svg></button><button data-rating="2" aria-label="評価2"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z" /></svg></button><button data-rating="3" aria-label="評価3"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z" /></svg></button><button data-rating="4" aria-label="評価4"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z" /></svg></button><button data-rating="5" aria-label="評価5"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z" /></svg></button></div>
-          <span className="tool-divider library-tool"></span>
-          <div id="develop-view-tools" className="develop-actions"><button id="develop-before" aria-pressed="false" title="変更前と比較">変更前と比較</button><button id="develop-undo" aria-label="取り消し" title="取り消し"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 4-5 5 5 5M3 9h10a7 7 0 0 1 7 7v4" /></svg></button><button id="develop-redo" aria-label="やり直し" title="やり直し"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m16 4 5 5-5 5m5-5H11a7 7 0 0 0-7 7v4" /></svg></button></div>
-          <div id="loupe-tools" className="loupe-tools"><button id="zoom-out" aria-label="縮小"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14" /></svg></button><span id="zoom-level" aria-label="表示倍率"></span><button id="zoom-in" aria-label="拡大"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14" /></svg></button><button id="high-quality" title="現像画面を開いて原本を読み込む">現像で原本を表示</button></div>
-          <div id="photo-rotation" className="loupe-tools" aria-label="写真の回転"><PhotoRotationButtons /></div>
+          <div className="library-actions">
+            <div className="view-modes tool-row"><button id="grid-view" className="tool" aria-label="グリッド表示" aria-pressed="false" title="グリッド表示 (G)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1" /><path d="M9 4v16M15 4v16M3 12h18" /></svg></button><button id="loupe-view" className="tool active" aria-label="ルーペ表示" aria-pressed="true" title="ルーペ表示 (E)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="1" /><rect x="6" y="7" width="12" height="10" /></svg></button><button id="compare-view" className="tool" aria-label="比較表示" aria-pressed="false" title="比較表示 (C)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="8" height="14" rx="1" /><rect x="14" y="5" width="8" height="14" rx="1" /><path d="M12 3v18" /></svg></button><button id="survey-view" className="tool" aria-label="選別表示" aria-pressed="false" title="選別表示 (N)"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="8" height="7" rx="1" /><rect x="14" y="4" width="7" height="7" rx="1" /><rect x="6" y="14" width="12" height="6" rx="1" /></svg></button></div>
+            <span className="tool-divider"></span>
+            <div id="photo-flags" className="tool-row" aria-label="選択した写真のフラグ"><button data-flag="1" title="採用 (P)" aria-label="採用"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M5 21V3m0 1c5-4 9 4 14 0v10c-5 4-9-4-14 0" /></svg></button><button data-flag="-1" title="除外 (X)" aria-label="除外"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V3m0 1c5-4 9 4 14 0v7M14 14l7 7m0-7-7 7" /></svg></button></div>
+            <select id="photo-label" aria-label="カラーラベル"><option value="">ラベルなし</option><option value="red">レッド</option><option value="yellow">イエロー</option><option value="green">グリーン</option><option value="blue">ブルー</option><option value="purple">パープル</option></select>
+            <div id="rating-stars" className="rating-stars" aria-label="選択した写真の評価"><button data-rating="1" aria-label="評価1"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z" /></svg></button><button data-rating="2" aria-label="評価2"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z" /></svg></button><button data-rating="3" aria-label="評価3"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z" /></svg></button><button data-rating="4" aria-label="評価4"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z" /></svg></button><button data-rating="5" aria-label="評価5"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9Z" /></svg></button></div>
+          </div>
+          <div id="develop-view-tools" className="develop-actions tool-row"><button id="develop-before" aria-pressed="false" title="変更前と比較">変更前と比較</button><button id="develop-undo" aria-label="取り消し" title="取り消し"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 4-5 5 5 5M3 9h10a7 7 0 0 1 7 7v4" /></svg></button><button id="develop-redo" aria-label="やり直し" title="やり直し"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m16 4 5 5-5 5m5-5H11a7 7 0 0 0-7 7v4" /></svg></button></div>
+          <div id="loupe-tools" className="loupe-tools tool-row"><button id="zoom-out" aria-label="縮小"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14" /></svg></button><span id="zoom-level" aria-label="表示倍率"></span><button id="zoom-in" aria-label="拡大"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14" /></svg></button><button id="high-quality" title="現像画面を開いて原本を読み込む">現像で原本を表示</button></div>
+          <div id="photo-rotation" className="loupe-tools tool-row" aria-label="写真の回転"><PhotoRotationButtons /></div>
           <div id="grid-tools" className="grid-tools" hidden><span id="similar-color-order" hidden>色が近い順</span><select id="sort" aria-label="並び順"><option value="name">名前順</option><option value="added">登録日順</option><option value="modified">更新日順</option><option value="size">サイズ順</option></select><button id="descending" aria-label="昇順・降順" aria-pressed="false">↑</button><label className="thumbnail-size">サムネール<input id="tile-size" type="range" min="150" max="500" defaultValue="400" step="10" aria-label="サムネイルの大きさ" /></label></div>
-          <div className="develop-save-tools"><p id="develop-status" role="status">写真を選択してください</p><button id="develop-reload" hidden>変更を破棄して読み直す</button><button id="develop-save">今すぐ保存</button></div>
+          <div className="develop-save-tools tool-row"><p id="develop-status" role="status">写真を選択してください</p><button id="develop-reload" hidden>変更を破棄して読み直す</button><button id="develop-save">今すぐ保存</button></div>
           <button id="toggle-filters" className="toolbar-end" aria-label="ライブラリフィルターを切り替え" aria-expanded="false" title={"ライブラリフィルター (\\\\)"}><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 5 5" /></svg></button>
         </div>
       </main>
 
       <aside id="develop-panel" className="develop-panel" aria-label="現像設定" hidden>
         <div className="develop-scroll">
-        <details className="panel histogram-panel" open><summary>ヒストグラム</summary>
+        <details className="panel histogram-panel" open>
+          <summary>
+            <span className="clip-report">
+              <span id="develop-clip-shadows" className="histogram-clip" role="img" aria-label="黒つぶれ：未取得" title="黒つぶれ：未取得"><span>黒つぶれ</span></span>
+              <span id="develop-clip-highlights" className="histogram-clip" role="img" aria-label="白飛び：未取得" title="白飛び：未取得"><span>白飛び</span></span>
+            </span>
+            ヒストグラム
+          </summary>
           <div className="histogram-frame">
             <div className="histogram-plot">
               <svg id="develop-histogram" viewBox="0 0 255 90" preserveAspectRatio="none" aria-label="RGBヒストグラム" role="img"><polygon id="develop-hist-0" /><polygon id="develop-hist-1" /><polygon id="develop-hist-2" /><polygon id="develop-hist-common" /></svg>
-              <span id="develop-clip-shadows" className="histogram-clip" role="img" aria-label="黒つぶれ：未取得" title="黒つぶれ：未取得">▲</span>
-              <span id="develop-clip-highlights" className="histogram-clip" role="img" aria-label="白飛び：未取得" title="白飛び：未取得">▲</span>
             </div>
             <div id="develop-photo-info" aria-label="撮影情報"><span data-photo-field="ISO">—</span><span data-photo-field="焦点距離">—</span><span data-photo-field="絞り">—</span><span data-photo-field="シャッター速度">—</span></div>
           </div>
         </details>
-        <div id="develop-toolstrip" className="develop-toolstrip"></div>
+        <div id="develop-toolstrip" className="develop-toolstrip tool-row"></div>
         <fieldset id="develop-controls" disabled>
           <div id="develop-tools-layout"></div>
           <details className="panel" open><summary>基本補正</summary><label className="develop-check"><input id="develop-mono" type="checkbox" />白黒</label><div id="develop-basic" className="develop-group"></div></details>
@@ -133,7 +148,7 @@ export function Workspace() {
         <fieldset id="mask-palette" hidden aria-label="マスクレイヤー"></fieldset>
         <div className="develop-bottom"><div className="develop-actions">
           <fieldset id="sync-bar" disabled />
-          <button id="develop-reset">リセット</button>
+          <button id="develop-reset">全補正をリセット</button>
         </div><small id="sync-limit" role="status" hidden>同期先は10,000枚まで選択できます。</small></div>
       </aside>
       <aside id="library-inspector" className="library-inspector" aria-label="選択した写真の詳細" hidden>
@@ -152,7 +167,7 @@ export function Workspace() {
     <h2 id="import-title">読み込み</h2>
     <button id="import-photos" className="import-option">
       <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="8" cy="9" r="1.5" /><path d="m4 17 5-5 3 3 4-5 5 6" /></svg>
-      <span><strong>写真を選択…</strong><small>1枚または複数枚を追加</small></span>
+      <span><strong>写真を選択…</strong><small>選んだ写真だけを追加</small></span>
     </button>
     <button id="import-folders" className="import-option">
       <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h5l2 3h9a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7Z" /></svg>

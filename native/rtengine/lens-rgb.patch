@@ -1,0 +1,125 @@
+diff --git a/rtengine/iptransform.cc b/rtengine/iptransform.cc
+--- a/rtengine/iptransform.cc
++++ b/rtengine/iptransform.cc
+@@ -391,34 +391,40 @@
+ #endif
+ }
+ 
+-inline bool cubicRun(const float* const* src, const float* xy, double dx, double dy,
+-                     int sx, int sy, int width, int height, float* dest)
+-{
++struct CubicRun {
+     Quad fx, fy;
+     int xs[4], ys[4];
+-    for (int i = 0; i < 4; ++i) {
+-        const double u = xy[6*i] + dx, v = xy[6*i+1] + dy;
+-        // Reject unmapped coordinates and defer edge and tile retries to the normal path.
+-        if (!(u >= sx + 1 && u < sx + width - 2 && v >= sy + 1 && v < sy + height - 2)) return false;
+-        fx[i] = u - int(u);
+-        fy[i] = v - int(v);
+-        xs[i] = int(u) - sx - 1;
+-        ys[i] = int(v) - sy - 1;
++
++    bool locate(const float* xy, int stride, double dx, double dy, int sx, int sy, int width, int height)
++    {
++        for (int i = 0; i < 4; ++i) {
++            const double u = xy[stride*i] + dx, v = xy[stride*i+1] + dy;
++            // Reject unmapped coordinates and defer edge and tile retries to the normal path.
++            if (!(u >= sx + 1 && u < sx + width - 2 && v >= sy + 1 && v < sy + height - 2)) return false;
++            fx[i] = u - int(u);
++            fy[i] = v - int(v);
++            xs[i] = int(u) - sx - 1;
++            ys[i] = int(v) - sy - 1;
++        }
++        return true;
+     }
+-    // When all four footprints are adjacent we can load each column in one read.
+-    if (xs[1] == xs[0]+1 && xs[2] == xs[0]+2 && xs[3] == xs[0]+3 &&
+-        ys[1] == ys[0] && ys[2] == ys[0] && ys[3] == ys[0]) {
+-        const auto column = [&](int k) {
+-            const int x = xs[0]+k, y = ys[0];
+-            return cubic4(load4(src[y] + x), load4(src[y+1] + x),
+-                          load4(src[y+2] + x), load4(src[y+3] + x), fy, true);
+-        };
+-        if (exp4(cubic4(column(0), column(1), column(2), column(3), fx, false), dest)) return true;
++
++    void sample(const float* const* src, float* dest) const
++    {
++        // When all four footprints are adjacent we can load each column in one read.
++        if (xs[1] == xs[0]+1 && xs[2] == xs[0]+2 && xs[3] == xs[0]+3 &&
++            ys[1] == ys[0] && ys[2] == ys[0] && ys[3] == ys[0]) {
++            const auto column = [&](int k) {
++                const int x = xs[0]+k, y = ys[0];
++                return cubic4(load4(src[y] + x), load4(src[y+1] + x),
++                              load4(src[y+2] + x), load4(src[y+3] + x), fy, true);
++            };
++            if (exp4(cubic4(column(0), column(1), column(2), column(3), fx, false), dest)) return;
++        }
++        for (int i = 0; i < 4; ++i)
++            interpolateTransformChannelsCubicLog(src, xs[i], ys[i], fx[i], fy[i], dest[i], 1.f);
+     }
+-    for (int i = 0; i < 4; ++i)
+-        interpolateTransformChannelsCubicLog(src, xs[i], ys[i], fx[i], fy[i], dest[i], 1.f);
+-    return true;
+-}
++};
+ #endif
+ 
+ }
+@@ -1313,7 +1319,11 @@
+     const bool direct = flags && useLog && !enableCA && !enableDistortion &&
+         !enableVignetting && !enableGradient && !enablePCVignetting;
+ #if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9)
+-    const bool batch = direct && enableLCPCA && sx >= 0 && sy >= 0 &&
++    // SSE's three-channel sampler uses a different vector exponential.
++    const bool batch = direct && sx >= 0 && sy >= 0 &&
++#if defined(__SSE2__) || defined(RT_SIMDE)
++        enableLCPCA &&
++#endif
+         perspectiveType == PerspType::NONE && !params->distortion.defish && sint == 0 && cost == 1;
+ #endif
+     int missingX = 0, missingY = 0;
+@@ -1334,15 +1344,20 @@
+                 bool valid = true;
+                 if (!xy || !reuse) {
+                     for (int i = 0; i < 4; ++i) {
+-                        pLCPMap->correctCAChannels(hscale * (x+i + centerFactorx), vscale * (y + centerFactory),
+-                                                   w2, h2, enableLCPDist, positions);
+-                        for (int c = 0; c < 3; ++c) {
+-                            float* pair = coords + 6*i + 2*c;
++                        const double u = hscale * (x+i + centerFactorx), v = vscale * (y + centerFactory);
++                        if (enableLCPCA) {
++                            pLCPMap->correctCAChannels(u, v, w2, h2, enableLCPDist, positions);
++                        } else {
++                            positions[0].set(u, v);
++                            pLCPMap->correctDistortion(positions[0].x, positions[0].y, w2, h2);
++                        }
++                        for (int c = 0; c < (enableLCPCA ? 3 : 1); ++c) {
++                            float* pair = coords + stride*i + 2*c;
+                             pair[0] = float(positions[c].x + int(w2));
+                             pair[1] = float(positions[c].y + int(h2));
+                             if (double(pair[0]) - int(w2) != positions[c].x ||
+                                 double(pair[1]) - int(h2) != positions[c].y) {
+-                                coords[6*i] = std::numeric_limits<float>::quiet_NaN();
++                                coords[stride*i] = std::numeric_limits<float>::quiet_NaN();
+                                 valid = false;
+                             }
+                         }
+@@ -1351,10 +1366,14 @@
+                 if (valid) {
+                     // The cached center is integral. Restore the remaining half pixel.
+                     const double dx = w2 - int(w2), dy = h2 - int(h2);
++                    CubicRun run;
+                     int c = 0;
+-                    for (; c < 3; ++c)
+-                        if (!cubicRun(chOrig[c], coords + 2*c, dx, dy, sx, sy, original->getWidth(),
+-                                     original->getHeight(), &chTrans[c][y][x])) break;
++                    for (; c < 3; ++c) {
++                        // Without chromatic correction RGB share a single lens footprint.
++                        if ((c == 0 || enableLCPCA) && !run.locate(coords + 2*c, stride, dx, dy, sx, sy,
++                                original->getWidth(), original->getHeight())) break;
++                        run.sample(chOrig[c], &chTrans[c][y][x]);
++                    }
+                     if (c == 3) {
+                         x += 3;
+                         continue;

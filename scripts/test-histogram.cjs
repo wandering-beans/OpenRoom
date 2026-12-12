@@ -41,6 +41,9 @@ module.exports = async function testHistogram(page, url) {
   });
   await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-2-0.75-1600'));
   assert.equal(await page.evaluate(() => histogramWrites), 0);
+  assert.equal(await page.isVisible('#develop-clip-highlights'), true);
+  assert.equal(await page.getAttribute('#develop-clip-highlights', 'aria-label'), '白飛び：なし', 'header warnings stay current while collapsed');
+  assert.equal(await page.locator('#develop-clip-highlights').evaluate(node => node.style.color), '');
   const requests = await page.evaluate(() => calls.filter(c => c.command === 'develop_preview').length);
   await page.click('.histogram-panel summary');
   await page.waitForFunction(() => document.querySelector('#develop-hist-common').getAttribute('points').includes('120,5 '));

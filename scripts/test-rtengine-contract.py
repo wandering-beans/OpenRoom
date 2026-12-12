@@ -3,6 +3,7 @@
 import ctypes as c
 from importlib import import_module
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -78,6 +79,12 @@ def measure(library, offset):
         session = engine.openroom_rt_open(str(source).encode('utf-8'), None, 0, 0, 128)
         assert session, engine.openroom_rt_error()
         try:
+            dimensions = engine.openroom_rt_source_size
+            dimensions.argtypes = [c.c_void_p, c.POINTER(c.c_uint32), c.POINTER(c.c_uint32)]
+            dimensions.restype = None
+            width, height = c.c_uint32(), c.c_uint32()
+            dimensions(session, c.byref(width), c.byref(height))
+            assert width.value > 128 and height.value > 0
             camera = engine.openroom_rt_camera(session).decode()
             assert 'Synthetic Bayer' in camera, ('lost camera metadata on Unicode path', camera)
             profile(profiles / (camera + '.dcp'), offset)
@@ -85,9 +92,15 @@ def measure(library, offset):
             def render(handle=session):
                 frame = Frame()
                 assert engine.openroom_rt_render(handle, c.byref(settings), c.byref(frame)) == 0, engine.openroom_rt_error()
+                assert (frame.source_width, frame.source_height) == (width.value, height.value)
                 pixels = (c.c_float * (frame.width * frame.height * 4))()
+                c.memset(pixels, 0xff, c.sizeof(pixels))
+                assert engine.openroom_rt_copy(handle, pixels, len(pixels) - 1) != 0
+                assert math.isnan(pixels[0]), 'a size mismatch must not start a partial copy'
                 assert engine.openroom_rt_copy(handle, pixels, len(pixels)) == 0
-                return list(pixels)
+                result = list(pixels)
+                assert all(map(math.isfinite, result)), 'the Rust buffer requires every sample to be initialized'
+                return result
             original = render()
             assert original == render(), 'Repeated rendering applied the profile twice'
             assert engine.openroom_rt_auto_ca_supported(session) == 1

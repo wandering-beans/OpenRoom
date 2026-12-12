@@ -99,7 +99,7 @@ fn raster(mut decoder: impl ImageDecoder) -> Result<DecodedPhoto> {
             .is_none_or(|data| data.len() <= 16 * 1024 * 1024),
         "ICC exceeds 16 MiB"
     );
-    decoder.set_limits(image::Limits::default())?;
+    crate::set_raster_limits(&mut decoder)?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     Ok(DecodedPhoto {
@@ -111,12 +111,20 @@ fn raster(mut decoder: impl ImageDecoder) -> Result<DecodedPhoto> {
 }
 
 fn check_develop_dimensions(width: u32, height: u32) -> Result<()> {
-    // Bound the isolated worker's float working set to 64 MP, not an unbounded RAW allocation.
     ensure!(
-        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 64_000_000,
-        "Development input exceeds 64 megapixels or is empty"
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= crate::MAX_DEVELOP_PIXELS,
+        "Development input exceeds 120 megapixels or is empty"
     );
     Ok(())
+}
+
+#[test]
+fn large_sensor_dimensions_are_bounded() {
+    assert!(check_develop_dimensions(11648, 8736).is_ok());
+    assert!(check_develop_dimensions(10000, 12000).is_ok());
+    assert!(check_develop_dimensions(12000, 10001).is_err());
+    assert!(check_develop_dimensions(u32::MAX, u32::MAX).is_err());
+    assert!(check_develop_dimensions(0, 10000).is_err());
 }
 
 fn decode_raw(path: &Path) -> Result<DecodedPhoto> {

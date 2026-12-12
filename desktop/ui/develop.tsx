@@ -51,13 +51,14 @@ const fields: Record<string, [NumericSetting, string, number, number, number?][]
   ],
 };
 export function createDevelop({
-  invoke, show, viewport, showRegion, clearRegion, placeholder, showStored, selectedKey, compare, saved, synced, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
+  invoke, show, viewport, showRegion, clearRegion, restoreRegion, placeholder, showStored, selectedKey, compare, saved, synced, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
 }: {
   invoke: Invoke;
   show(result: DevelopedPreview, interactive: boolean, current: () => boolean, recipe: Settings, keepTile?: boolean): Promise<boolean>;
   viewport(): PreviewRegion | undefined;
   showRegion(result: DevelopedPreview, current: () => boolean, draft: boolean): Promise<boolean>;
   clearRegion(): void;
+  restoreRegion(): boolean;
   placeholder(item: Photo | null, current: () => boolean): void;
   showStored(item: Photo, revision: number, current: () => boolean): Promise<void>;
   selectedKey(): string | null;
@@ -68,13 +69,14 @@ export function createDevelop({
   error: ErrorHandler;
   selectedIds(): number[];
   photoInfo(item: Photo): Promise<PhotoMetadata>;
-  fitPreviewBound(size?: {width: number; height: number}, renderedBound?: number): number;
+  fitPreviewBound(size?: {width: number; height: number}, renderedBound?: number, estimate?: boolean): number;
 }) {
   let active = false, item: Photo | null = null, settings: Settings | null = null, defaults: Settings | null = null, baseline: Settings | null = null, revision = 0;
   let conflict: Recipe | null = null;
   let loading = false, saving = false, exporting = false, before = false;
   let bound: 0 | 1600 | 'fit' = 1600;
-  let epoch = 0, renderToken = 0, running: false | { bound: number; viewport: boolean } = false, pending = false, timer: ReturnType<typeof setTimeout> | undefined;
+  type Flight = { bound: number; viewport?: PreviewRegion };
+  let epoch = 0, renderToken = 0, running: false | Flight = false, pending = false;
   let gestureTimer: ReturnType<typeof setTimeout> | undefined, saveTimer: ReturnType<typeof setTimeout> | undefined, saveTask: Promise<boolean> | null = null, saveFailed = false, leaving = false;
   let pendingSync: (() => Promise<void>) | undefined;
   let undo: Settings[] = [], redo: Settings[] = [], clipboard: SettingsPatch | null = null, gesture: Settings | null = null, gestureOwner: HTMLElement | null = null;
@@ -85,6 +87,7 @@ export function createDevelop({
   let requestWhole = false;
   let lastDraft: {recipe: Settings; result: Promise<DevelopedPreview>} | null = null;
   let overviewRecipe: Settings | null = null, tiled = false;
+  let fitFrame: {width: number; height: number; bound: number; original: boolean} | null = null;
   let pendingStep: {label: string} | null = null, historyRows: HistoryRow[] = [], historyToken = 0;
   const chooseCopySettings = createCopySettings();
   const chooseDenoise = createAiDenoise(invoke);
@@ -160,7 +163,7 @@ export function createDevelop({
     prepareGesture(owner, keys);
     if (interacting) return;
     interacting = true;
-    clearRegion();
+    // Keep sharp pixels on screen until the first slider response replaces them.
     ++renderToken;
     clearTimeout(saveTimer);
     if (running && running.bound !== 384) {
@@ -225,28 +228,33 @@ export function createDevelop({
     if (gesture && gestureFields?.some(key => !equal(settings![key], baseline![key]))) return true;
     return !equal(settings, baseline);
   }
+  function setLabel(element: HTMLElement, text: string) {
+    if (element.textContent !== text) element.textContent = text;
+  }
   function status(text: string) {
     const label = $('develop-status');
-    if (label.textContent !== text) label.textContent = text;
+    if (label.textContent === text) return;
+    label.textContent = text;
+    label.title = text;
+    label.classList.toggle('saved', text === t("保存済み"));
   }
   function buttons() {
     const ready = Boolean(item && settings && !loading && !leaving && !exporting);
-    $('develop-controls').disabled = !ready;
-    $<HTMLFieldSetElement>('sync-bar').disabled = !ready;
-    $<HTMLFieldSetElement>('mask-palette').disabled = !ready;
-    $<HTMLFieldSetElement>('develop-left-controls').disabled = !ready;
-    $('develop-reload').hidden = !conflict;
-    $<HTMLButtonElement>('develop-reload').disabled = !ready || saving;
-    $('develop-save').textContent = conflict ? t("自分の変更を適用") : t("今すぐ保存");
-    $('develop-save').disabled = !ready || (!dirty() && !pendingSync) || saving;
-    $('develop-undo').disabled = !ready || !undo.length;
-    $('develop-redo').disabled = !ready || !redo.length;
-    $('develop-paste').disabled = !ready || !clipboard;
-    $('develop-before').setAttribute('aria-pressed', String(before));
-    $('develop-before').textContent = before ? t("変更前を表示中") : t("変更前と比較");
-    $('develop-reset').disabled = !ready;
-    $('develop-history-list').inert = !ready;
-    $('develop-history-more').disabled = !ready;
+    // Reassigning disabled on an unchanged fieldset invalidates all its
+    // descendants before the next viewport measurement in WebKit.
+    for (const id of ['develop-controls', 'sync-bar', 'mask-palette', 'develop-left-controls',
+      'develop-reset', 'develop-history-more']) $(id).toggleAttribute('disabled', !ready);
+    $('develop-reload').toggleAttribute('hidden', !conflict);
+    $('develop-reload').toggleAttribute('disabled', !ready || saving);
+    setLabel($('develop-save'), conflict ? t("自分の変更を適用") : t("今すぐ保存"));
+    $('develop-save').toggleAttribute('disabled', !ready || (!dirty() && !pendingSync) || saving);
+    $('develop-undo').toggleAttribute('disabled', !ready || !undo.length);
+    $('develop-redo').toggleAttribute('disabled', !ready || !redo.length);
+    $('develop-paste').toggleAttribute('disabled', !ready || !clipboard);
+    const compare = $('develop-before');
+    if (compare.getAttribute('aria-pressed') !== String(before)) compare.setAttribute('aria-pressed', String(before));
+    setLabel(compare, before ? t("変更前を表示中") : t("変更前と比較"));
+    $('develop-history-list').toggleAttribute('inert', !ready);
   }
   function remember(previous: Settings, label?: string, keys?: SettingKey[]) {
     if (!settings) return;
@@ -325,7 +333,6 @@ export function createDevelop({
       refiningGesture = false;
       if (!running || running.bound !== 384) {
         ++renderToken;
-        clearRegion();
         if (running) {
           running = false;
           invoke('cancel_develop_preview', {gesture:true}).catch(error);
@@ -439,7 +446,7 @@ export function createDevelop({
         <div key="profile" id="raw-profile" className="develop-profile" hidden>
           <span>{t('プロファイル')}</span><strong id="raw-profile-name"></strong>
         </div>,
-        <div key="wb" className="basic-wb-heading"><h3>{t('ホワイトバランス')}</h3>
+        <div key="wb" className="basic-wb-heading tool-row"><h3>{t('ホワイトバランス')}</h3>
           <button id="gray-picker" type="button" hidden aria-pressed="false" title={t('グレーポイントでホワイトバランスを設定')}
             onClick={() => {
               if (grayMode !== 'off') { setGrayMode('off'); return; }
@@ -452,7 +459,7 @@ export function createDevelop({
             </svg>{t('スポイト')}
           </button>
           <button id="raw-reset" type="button" title={t('撮影時のホワイトバランス')} onClick={resetRawWb} hidden>
-            <span aria-hidden="true">↶</span>{t('撮影時に戻す')}
+            <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6M4 10a8 8 0 1 1 1 7" /></svg>{t('撮影時に戻す')}
           </button>
         </div>,
         <p key="gray-hint" id="gray-hint" className="panel-note" role="status" hidden />
@@ -519,8 +526,13 @@ export function createDevelop({
       const indicator = $(`develop-clip-${name}`);
       const channels = histogram?.map(channel => channel[bin] > 0);
       const clipped = channels?.some(Boolean);
-      indicator.style.color = clipped ? `rgb(${channels!.map(value => value ? 220 : 35).join(',')})` : '';
+      const color = clipped ? `rgb(${channels!.map(value => value ? 220 : 35).join(', ')})` : '';
+      if (indicator.style.color !== color) {
+        indicator.style.color = color;
+        indicator.classList.toggle('clipped', !!clipped);
+      }
       const description = `${label}：${channels ? clipped ? t("あり") : t("なし") : t("未取得")}`;
+      if (indicator.title === description) continue;
       indicator.title = description;
       indicator.setAttribute('aria-label', description);
     }
@@ -547,6 +559,7 @@ export function createDevelop({
     if (controlsChanged) { setLensProfiles(profiles); sync(); }
     $('develop-histogram').setAttribute('title', t("{0}\n{1} × {2}・描画 {3} ms", colorNote, result.info.width, result.info.height, Math.round(result.info.elapsed_ms)));
     pendingHistogram = result.info.histogram;
+    clippingIndicators(pendingHistogram);
     drawHistogram();
   }
   function drawHistogram() {
@@ -562,12 +575,14 @@ export function createDevelop({
     }
     const common = red.map((value, i) => point(Math.min(value, green[i], blue[i]), i)).join(' ');
     $('develop-hist-common').setAttribute('points', `0,90 ${common} 255,90`);
-    clippingIndicators(binsByChannel);
   }
   function schedule(continuous = false) {
     pending = true;
     if (!continuous) { ++renderToken; clearRegion(); }
-    if (!timer && !running) timer = setTimeout(() => {timer=undefined;render();}, 0);
+    if (running) return;
+    // Coalesce synchronous input/change pairs before paint. If the gesture
+    // already ended, the worker should receive only the settled frame.
+    queueMicrotask(render);
   }
   let comparisonFrame: {settings: Settings; requested: number; size: number; result: DevelopedPreview} | null = null;
   async function render() {
@@ -580,7 +595,7 @@ export function createDevelop({
     }
     const whole = requestWhole;
     requestWhole = false;
-    const flight = {bound: previewBound, viewport: false};
+    const flight: Flight = {bound: previewBound};
     running = flight; pending = false;
     const token = renderToken, selection = epoch, key = selectedKey(), id = item.id, showingBefore = before;
     const sameEdit = () => active && selection === epoch && token === renderToken && key === selectedKey();
@@ -594,16 +609,31 @@ export function createDevelop({
     }
     function nextSize(result: DevelopedPreview, size: number) {
       // A crop may leave too few pixels for Fit. Stop once the original is exhausted.
-      if (bound !== 'fit' || (size < 1600 || size > 4096)
+      if (size < 1600 || size > 4096
           || Math.max(result.base.source_width, result.base.source_height) <= size) return size;
-      return fitPreviewBound(result.info, size);
+      if (bound === 'fit' || (bound === 1600 && interactivePrepared && result.base.raw)) return fitPreviewBound(result.info, size);
+      // Retain the fast cached first image. Prepare the actual HiDPI projection
+      // before the first slider edit, but never start a disk or full-size render here.
+      if (bound === 1600 && size === 1600 && !interactivePrepared && result.base.raw) {
+        const fit = fitPreviewBound(result.info, size);
+        if (fit > size && fit <= 2048) return fit;
+      }
+      return size;
     }
-    async function display(recipe: Settings, result: DevelopedPreview, preserveSize = false, keepTile = false) {
+    async function display(recipe: Settings, result: DevelopedPreview, size: number, preserveSize = false, keepTile = false) {
       const valid = keepTile ? () => sameEdit() && tiled : current;
       if (!valid() || !await show(result, gestureRender || preserveSize, valid, recipe, keepTile) || !valid()) return false;
       overviewRecipe = recipe;
+      // A draft of the same crop has different rounding. Keep the last measured
+      // input/output ratio for the next high-quality request.
+      if (size >= 1600) {
+        fitFrame = {width: result.info.width, height: result.info.height, bound: size,
+          original: size >= Math.max(result.base.source_width, result.base.source_height)};
+      } else if (size !== 384 || !tools.matchesDisplayedGeometry(recipe)) {
+        fitFrame = null;
+      }
       if (!keepTile) tiled = false;
-      showingDraft = gestureRender;
+      showingDraft = size === 384;
       tools.rememberSurround(recipe, result);
       tools.displayed(recipe, result.info, showingBefore);
       histogram(result);
@@ -611,17 +641,21 @@ export function createDevelop({
     }
     async function preview(recipe: Settings, size: number, main = false) {
       const args = {id, settings: recipe, bound: size};
-      let region = main && (size === 0 || gestureRender) && !whole && rawInfo && !showingBefore && !tools.comparison()
-        && tools.matchesDisplayedGeometry(recipe) ? viewport() : undefined;
+      let region = main && (size === 0 || gestureRender) && !whole && rawInfo && !recipe.constrain_crop
+        && !showingBefore && !tools.comparison() && (!gestureRender || tools.matchesDisplayedGeometry(recipe))
+        ? viewport() : undefined;
       let result: DevelopedPreview;
       if (region) {
-        flight.viewport = true;
+        flight.viewport = region;
         // The overview supplies current colors while panning and a whole-photo histogram.
         // A finished drag draft or a prior pan usually already supplies it.
-        if (!gestureRender && (!overviewRecipe || !equal(recipe.crop, overviewRecipe.crop))) {
+        if (!gestureRender && (!overviewRecipe || !tools.matchesDisplayedGeometry(recipe))) {
+          // The old viewport is in the wrong coordinate system after rotating,
+          // cropping or warping. Present the new canvas before measuring it.
           const overview = await draft(recipe);
-          if (!await display(recipe, overview, true)) throw new Error('Preview cancelled');
+          if (!await display(recipe, overview, 384, true)) throw new Error('Preview cancelled');
           region = viewport();
+          flight.viewport = region;
         }
         if (region) {
           const first = await invoke('develop_preview', {...args, region}).catch(() => null);
@@ -631,7 +665,7 @@ export function createDevelop({
             tiled = true;
             if (!gestureRender && (!overviewRecipe || !equal(recipe, overviewRecipe))) {
               // A slow whole-photo draft must never delay sharp pixels or the next pan.
-              void draft(recipe).then(overview => display(recipe, overview, true, true)).catch(() => {});
+              void draft(recipe).then(overview => display(recipe, overview, 384, true, true)).catch(() => {});
             }
             return {result:first, size};
           }
@@ -645,17 +679,18 @@ export function createDevelop({
         const intermediate = await invoke('develop_preview', {...args, bound: displayBound}).catch(() => null);
         if (!current()) throw new Error('Preview cancelled');
         const full = invoke('develop_preview', args);
-        [result] = await Promise.all([full, intermediate && display(recipe, intermediate, true).catch(() => false)]);
+        [result] = await Promise.all([full, intermediate && display(recipe, intermediate, displayBound, true).catch(() => false)]);
       } else {
         result = size === 384 ? await draft(recipe, !gestureRender) : await invoke('develop_preview', args);
       }
       while (current()) {
         const next = nextSize(result, size);
         if (next === size) break;
+        const previousSize = size;
         size = next;
         // Fit can need another tier after cropping. Show the available pixels during that render.
         const upgrade = invoke('develop_preview', {...args, bound: size});
-        [result] = await Promise.all([upgrade, main && display(recipe, result)]);
+        [result] = await Promise.all([upgrade, main && display(recipe, result, previousSize)]);
       }
       return {result, size};
     }
@@ -669,6 +704,13 @@ export function createDevelop({
         for (const key of gestureFields) Object.assign(snapshot, {[key]: clone(settings[key])});
       } else snapshot = clone(before ? defaults! : settings);
       const recipe = tools.previewSettings(snapshot);
+      if (previewBound >= 1600 && fitFrame && !fitFrame.original
+          && (recipe.constrain_crop || recipe.crop[2] < 1 || recipe.crop[3] < 1)
+          && tools.matchesDisplayedGeometry(recipe)) {
+        // Request enough source pixels for this crop in one pass. nextSize
+        // still verifies the actual result after rotations and viewport changes.
+        previewBound = flight.bound = fitPreviewBound(fitFrame, fitFrame.bound, true);
+      }
       const source = tools.missingSurround(recipe);
       const frame = await preview(recipe, previewBound, true);
       const {result} = frame;
@@ -676,7 +718,7 @@ export function createDevelop({
         if (current() && !saveFailed) status(interacting || dirty() ? t("編集中") : t("保存済み"));
         return;
       }
-      if (await display(recipe, result) && current()) {
+      if (await display(recipe, result, frame.size) && current()) {
         if (!interactivePrepared) {
           interactivePrepared = true;
           if (!gestureRender) void invoke('warm_develop_preview', {id, settings:recipe}).catch(() => {});
@@ -706,7 +748,7 @@ export function createDevelop({
     } finally {
       if (running === flight) {
         running = false;
-        if (pending) timer = setTimeout(() => {timer=undefined;render();}, 0);
+        if (pending) queueMicrotask(render);
       }
     }
   }
@@ -715,11 +757,10 @@ export function createDevelop({
     clearRegion();
     clearTimeout(refineTimer);
     refiningGesture = false;
-    lastDraft = null; overviewRecipe = null; tiled = false; requestWhole = false;
+    lastDraft = null; overviewRecipe = null; fitFrame = null; tiled = false; requestWhole = false;
     clearTimeout(gestureTimer);
     clearTimeout(saveTimer);
     const selection = ++epoch;
-    clearTimeout(timer); timer = undefined;
     running = false;
     comparisonFrame = null;
     ++renderToken; pending = false; interactivePrepared = false; showingDraft = false;
@@ -895,7 +936,9 @@ export function createDevelop({
       const patch = await chooseCopySettings(source);
       if (patch) {
         clipboard = patch;
-        $(active ? 'develop-status' : 'status').textContent = t('現像設定をコピーしました');
+        const message = t('現像設定をコピーしました');
+        if (active) status(message);
+        else $('status').textContent = message;
       }
     } catch (failure) { error(failure); }
     finally { exporting = false; buttons(); }
@@ -1045,23 +1088,43 @@ export function createDevelop({
       try { return await save(); }
       finally { leaving = false; buttons(); }
     },
-    highQuality(whole = false) { if (active && settings) { bound = 0; requestWhole = whole; schedule(); } },
+    highQuality(whole = false, covered = false) {
+      if (!active || !settings) return;
+      bound = 0;
+      if (!whole && !before && !interacting && !pending && !tools.comparison()) {
+        if (running && running.bound === 0 && running.viewport && equal(running.viewport, viewport())) return;
+        if (!running && (tiled ? covered : restoreRegion())) {
+          tiled = true;
+          return;
+        }
+      }
+      requestWhole = whole;
+      schedule();
+    },
     refreshViewport() {
       if (active && settings && tiled && !interacting && !running) schedule(true);
     },
     fitToView() {
-      if (tiled || (running && running.viewport)) {
-        bound = 'fit';
-        tiled = false;
-        if (running) {
-          running = false;
-          invoke('cancel_develop_preview', {gesture:true}).catch(error);
-        }
-        schedule();
+      const zoomFlight = running && (running.viewport || running.bound === 0);
+      if (bound !== 0 && !tiled && !zoomFlight) return;
+      bound = 'fit';
+      requestWhole = false;
+      if (!tiled && !zoomFlight && !pending) return;
+      tiled = false;
+      if (zoomFlight) {
+        running = false;
+        invoke('cancel_develop_preview', {gesture:true}).catch(error);
+      }
+      // Reuse the unchanged Fit frame even if the original is still loading.
+      if (!running && !before && !interacting && !showingDraft && settings && fitFrame && overviewRecipe
+          && !tools.comparison() && equal(tools.previewSettings({...settings}), overviewRecipe)
+          && (fitFrame.original || fitPreviewBound(fitFrame, fitFrame.bound) === fitFrame.bound)) {
+        ++renderToken;
+        pending = false;
+        if (!saveFailed && !saving && !conflict) status(dirty() ? t("編集中") : t("保存済み"));
         return;
       }
-      if (bound !== 0) return;
-      bound = 'fit';
+      schedule();
     },
   };
 }

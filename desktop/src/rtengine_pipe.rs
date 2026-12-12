@@ -14,7 +14,9 @@ pub(super) struct WorkerInput {
 }
 impl WorkerInput {
     pub(super) fn new(mut stdin: ChildStdin) -> Self {
-        let (sender, requests) = mpsc::sync_channel::<Payload>(1);
+        // The previous response can beat its wakeup to the reader. Leave room
+        // for that byte, one new request and its wakeup even if the writer stalls.
+        let (sender, requests) = mpsc::sync_channel::<Payload>(3);
         let (done, completed) = mpsc::channel();
         let writer = thread::spawn(move || {
             while let Ok((header, pixels)) = requests.recv() {
@@ -97,10 +99,14 @@ mod tests {
                 "$i=[Console]::OpenStandardInput(); $o=[Console]::OpenStandardOutput(); $b=New-Object byte[] 16384; $left=4194304; while($left -gt 0) { $n=$i.Read($b,0,[Math]::Min($left,$b.Length)); if($n -eq 0){exit 1}; $o.Write($b,0,$n); $left-=$n }"])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let input = WorkerInput::new(child.stdin.take().unwrap());
-        let bytes: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 256) as u8).collect();
-        input
-            .send(bytes[..7].to_vec(), bytes[7..].to_vec())
-            .unwrap();
+        let mut bytes: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 256) as u8).collect();
+        bytes[0] = b'\n';
+        *bytes.last_mut().unwrap() = b'\n';
+        let header = bytes[1..8].to_vec();
+        let pixels = bytes[8..bytes.len() - 1].to_vec();
+        input.send(vec![b'\n'], Vec::new()).unwrap();
+        input.send(header, pixels).unwrap();
+        input.send(vec![b'\n'], Vec::new()).unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, bytes);

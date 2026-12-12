@@ -18,7 +18,9 @@ module.exports = async function testMasks(page, url) {
   }
   await checkPalettePosition();
   await page.click('#mask-new');
+  assert.equal(await page.locator('#mask-types button').first().evaluate(node => node === document.activeElement), true);
   await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#mask-new:focus').count(), 1);
   assert.equal(await page.locator('#mask-new').getAttribute('aria-expanded'), 'false');
   assert.equal(await page.locator('#mask-type, #mask-operation, #mask-opacity').count(), 0, 'removed drawing controls must not remain in the UI');
   assert.equal(await page.locator('.develop-scroll').evaluate(node => node.scrollTop), 0, 'opening masks keeps the histogram in view');

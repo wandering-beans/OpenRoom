@@ -8,6 +8,9 @@ use image::{DynamicImage, ImageEncoder, metadata::Orientation};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+// Allows 102 MP sensors with optical margins. A full RGBA32F buffer stays below 2 GiB.
+pub const MAX_DEVELOP_PIXELS: u64 = 120_000_000;
+
 pub const RAW_EXTENSIONS: &[&str] = &[
     "dng", "cr2", "cr3", "crw", "arw", "sr2", "srf", "raf", "nef", "nrw", "rw2", "orf", "pef",
     "rwl", "srw", "3fr", "fff", "iiq",
@@ -109,19 +112,41 @@ pub fn write_preview(destination: &Path, pixels: &image::RgbaImage) -> Result<()
 
 /// Large editor previews are read immediately by the webview. Store opaque pixels in
 /// lossless RGB so the transient working cache needs neither deflate nor an alpha plane.
-pub fn write_display_preview(destination: &Path, pixels: &image::RgbaImage) -> Result<()> {
-    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+pub fn write_display_preview(destination: &Path, pixels: image::RgbaImage) -> Result<()> {
     use std::io::Write;
     let file = std::fs::File::create_new(destination)?;
     let mut output = std::io::BufWriter::with_capacity(256 * 1024, file);
-    let encoder = PngEncoder::new_with_quality(&mut output, CompressionType::Uncompressed, FilterType::NoFilter);
-    if pixels.as_raw().chunks_exact(4).all(|p| p[3] == 255) {
-        let rgb: Vec<u8> = pixels.as_raw().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
-        encoder.write_image(&rgb, pixels.width(), pixels.height(), image::ExtendedColorType::Rgb8)?;
-    } else {
-        encoder.write_image(pixels, pixels.width(), pixels.height(), image::ExtendedColorType::Rgba8)?;
-    }
+    encode_display_preview(&mut output, pixels)?;
     output.flush()?;
+    Ok(())
+}
+
+/// A transient frame has no further consumers. Reuse its allocation when packing RGB.
+pub fn encode_display_preview(output: impl std::io::Write, pixels: image::RgbaImage) -> Result<()> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use rayon::prelude::*;
+    let encoder = PngEncoder::new_with_quality(output, CompressionType::Uncompressed, FilterType::NoFilter);
+    let (width, height) = pixels.dimensions();
+    let mut bytes = pixels.into_raw();
+    if bytes.par_chunks(256 * 1024).all(|block| {
+        block.as_chunks::<4>().0.iter().fold(true, |opaque, p| opaque & (p[3] == 255))
+    }) {
+        // Pack forward in small blocks to avoid another 305 MB for a 102 MP photo.
+        const BLOCK: usize = 2048;
+        let mut rgb = [0; BLOCK * 3];
+        let count = bytes.len() / 4;
+        for start in (0..count).step_by(BLOCK) {
+            let end = (start + BLOCK).min(count);
+            let block = &mut rgb[..(end - start) * 3];
+            for (dst, src) in block.chunks_exact_mut(3).zip(bytes[start * 4..end * 4].chunks_exact(4)) {
+                dst.copy_from_slice(&src[..3]);
+            }
+            bytes[start * 3..end * 3].copy_from_slice(block);
+        }
+        encoder.write_image(&bytes[..count * 3], width, height, image::ExtendedColorType::Rgb8)?;
+    } else {
+        encoder.write_image(&bytes, width, height, image::ExtendedColorType::Rgba8)?;
+    }
     Ok(())
 }
 
@@ -157,18 +182,25 @@ fn raster(path: &Path) -> Result<DynamicImage> {
     pool.install(|| raster_decode(path))
 }
 
+fn set_raster_limits(decoder: &mut impl image::ImageDecoder) -> Result<()> {
+    let mut limits = image::Limits::default();
+    // TIFF charges the output buffer against its budget before decoding any strips.
+    let bytes = decoder.total_bytes();
+    ensure!(bytes <= MAX_DEVELOP_PIXELS * 16, "Decoded image exceeds working buffer limit");
+    limits.max_alloc = Some((bytes + 64 * 1024 * 1024).max(512 * 1024 * 1024));
+    decoder.set_limits(limits)?;
+    Ok(())
+}
+
 fn raster_decode(path: &Path) -> Result<DynamicImage> {
     use image::ImageDecoder;
     let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
-    reader.limits(image::Limits::default()); // 512 MiB decoder allocation budget.
+    reader.limits(image::Limits::default());
     let mut decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();
     check_dimensions(width, height)?;
-    ensure!(
-        decoder.total_bytes() <= 512 * 1024 * 1024,
-        "Decoded image exceeds 512 MiB"
-    );
     let orientation = decoder.orientation()?;
+    set_raster_limits(&mut decoder)?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     Ok(image)

@@ -89,7 +89,7 @@ def main():
         build_engine(root, bridge, pin, cache, source, build)
 
 
-def apply_patch(source, patch):
+def apply_patch(source, patch, *, verify_combined=False):
     git = ["git", "-C", str(source), "apply"]
     data = patch.read_bytes().replace(b'\r\n', b'\n')
     def applies(content, *flags):
@@ -108,8 +108,13 @@ def apply_patch(source, patch):
                 pending.append(section)
             else:
                 pending.extend(header + hunk for hunk in hunks if not applies(header + hunk, "--reverse"))
-        for change in pending:
-            subprocess.run([*git, "--check", "-"], input=change, check=True)
+        # A later patch in an existing build may already have changed an
+        # earlier hunk's context. Only skip it when the final tree is checked.
+        if verify_combined:
+            pending = [change for change in pending if applies(change)]
+        else:
+            for change in pending:
+                subprocess.run([*git, "--check", "-"], input=change, check=True)
     for change in pending:
         subprocess.run([*git, "-"], input=change, check=True)
 
@@ -128,7 +133,7 @@ def apply_engine_patches(source, patches):
             return subprocess.run([*git, "diff", "--quiet", "--"], env=env).returncode == 0
         if not matches():
             for patch in patches:
-                apply_patch(source, patch)
+                apply_patch(source, patch, verify_combined=True)
             if not matches():
                 raise RuntimeError("rtengine source has changes outside the recorded patches")
 
@@ -146,7 +151,10 @@ def build_engine(root, bridge, pin, cache, source, build):
     if actual != pin["commit"]:
         raise RuntimeError("rtengine source does not match native/rtengine/source.json")
     apply_engine_patches(source, [bridge / name for name in
-                         ("float-preview.patch", "metadata-time.patch", "lens-candidates.patch", "preview-region.patch")])
+                         ("float-preview.patch", "metadata-time.patch", "lens-candidates.patch",
+                          "preview-region.patch", "lens-map.patch", "lens-batch.patch", "denoise-region.patch",
+                          "decoded-thumbnail.patch", "mosaic-prepare.patch", "amaze-tiles.patch",
+                          "lens-rgb.patch", "portrait-preview.patch")])
     common = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DOPENROOM_ENGINE_ONLY=ON", f"-DOPENROOM_BRIDGE_DIR={bridge.as_posix()}",
         "-DWITH_SYSTEM_FMT=ON", "-DWITH_SYSTEM_LIBRAW=ON", "-DWITH_JXL=OFF",

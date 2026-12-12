@@ -3,6 +3,7 @@ import { t } from '../i18n';
 
 export interface SliderState { value: number; disabled: boolean; hidden: boolean; track?: string }
 export interface SliderHandle { sync(): void }
+const adjustmentKeys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
 interface Props {
   id: string; label: string; title: string; min: number; max: number; step: number; kelvin: boolean; local: boolean; angle: boolean;
   state(): SliderState; prepare(input: HTMLInputElement): void; input(value: number, element: HTMLInputElement, number: boolean): void;
@@ -12,7 +13,7 @@ export function AdjustmentSlider(props: Props) {
   const range = useRef<HTMLInputElement>(null), number = useRef<HTMLInputElement>(null);
   const rangePointer = useRef<number | null>(null);
   const rangeKeys = useRef(new Set<string>());
-  const adjustmentKeys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
+  const release = useRef<AbortController | null>(null);
   const [state, setState] = useState(props.state);
   const shown = useRef(state);
   const [text, setText] = useState(String(state.value));
@@ -31,22 +32,24 @@ export function AdjustmentSlider(props: Props) {
       if (event.currentTarget === range.current && rangeKeys.current.size) return;
       finish(event.currentTarget as HTMLInputElement);
     };
-    const releasePointer = (event: PointerEvent) => {
-      if (event.pointerId === rangePointer.current) finish(range.current!);
-    };
-    const releaseWindow = () => { if (rangePointer.current !== null || rangeKeys.current.size) finish(range.current!); };
-    const release = () => props.levelGrid(false);
     for (const input of inputs) input.addEventListener('change', finishChange);
-    for (const event of ['pointerup', 'pointercancel'] as const) window.addEventListener(event, releasePointer);
-    window.addEventListener('blur', releaseWindow);
-    if (props.angle) for (const event of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(event, release);
     return () => {
       for (const input of inputs) input.removeEventListener('change', finishChange);
-      for (const event of ['pointerup', 'pointercancel'] as const) window.removeEventListener(event, releasePointer);
-      window.removeEventListener('blur', releaseWindow);
-      if (props.angle) for (const event of ['pointerup', 'pointercancel', 'blur']) window.removeEventListener(event, release);
+      release.current?.abort();
     };
   }, []);
+  // Only the active slider needs to catch a release outside its bounds.
+  function watchRelease() {
+    if (release.current) return;
+    release.current = new AbortController();
+    const {signal} = release.current;
+    window.addEventListener('blur', () => finish(range.current!), {signal});
+    for (const event of ['pointerup', 'pointercancel'] as const) {
+      window.addEventListener(event, e => {
+        if (e.pointerId === rangePointer.current) finish(range.current!);
+      }, {signal});
+    }
+  }
   const rangeValue = props.kelvin ? Math.log(state.value / props.min) / Math.log(props.max / props.min) * 1000 : state.value;
   function change(element: HTMLInputElement, numeric: boolean) {
     if (numeric) setText(element.value);
@@ -54,7 +57,12 @@ export function AdjustmentSlider(props: Props) {
     if (element.value !== '' && Number.isFinite(value) && value >= props.min && value <= props.max) props.input(value, element, numeric);
   }
   function finish(element: HTMLInputElement) {
-    if (element === range.current) { rangePointer.current = null; rangeKeys.current.clear(); }
+    if (element === range.current) {
+      release.current?.abort();
+      release.current = null;
+      rangePointer.current = null;
+      rangeKeys.current.clear();
+    }
     props.finish(element); if (props.angle) props.levelGrid(false);
   }
   function reset(event: React.MouseEvent<HTMLInputElement>) {
@@ -63,7 +71,7 @@ export function AdjustmentSlider(props: Props) {
     const value = props.state().value;
     setText(props.angle ? value.toFixed(2) : String(value));
   }
-  return <label className="develop-slider" title={props.title} hidden={state.hidden}>
+  return <label className="develop-slider" title={props.title} data-tip={t('クリックして数値を入力')} hidden={state.hidden}>
     <span>{props.label}</span>
     <input ref={range} id={props.id} type="range" min={props.kelvin ? 0 : props.min} max={props.kelvin ? 1000 : props.max} step={props.kelvin ? 1 : props.step}
       value={Number.isFinite(rangeValue) ? rangeValue : 0} disabled={state.disabled} style={{ '--range-track': state.track } as CSSProperties}
@@ -71,23 +79,32 @@ export function AdjustmentSlider(props: Props) {
       onFocus={event => props.prepare(event.currentTarget)} onPointerDown={event => {
         if (event.button !== 0) return;
         rangePointer.current = event.pointerId;
+        watchRelease();
         props.prepare(event.currentTarget); if (props.angle) props.levelGrid(true);
       }}
       onInput={event => change(event.currentTarget, false)} onChange={() => {}}
       onPointerUp={event => finish(event.currentTarget)} onPointerCancel={event => finish(event.currentTarget)}
       onBlur={event => {
-        // WebKit can blur a range immediately after mouse-down; the pointer still owns the drag.
-        if (rangePointer.current === null) { finish(event.currentTarget); props.sync(); }
+        const input = event.currentTarget;
+        if (rangePointer.current === null) { finish(input); props.sync(); return; }
+        // WebKit blurs the thumb on mouse-down. Let native dragging start, then
+        // restore keyboard control unless the user actually moved focus.
+        if (!event.relatedTarget) queueMicrotask(() => {
+          if (rangePointer.current !== null && document.hasFocus() && document.activeElement === document.body) {
+            input.focus({preventScroll: true});
+          }
+        });
       }}
       onKeyDown={event => {
         if (!adjustmentKeys.includes(event.key)) return;
         rangeKeys.current.add(event.key);
+        watchRelease();
         if (props.angle) props.levelGrid(true);
       }}
       onKeyUp={event => {
         if (rangeKeys.current.delete(event.key) && !rangeKeys.current.size) finish(event.currentTarget);
       }} onDoubleClick={reset} />
-    <input ref={number} id={`${props.id}-value`} type="number" min={props.min} max={props.max} step={props.step} value={text} disabled={state.disabled}
+    <input ref={number} id={`${props.id}-value`} type="number" title="" min={props.min} max={props.max} step={props.step} value={text} disabled={state.disabled}
       aria-label={(props.local ? t('マスクの') : '') + props.label + t('の数値')}
       onFocus={event => props.prepare(event.currentTarget)} onPointerDown={event => props.prepare(event.currentTarget)}
       onInput={event => change(event.currentTarget, true)} onChange={() => {}}

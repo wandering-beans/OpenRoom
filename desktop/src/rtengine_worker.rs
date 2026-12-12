@@ -1,4 +1,4 @@
-//! Persistent, isolated native rendering. Drag frames never wait behind full renders.
+//! Persistent, isolated native rendering. Drag frames share an already decoded RAW.
 use advanced_explorer_develop::{
     self as engine, BaseInfo, RenderInfo, RenderedImage, Settings, WorkingImage,
 };
@@ -9,7 +9,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, mpsc},
+    sync::{Mutex, atomic::{AtomicBool, Ordering}, mpsc},
     time::{Duration, Instant},
 };
 
@@ -50,6 +50,7 @@ struct Header {
     bytes: usize,
 }
 enum Response {
+    Interrupted,
     Prepared(Box<WorkingImage>),
     Rendered(RenderedImage, Box<BaseInfo>),
     Written(RenderInfo, Box<BaseInfo>),
@@ -71,6 +72,8 @@ struct Worker {
     loaded: Option<(PathBuf, u32, u64, std::time::SystemTime)>,
     source_id: Option<String>,
 }
+const KEEP_WARM: Duration = Duration::from_secs(180);
+
 #[derive(Default)]
 struct Workers {
     current: Option<Worker>,
@@ -80,7 +83,6 @@ struct Workers {
 impl Workers {
     // One sleeper per occupied slot. Requests hold the same lock through the whole render.
     fn used(&mut self, slot: &'static Mutex<Self>) {
-        const KEEP_WARM: Duration = Duration::from_secs(60);
         if self.current.is_none() && self.previous.is_none() { return; }
         if self.idle_since.replace(Instant::now()).is_some() { return; }
         let sleeper = std::thread::Builder::new().spawn(move || {
@@ -119,6 +121,9 @@ impl Workers {
 }
 static INTERACTIVE: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None, idle_since: None});
 static FULL: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None, idle_since: None});
+// A new viewport can arrive while the previous whole-photo histogram owns FULL.
+static WAITING_FOR_DISPLAY: AtomicBool = AtomicBool::new(false);
+const OVERVIEW_INTERRUPTED: &str = "rtengine: Overview interrupted";
 
 fn read_frame(reader: &mut impl BufRead) -> Frame {
     let mut header = String::new();
@@ -132,6 +137,9 @@ fn read_frame(reader: &mut impl BufRead) -> Frame {
     }
     let header: Header = serde_json::from_str(&header)?;
     if let Some(error) = header.error {
+        if error == OVERVIEW_INTERRUPTED && header.bytes == 0 {
+            return Ok(Response::Interrupted);
+        }
         anyhow::bail!("{error}");
     }
     let base = header.base.context("Missing rtengine source metadata")?;
@@ -140,7 +148,7 @@ fn read_frame(reader: &mut impl BufRead) -> Frame {
             .map(|base| Response::Prepared(Box::new(base)));
     };
     let pixels = u64::from(info.width) * u64::from(info.height);
-    ensure!(pixels > 0 && pixels <= 64_000_000, "Invalid rtengine frame dimensions");
+    ensure!(pixels > 0 && pixels <= advanced_explorer_media::MAX_DEVELOP_PIXELS, "Invalid rtengine frame dimensions");
     if header.bytes == 0 {
         return Ok(Response::Written(info, Box::new(base)));
     }
@@ -160,7 +168,7 @@ fn read_frame(reader: &mut impl BufRead) -> Frame {
 fn read_base(reader: &mut impl Read, info: BaseInfo, bytes: usize) -> Result<WorkingImage> {
     let count = u64::from(info.width) * u64::from(info.height);
     ensure!(
-        count > 0 && count <= 64_000_000 && bytes as u64 == count * 16,
+        count > 0 && count <= advanced_explorer_media::MAX_DEVELOP_PIXELS && bytes as u64 == count * 16,
         "Invalid resident input dimensions"
     );
     let mut samples = vec![0.; count as usize * 4];
@@ -200,8 +208,10 @@ impl Worker {
             } else {
                 "--rtengine-resident"
             })
-            .env("OMP_NUM_THREADS", "4")
+            // Imports can run concurrently. A single foreground sensor can use more cores.
+            .env("OMP_NUM_THREADS", if import { "4" } else { "8" })
             .env("OMP_MAX_ACTIVE_LEVELS", "1")
+            .env("OPENROOM_OVERVIEW_INTERRUPT", "1")
             .stdin(child_input)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -261,6 +271,10 @@ impl Worker {
         };
         request.bytes = pixels.len();
         let started = std::time::Instant::now();
+        let mut overview = request.shared_draft && request.bound == 384 && request.region.is_none()
+            && (request.settings.noise_luma > 0. || request.settings.noise_color > 0.)
+            && request.settings.sharpen == 0. && !request.settings.defringe;
+        if overview { WAITING_FOR_DISPLAY.store(false, Ordering::Relaxed); }
         let mut header = serde_json::to_vec(request)?;
         header.push(b'\n');
         #[cfg(target_os = "windows")]
@@ -298,6 +312,15 @@ impl Worker {
             );
             #[cfg(target_os = "windows")]
             self.input.check()?;
+            if overview && WAITING_FOR_DISPLAY.load(Ordering::Relaxed) {
+                // The worker polls its input at tile boundaries. A blank line is
+                // harmless if the complete response is already on its way.
+                #[cfg(unix)]
+                self.input.write_all(b"\n")?;
+                #[cfg(target_os = "windows")]
+                self.input.send(vec![b'\n'], Vec::new())?;
+                overview = false;
+            }
             match self.output.recv_timeout(Duration::from_millis(10)) {
                 Ok(result) => {
                     if result.is_ok() {
@@ -425,6 +448,7 @@ fn lock_workers<'a>(slot: &'a Mutex<Workers>, cancelled: &(dyn Fn() -> bool + Sy
         match slot.try_lock() {
             Ok(worker) => return Ok(worker),
             Err(std::sync::TryLockError::WouldBlock) => {
+                if std::ptr::eq(slot, &FULL) { WAITING_FOR_DISPLAY.store(true, Ordering::Relaxed); }
                 std::thread::sleep(Duration::from_millis(5))
             }
             Err(error) => anyhow::bail!("rtengine worker lock failed: {error}"),
@@ -476,15 +500,14 @@ pub(super) fn warm_interactive(
     if cancelled() || (cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none()) {
         return Ok(());
     }
+    let source = source.canonicalize()?;
     if working.is_none() {
-        let source = source.canonicalize()?;
         // The selected RAW already has an active or ready display decoder.
         if FULL.try_lock().map_or(true, |slot| full_source_ready(&slot, &source)) { return Ok(()); }
     }
     let Ok(mut worker) = INTERACTIVE.try_lock() else {
         return Ok(());
     };
-    let source = source.canonicalize()?;
     let metadata = std::fs::metadata(&source)?;
     let key = (source.clone(), 384, metadata.len(), metadata.modified()?);
     worker.select(&source, 384);
@@ -557,15 +580,22 @@ pub(super) fn raw_view(source: &Path, bound: u32, camera_saturation: Option<f32>
 ) -> Result<(RenderedImage, BaseInfo)> {
     let mut input = raw_request(source.canonicalize()?, bound, camera_saturation, settings);
     input.region = region;
-    if interactive && bound == 384 && let Ok(mut workers) = FULL.try_lock()
-        && full_source_ready(&workers, &input.source) {
-        input.shared_draft = true;
-        ensure!(!cancelled(), "現像対象が変更されました。");
-        // Drain this small response even when a newer gesture arrives, keeping the decoded sensor.
-        let frame = exchange(&mut workers.current, false, &mut input, None, interrupt)?;
-        workers.used(&FULL);
-        ensure!(!cancelled(), "現像対象が変更されました。");
-        return raw_result(frame, &input.source);
+    if interactive && bound == 384 {
+        // An interrupted display edit can still be draining. Don't decode the same
+        // sensor from scratch when the only warm worker is briefly busy.
+        let display = match FULL.try_lock() {
+            Ok(worker) => Some(worker),
+            Err(_) if INTERACTIVE.try_lock().is_ok_and(|s| full_source_ready(&s, &input.source)) => None,
+            Err(_) => Some(lock_workers(&FULL, cancelled)?),
+        };
+        if let Some(mut workers) = display.filter(|s| full_source_ready(s, &input.source)) {
+            input.shared_draft = true;
+            ensure!(!cancelled(), "現像対象が変更されました。");
+            let frame = exchange(&mut workers.current, false, &mut input, None, interrupt)?;
+            workers.used(&FULL);
+            ensure!(!cancelled(), "現像対象が変更されました。");
+            return raw_result(frame, &input.source);
+        }
     }
     // Drain an in-flight display edit so the next gesture can reuse the decoded RAW.
     raw_result(request(&mut input, None, cancelled, interrupt)?, &input.source)
@@ -588,6 +618,7 @@ pub(super) fn write_raw_display(
 
 fn raw_result(response: Response, source: &Path) -> Result<(RenderedImage, BaseInfo)> {
     match response {
+        Response::Interrupted => anyhow::bail!("Preview cancelled"),
         Response::Rendered(frame, base) => {
             ensure!(base.native_source.as_deref() == Some(source), "Unexpected RAW source");
             Ok((frame, *base))
@@ -710,7 +741,8 @@ pub fn run(import: bool) -> Result<()> {
     // StdoutLock can keep writing to the handle from the previous frame.
     let mut output = std::io::BufWriter::new(std::io::stdout());
     let mut resident = None;
-    let mut raw_stage = None;
+    let mut raw_stage: Option<engine::RawPreviewStage> = None;
+    let mut fit_stage: Option<engine::RawPreviewStage> = None;
     let mut draft_stage = None;
     let mut last_source = None;
     loop {
@@ -726,6 +758,8 @@ pub fn run(import: bool) -> Result<()> {
             line.len() <= 8 * 1024 * 1024 && line.ends_with('\n'),
             "Invalid resident request"
         );
+        // Cancellation is a one-way wakeup, never a second frame request.
+        if line == "\n" { continue; }
         let request: Request = serde_json::from_str(&line)?;
         request.settings.validate()?;
         let transferred = if let Some(info) = request.base.clone() {
@@ -736,6 +770,7 @@ pub fn run(import: bool) -> Result<()> {
             // An explicitly transferred base supersedes the previous image and its cached stages.
             resident = None;
             raw_stage = None;
+            fit_stage = None;
             draft_stage = None;
             Some(read_base(&mut input, info, request.bytes)?)
         } else {
@@ -743,7 +778,12 @@ pub fn run(import: bool) -> Result<()> {
             None
         };
         let import = request.library.unwrap_or(import);
+        // A wakeup sent immediately after the JSON may already be in the
+        // buffered reader, where the native pipe poll cannot see it.
+        let interrupted = request.shared_draft && request.bound == 384 && request.region.is_none()
+            && input.buffer().starts_with(b"\n");
         let result = pool.install(|| -> Result<Option<(RenderedImage, BaseInfo)>> {
+            ensure!(!interrupted, "{OVERVIEW_INTERRUPTED}");
             ensure!(
                 request.bound == 0 || request.bound <= 4096,
                 "Invalid resident preview bound"
@@ -752,6 +792,7 @@ pub fn run(import: bool) -> Result<()> {
                 // Raster inputs and pre-calibrated RAWs can leave different native caches active.
                 resident = None;
                 raw_stage = None;
+                fit_stage = None;
                 draft_stage = None;
                 engine::release_raw_source()?;
                 last_source = Some(request.source.clone());
@@ -762,11 +803,22 @@ pub fn run(import: bool) -> Result<()> {
             if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 0 | 384 | 1600..=4096)
                 && engine::is_native_raw(&request.source) {
                 resident = None;
-                let stage = if request.shared_draft { &mut draft_stage } else { &mut raw_stage };
+                let stage = if request.bound == 384 {
+                    &mut draft_stage
+                } else if request.bound == 0 {
+                    if request.region.is_none() || fit_stage.as_mut().is_some_and(|s| !s.retain_for_zoom_switch()) {
+                        fit_stage = None;
+                    }
+                    &mut raw_stage
+                } else {
+                    if raw_stage.as_mut().is_some_and(|s| !s.retain_for_zoom_switch()) { raw_stage = None; }
+                    &mut fit_stage
+                };
                 return engine::RawPreviewStage::render_view(stage, &request.source, request.bound,
                     &request.settings, request.camera_saturation, request.region, request.shared_draft).map(Some);
             }
             raw_stage = None;
+            fit_stage = None;
             draft_stage = None;
             let metadata = std::fs::metadata(&request.source)?;
             let key = (
@@ -807,7 +859,7 @@ pub fn run(import: bool) -> Result<()> {
                 let bytes = if let Some(path) = &request.display_file {
                     ensure!(!import && !request.prepare && request.region.is_none() && matches!(request.bound, 0 | 1601..=4096)
                         && base.raw.is_some(), "Invalid RAW display file request");
-                    advanced_explorer_media::write_display_preview(path, &frame.image)?;
+                    advanced_explorer_media::write_display_preview(path, frame.image)?;
                     Vec::new()
                 } else {
                     frame.image.into_raw()
@@ -923,6 +975,60 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires AE_TEST_EXECUTABLE and AE_PREVIEW_PHOTO pointing to a large RAW"]
+    fn noise_histogram_yields_to_the_viewport_without_reopening_the_sensor() {
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
+        let settings = Settings { noise_luma: 18., noise_color: 14., ..Default::default() };
+        let rect = Some([240, 210, 795, 507]);
+        let tile = |s: &Settings| raw_view(&source, 0, Some(1.1), s, rect, false, &|| false, &|| false).unwrap().0.image;
+        let first = tile(&settings);
+        let pid = FULL.lock().unwrap().current.as_ref().unwrap().child.id();
+        let (started, wait) = mpsc::sync_channel(1);
+        // Let the worker start projecting rows before requesting a new tile.
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let background = scope.spawn(|| raw_view(&source, 384, Some(1.1), &settings, None, true,
+                &|| false, &|| {
+                    if start.elapsed() >= Duration::from_millis(50) { let _ = started.try_send(()); }
+                    false
+                }));
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            let next = tile(&Settings { noise_luma: 31., ..settings.clone() });
+            assert!(background.join().unwrap().is_err(), "histogram blocked the viewport");
+            assert!(first != next);
+        });
+        assert_eq!(FULL.lock().unwrap().current.as_ref().unwrap().child.id(), pid);
+        assert!(first == tile(&settings));
+    }
+
+    #[test]
+    #[ignore = "requires AE_TEST_EXECUTABLE and AE_PREVIEW_PHOTO pointing to a RAW"]
+    fn drag_during_display_reuses_the_live_sensor() {
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
+        let settings = Settings::default();
+        raw_preview(&source, 1600, Some(1.1), &settings, &|| false).unwrap();
+        let display = FULL.lock().unwrap();
+        let pid = display.current.as_ref().unwrap().child.id();
+        // Release the previous display request only after the draft starts looking for a worker.
+        let (started, wait) = mpsc::sync_channel(1);
+        let now = Instant::now();
+        std::thread::scope(|scope| {
+            let draft = scope.spawn(|| raw_view(&source, 384, Some(1.1), &settings, None, true,
+                &|| { let _ = started.try_send(()); false }, &|| false));
+            let signal = wait.recv_timeout(Duration::from_secs(5));
+            drop(display);
+            signal.unwrap();
+            let (frame, _) = draft.join().unwrap().unwrap();
+            assert_eq!(frame.image.width().max(frame.image.height()), 384);
+        });
+        println!("Draft during display: {:?}", now.elapsed());
+        let full = FULL.lock().unwrap();
+        let worker = full.current.as_ref().unwrap();
+        assert_eq!(worker.child.id(), pid);
+        assert_eq!(worker.loaded.as_ref().unwrap().1, 384);
+    }
+
+    #[test]
     #[ignore = "requires AE_TEST_EXECUTABLE and AE_PREVIEW_PHOTO pointing to a RAW"]
     fn superseded_edit_keeps_the_decoder_until_selection_changes() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -952,18 +1058,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires AE_TEST_EXECUTABLE, AE_PREVIEW_PHOTO and one idle minute"]
+    #[ignore = "requires AE_TEST_EXECUTABLE, AE_PREVIEW_PHOTO and three idle minutes"]
     fn idle_raw_worker_exits_and_resumes_with_identical_pixels() {
         let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
         let render = || raw_preview(&source, 1600, None, &Settings::default(), &|| false).unwrap().0.image;
         let first = render();
         let pid = FULL.lock().unwrap().current.as_ref().unwrap().child.id();
         println!("warm RAW worker PID {pid}");
-        let start = Instant::now();
+        let start = FULL.lock().unwrap().idle_since.unwrap();
         while FULL.lock().unwrap().current.is_some() {
-            assert!(start.elapsed() < Duration::from_secs(70));
+            assert!(start.elapsed() < KEEP_WARM + Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(100));
         }
+        assert!(start.elapsed() >= KEEP_WARM);
         assert_eq!(render(), first);
     }
 

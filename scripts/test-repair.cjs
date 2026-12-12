@@ -83,7 +83,7 @@ module.exports = async function testRepair(page) {
   await overlay.focus();
   await page.keyboard.press('Backspace');
   await waitCount(1);
-  await panel.getByRole('button', { name: '閉じる' }).click();
+  await panel.getByRole('button', { name: '完了' }).click();
   assert.equal(await overlay.isVisible(), false);
   await page.click('#module-library');
   await page.click('#module-develop');
@@ -94,7 +94,7 @@ module.exports = async function testRepair(page) {
   await page.click('#develop-undo');
   await waitCount(1);
   assert.equal((await read())[0].mode, 'clone');
-  await panel.getByRole('button', { name: '閉じる' }).click();
+  await panel.getByRole('button', { name: '完了' }).click();
   const start = await page.evaluate(() => {
     const start = calls.length;
     const slider = document.getElementById('develop-exposure');

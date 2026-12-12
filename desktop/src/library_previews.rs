@@ -83,7 +83,11 @@ pub(super) struct CameraMatch {
 
 impl CameraMatch {
     pub(super) fn lookup(db: &Path, id: i64, source: &Path) -> Option<Self> {
-        let record = Catalog::open(db).ok()?.library_preview(id).ok()??;
+        Self::from_catalog(&Catalog::open(db).ok()?, id, source)
+    }
+
+    pub(super) fn from_catalog(catalog: &Catalog, id: i64, source: &Path) -> Option<Self> {
+        let record = catalog.library_preview(id).ok()??;
         let images: Images = serde_json::from_str(record.data.as_deref()?).ok()?;
         if !images.raw_developed || images.camera_fallback || images.version != VERSION
             || images.render_version != format!("{}-raw-library-v1", advanced_explorer_develop::RAW_RENDER_VERSION)
@@ -104,7 +108,7 @@ impl CameraMatch {
         relocation::file_id(source).as_ref() == Some(&self.source_id)
     }
 
-    pub(super) fn remember(self, db: &Path, id: i64, source: &Path, computed: Option<f32>) {
+    pub(super) fn remember(&self, db: &Path, id: i64, source: &Path, computed: Option<f32>) {
         if self.gain.is_some() { return; }
         if let Some(gain) = computed.filter(|v| (0.75..=1.8).contains(v))
             && self.matches(source) && let Ok(catalog) = Catalog::open(db) {

@@ -128,23 +128,32 @@ impl Mask {
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        let mut value = serde_json::to_value(Settings::default())?;
-        for (key, amount) in &self.adjustments {
-            ensure!(
-                LOCAL_KEYS.contains(&key.as_str()),
-                "Unsupported local adjustment: {key}"
-            );
-            if key == "monochrome" {
-                ensure!(
-                    *amount == 0. || *amount == 1.,
-                    "Invalid local monochrome value"
-                );
-                value[key] = serde_json::json!(*amount == 1.);
-            } else {
-                value[key] = serde_json::json!(amount);
+        let mut settings = Settings::default();
+        for (key, &value) in &self.adjustments {
+            match key.as_str() {
+                "exposure" => settings.exposure = value,
+                "temperature" => settings.temperature = value,
+                "tint" => settings.tint = value,
+                "contrast" => settings.contrast = value,
+                "highlights" => settings.highlights = value,
+                "shadows" => settings.shadows = value,
+                "whites" => settings.whites = value,
+                "blacks" => settings.blacks = value,
+                "texture" => settings.texture = value,
+                "clarity" => settings.clarity = value,
+                "dehaze" => settings.dehaze = value,
+                "saturation" => settings.saturation = value,
+                "vibrance" => settings.vibrance = value,
+                "sharpen" => settings.sharpen = value,
+                "noise_luma" => settings.noise_luma = value,
+                "noise_color" => settings.noise_color = value,
+                "monochrome" => {
+                    ensure!(value == 0. || value == 1., "Invalid local monochrome value");
+                    settings.monochrome = value == 1.;
+                }
+                _ => anyhow::bail!("Unsupported local adjustment: {key}"),
             }
         }
-        let settings: Settings = serde_json::from_value(value)?;
         settings.validate()?;
         Ok(settings)
     }
@@ -234,7 +243,7 @@ impl Mask {
         Ok(())
     }
     pub fn weights(&self, pixels: &image::Rgba32FImage, crop: [f32; 4], aspect: f32) -> Vec<f32> {
-        self.weights_in(pixels, crop, aspect, None)
+        self.weights_in(pixels, crop, aspect, None, None)
     }
 
     pub(crate) fn canvas_weights(
@@ -243,9 +252,10 @@ impl Mask {
         crop: [f32; 4],
         current: MaskSpace,
         canvas: (u32, u32),
+        viewport: Option<[u32; 4]>,
     ) -> Vec<f32> {
         let (w, h) = (canvas.0 as f32, canvas.1 as f32);
-        self.weights_in(pixels, crop, w / h, Some((current, w, h)))
+        self.weights_in(pixels, crop, w / h, Some((current, w, h)), viewport)
     }
 
     fn weights_in(
@@ -254,9 +264,11 @@ impl Mask {
         crop: [f32; 4],
         aspect: f32,
         view: Option<(MaskSpace, f32, f32)>,
+        viewport: Option<[u32; 4]>,
     ) -> Vec<f32> {
         use rayon::prelude::*;
         let (width, height) = pixels.dimensions();
+        let [left, top, full_w, full_h] = viewport.unwrap_or([0, 0, width, height]);
         let mut combined = vec![0f32; width as usize * height as usize];
         if combined.is_empty() {
             return combined;
@@ -266,7 +278,7 @@ impl Mask {
                 *total = shape.combine(*total, weight, index);
             };
             if let Some(group) = &shape.group {
-                let selection = group.weights_in(pixels, crop, aspect, view);
+                let selection = group.weights_in(pixels, crop, aspect, view, viewport);
                 combined
                     .par_iter_mut()
                     .zip(selection)
@@ -286,9 +298,9 @@ impl Mask {
                     .par_chunks_mut(width as usize)
                     .enumerate()
                     .for_each(|(y, row)| {
-                        let ny = crop[1] + (y as f32 + 0.5) / height as f32 * crop[3];
+                        let ny = crop[1] + ((top + y as u32) as f32 + 0.5) / full_h as f32 * crop[3];
                         for (x, total) in row.iter_mut().enumerate() {
-                            let nx = crop[0] + (x as f32 + 0.5) / width as f32 * crop[2];
+                            let nx = crop[0] + ((left + x as u32) as f32 + 0.5) / full_w as f32 * crop[2];
                             let weight = drawing.sample(screen.source([nx, ny]), |[dx, dy]| {
                                 if !dx.is_finite() || !dy.is_finite() {
                                     0.
@@ -321,30 +333,30 @@ impl Mask {
                 for (i, start) in shape.points.iter().enumerate() {
                     let end = shape.points.get(i + 1).unwrap_or(start);
                     let rx = shape.radius / aspect;
-                    let x0 = (((start[0].min(end[0]) - rx - crop[0]) / crop[2] * width as f32)
+                    let x0 = (((start[0].min(end[0]) - rx - crop[0]) / crop[2] * full_w as f32)
                         .floor()
                         .max(0.) as u32)
-                        .min(width);
-                    let x1 = (((start[0].max(end[0]) + rx - crop[0]) / crop[2] * width as f32)
+                        .saturating_sub(left).min(width);
+                    let x1 = (((start[0].max(end[0]) + rx - crop[0]) / crop[2] * full_w as f32)
                         .ceil()
                         .max(0.) as u32)
-                        .min(width);
+                        .saturating_sub(left).min(width);
                     let y0 = (((start[1].min(end[1]) - shape.radius - crop[1]) / crop[3]
-                        * height as f32)
+                        * full_h as f32)
                         .floor()
                         .max(0.) as u32)
-                        .min(height);
+                        .saturating_sub(top).min(height);
                     let y1 = (((start[1].max(end[1]) + shape.radius - crop[1]) / crop[3]
-                        * height as f32)
+                        * full_h as f32)
                         .ceil()
                         .max(0.) as u32)
-                        .min(height);
+                        .saturating_sub(top).min(height);
                     segment.points[0] = *start;
                     segment.points[1] = *end;
                     for y in y0..y1 {
                         for x in x0..x1 {
-                            let nx = crop[0] + (x as f32 + 0.5) / width as f32 * crop[2];
-                            let ny = crop[1] + (y as f32 + 0.5) / height as f32 * crop[3];
+                            let nx = crop[0] + ((left + x) as f32 + 0.5) / full_w as f32 * crop[2];
+                            let ny = crop[1] + ((top + y) as f32 + 0.5) / full_h as f32 * crop[3];
                             let slot = &mut weights[(y * width + x) as usize];
                             *slot = slot.max(segment.weight(nx, ny, [0.; 3], aspect));
                         }
@@ -361,12 +373,12 @@ impl Mask {
                     .enumerate()
                     .for_each(|(y, row)| {
                         let ny = crop[1]
-                            + y as f32 / height as f32 * crop[3]
-                            + 0.5 / height as f32 * crop[3];
+                            + (top + y as u32) as f32 / full_h as f32 * crop[3]
+                            + 0.5 / full_h as f32 * crop[3];
                         for (x, total) in row.iter_mut().enumerate() {
                             let nx = crop[0]
-                                + x as f32 / width as f32 * crop[2]
-                                + 0.5 / width as f32 * crop[2];
+                                + (left + x as u32) as f32 / full_w as f32 * crop[2]
+                                + 0.5 / full_w as f32 * crop[2];
                             let rgb = if needs_color {
                                 let offset = (y * width as usize + x) * 4;
                                 let pixel = &pixels.as_raw()[offset..offset + 3];
@@ -525,7 +537,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_effective_masks_prevent_independent_tiles() {
+    fn local_keys_set_only_the_named_field_and_reject_invalid_values() {
+        let mut mask = Mask {
+            name: "Brush".into(), enabled: true, invert: false, amount: 1.,
+            shapes: vec![], adjustments: Default::default(),
+        };
+        for &key in LOCAL_KEYS {
+            mask.adjustments = [(key.to_owned(), 1.)].into();
+            let mut expected = serde_json::to_value(Settings::default()).unwrap();
+            expected[key] = if key == "monochrome" { true.into() } else { serde_json::json!(1.0) };
+            assert_eq!(serde_json::to_value(mask.settings().unwrap()).unwrap(), expected, "{key}");
+        }
+        for (key, value) in [("monochrome", 0.5), ("angle", 0.), ("exposure", f32::NAN), ("clarity", 101.)] {
+            mask.adjustments = [(key.to_owned(), value)].into();
+            assert!(mask.settings().is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn local_detail_uses_an_expanded_tile() {
         let mut settings = Settings::default();
         settings.masks.push(Mask {
             name: "Brush".into(), enabled: true, invert: false, amount: 1.,
@@ -535,7 +565,9 @@ mod tests {
         settings.masks[0].adjustments.insert("exposure".into(), 0.);
         assert!(settings.can_render_region());
         settings.masks[0].adjustments.insert("exposure".into(), 1.);
-        assert!(!settings.can_render_region());
+        assert!(settings.can_render_region());
+        settings.masks[0].adjustments.insert("clarity".into(), 40.);
+        assert!(settings.can_render_region());
         settings.masks[0].amount = 0.;
         assert!(settings.can_render_region());
     }

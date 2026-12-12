@@ -77,13 +77,16 @@ module.exports = async function testCropPanel(page, url) {
   await page.click('#crop-straighten');
   assert.equal(await shade.count(), 1, 'keep the crop boundary in the ruler tool');
   const level = await page.locator('#develop-overlay').boundingBox();
-  await page.mouse.move(level.x + level.width * .2, level.y + level.height * .4);
+  // WebKit delivers integral pointer coordinates. Draw and measure the same line in both engines.
+  const x0 = Math.round(level.x + level.width * .2), y0 = Math.round(level.y + level.height * .4);
+  const x1 = Math.round(level.x + level.width * .8), y1 = Math.round(level.y + level.height * .45);
+  await page.mouse.move(x0, y0);
   await page.mouse.down();
-  await page.mouse.move(level.x + level.width * .8, level.y + level.height * .45, {steps:5});
+  await page.mouse.move(x1, y1, {steps:5});
   assert.equal(await shade.count(), 1, 'keep the shading while drawing the horizon');
   await page.mouse.up();
-  const expectedAngle = -Math.atan2(level.height * .05, level.width * .6) * 180 / Math.PI;
-  assert.ok(Math.abs(Number(await page.inputValue('#develop-angle-value')) - expectedAngle) < .1, 'manual level must correct the drawn line');
+  const expectedAngle = -Math.atan2(y1 - y0, x1 - x0) * 180 / Math.PI;
+  assert.ok(Math.abs(Number(await page.inputValue('#develop-angle-value')) - expectedAngle) < .01, 'manual level must correct the drawn line');
   assert.equal(await page.getAttribute('#crop-straighten', 'aria-pressed'), 'false', 'manual level must return to crop handles');
   await surround.waitFor({state:'attached'});
   assert.deepEqual(await shadedPoints(), [false,false], 'a full-frame crop only shades pixels beyond the original canvas');

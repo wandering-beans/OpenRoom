@@ -216,6 +216,50 @@ pub fn cancel_develop_preview(develop: State<'_, DevelopState>, gesture: Option<
         develop.cancel();
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+enum PreviewEncoding { Legacy, Png, Bitmap }
+
+impl PreviewEncoding {
+    fn display(binary: bool, accepts_bitmap: bool) -> Self {
+        if !binary { Self::Legacy }
+        else if cfg!(target_os = "macos") && accepts_bitmap { Self::Bitmap }
+        else { Self::Png }
+    }
+}
+
+// WebKit decodes an opaque, top-down DIB faster than an uncompressed PNG.
+// Write directly into the IPC buffer, including DWORD padding on odd-width rows.
+fn display_bitmap(image: &image::RgbaImage, bytes: &mut Vec<u8>) -> bool {
+    use rayon::prelude::*;
+    let (width, height) = image.dimensions();
+    debug_assert!(bytes.is_empty());
+    if width == 0 || height == 0 { return false; }
+    let stride = (width as usize * 3).next_multiple_of(4);
+    let size = 54 + stride * height as usize;
+    bytes.reserve(size + 16 * 1024);
+    bytes.resize(size, 0);
+    bytes[..2].copy_from_slice(b"BM");
+    bytes[2..6].copy_from_slice(&(size as u32).to_le_bytes());
+    bytes[10] = 54; // File header plus BITMAPINFOHEADER
+    bytes[14] = 40;
+    bytes[18..22].copy_from_slice(&width.to_le_bytes());
+    bytes[22..26].copy_from_slice(&(-(height as i32)).to_le_bytes());
+    bytes[26] = 1;
+    bytes[28] = 24;
+    let opaque = bytes[54..].par_chunks_mut(stride)
+        .zip(image.as_raw().par_chunks(width as usize * 4))
+        .all(|(out, row)| {
+            let mut opaque = true;
+            for (dst, src) in out.chunks_exact_mut(3).zip(row.chunks_exact(4)) {
+                dst.copy_from_slice(&[src[2], src[1], src[0]]);
+                opaque &= src[3] == 255;
+            }
+            opaque
+        });
+    if !opaque { bytes.clear(); }
+    opaque
+}
+
 #[derive(Clone, Serialize, serde::Deserialize)]
 pub struct DevelopedPreview {
     pub path: String,
@@ -224,7 +268,7 @@ pub struct DevelopedPreview {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     source_version: String,
     #[serde(skip)]
-    png: Vec<u8>,
+    encoded: Vec<u8>,
     #[serde(default)]
     pub image_bytes: u64,
     pub info: RenderInfo,
@@ -233,12 +277,13 @@ pub struct DevelopedPreview {
 
 impl DevelopedPreview {
     fn response(mut self, binary: bool) -> Result<tauri::ipc::InvokeResponseBody> {
-        if self.png.is_empty() {
+        if self.encoded.is_empty() {
             return Ok(serde_json::to_string(&self)?.into());
         }
-        let mut png = std::mem::take(&mut self.png);
+        let mut encoded = std::mem::take(&mut self.encoded);
         if !binary {
             // Older callers expect an ordinary JSON frame with a data URL.
+            ensure!(!encoded.starts_with(b"BM"), "Unexpected bitmap for legacy preview");
             #[derive(Serialize)]
             struct InlinePreview {
                 #[serde(flatten)]
@@ -246,20 +291,20 @@ impl DevelopedPreview {
                 inline_image: String,
             }
             let mut inline_image = String::from("data:image/png;base64,");
-            base64::engine::general_purpose::STANDARD.encode_string(png, &mut inline_image);
+            base64::engine::general_purpose::STANDARD.encode_string(encoded, &mut inline_image);
             return Ok(serde_json::to_string(&InlinePreview {
                 frame: self,
                 inline_image,
             })?
             .into());
         }
-        // Keep the PNG allocation. The trailing length locates the small JSON metadata.
+        // Keep the image allocation. The trailing length locates the small JSON metadata.
         let meta = serde_json::to_vec(&self)?;
         let len = u32::try_from(meta.len())?;
-        png.reserve_exact(meta.len() + 4);
-        png.extend_from_slice(&meta);
-        png.extend_from_slice(&len.to_le_bytes());
-        Ok(png.into())
+        encoded.reserve_exact(meta.len() + 4);
+        encoded.extend_from_slice(&meta);
+        encoded.extend_from_slice(&len.to_le_bytes());
+        Ok(encoded.into())
     }
 }
 
@@ -269,6 +314,7 @@ struct Request {
     id: i64,
     source: PathBuf,
     source_key: PathBuf,
+    calibration: Option<Arc<crate::library_previews::CameraMatch>>,
     base: PathBuf,
     base_info: PathBuf,
     image: PathBuf,
@@ -288,12 +334,15 @@ fn request(
         "Invalid preview size"
     );
     // The shared key revalidates the source and includes modification time, size and file identity.
-    let original = prepare_render(db.clone(), cache.clone(), renderer, id, 4096)?;
+    let catalog = Catalog::open(&db)?;
+    let original = crate::prepare_catalog_render(&catalog, cache.clone(), renderer, id, 4096)?;
     // v6 also preserves extended ICC colors and scene-linear floating-point rasters.
-    let version = if advanced_explorer_media::is_raw(&original.source) {
-        engine::RAW_RENDER_VERSION
+    let (version, calibration) = if advanced_explorer_media::is_raw(&original.source) {
+        // Resolve the camera calibration on the same connection as the photo.
+        let matched = crate::library_previews::CameraMatch::from_catalog(&catalog, id, &original.source);
+        (engine::RAW_RENDER_VERSION, matched.map(Arc::new))
     } else {
-        engine::RENDER_VERSION
+        (engine::RENDER_VERSION, None)
     };
     let base = original
         .image
@@ -318,6 +367,7 @@ fn request(
         id,
         source: original.source,
         source_key: original.image,
+        calibration,
         base_info: base.with_extension("json"),
         base,
         image,
@@ -328,11 +378,8 @@ impl Request {
     fn source_version(&self) -> String {
         self.source_key.file_stem().unwrap_or_default().to_string_lossy().into_owned()
     }
-    fn camera_match(&self) -> Option<crate::library_previews::CameraMatch> {
-        if !advanced_explorer_media::is_raw(&self.source) {
-            return None;
-        }
-        crate::library_previews::CameraMatch::lookup(&self.db, self.id, &self.source)
+    fn camera_match(&self) -> Option<&crate::library_previews::CameraMatch> {
+        self.calibration.as_deref().filter(|m| m.matches(&self.source))
     }
 }
 fn cached(request: &Request) -> Option<DevelopedPreview> {
@@ -563,9 +610,12 @@ enum PreviewTarget {
 }
 
 impl PreviewTarget {
+    // Matches maxViewportPixels in the UI. Leave room for metadata within 128 MiB.
+    const MAX_VIEWPORT_PIXELS: u64 = 32_000_000;
+
     fn display(bound: u32, region: Option<[u32; 4]>) -> Self {
         if matches!(bound, 0 | 384) && let Some(rect) = region && rect[2] != 0 && rect[3] != 0
-            && u64::from(rect[2]) * u64::from(rect[3]) <= 12_000_000 {
+            && u64::from(rect[2]) * u64::from(rect[3]) <= Self::MAX_VIEWPORT_PIXELS {
             return Self::Viewport(bound, rect);
         }
         Self::Display(bound)
@@ -578,8 +628,9 @@ async fn render_preview(
     id: i64,
     settings: Settings,
     target: PreviewTarget,
-    binary: bool,
+    encoding: PreviewEncoding,
 ) -> Reply<DevelopedPreview> {
+    let binary = encoding != PreviewEncoding::Legacy;
     let _foreground = state.library.updates.foreground();
     // Releasing a slider can start the final frame while its last draft is still rendering.
     let bound = match target { PreviewTarget::Display(bound) | PreviewTarget::RecipePreview(bound) => bound, PreviewTarget::Viewport(bound, _) => bound };
@@ -685,7 +736,8 @@ async fn render_preview(
     }
     #[cfg(desktop_rtengine)]
     let region = match target {
-        PreviewTarget::Viewport(_, rect) if uses_raw_worker(&request.source) && settings.can_render_region() => Some(rect),
+        PreviewTarget::Viewport(0, rect) if uses_raw_worker(&request.source) && settings.can_render_region() => Some(rect),
+        PreviewTarget::Viewport(384, rect) if uses_raw_worker(&request.source) && settings.can_render_draft_region() => Some(rect),
         _ => None,
     };
     #[cfg(not(desktop_rtengine))]
@@ -697,7 +749,16 @@ async fn render_preview(
     } else {
         (generation.clone(), version)
     };
-    if matches!(bound, 384 | 1600) || region.is_some() {
+    // Only transient Fit frames can skip the working cache. The WebKit bitmap
+    // path also avoids writing and decoding a PNG at higher display scales.
+    #[cfg(desktop_rtengine)]
+    let inline_fit = binary
+        && matches!(target, PreviewTarget::Display(1601..=4096))
+        && (bound <= 2048 || encoding == PreviewEncoding::Bitmap)
+        && uses_raw_worker(&request.source);
+    #[cfg(not(desktop_rtengine))]
+    let inline_fit = false;
+    if matches!(bound, 384 | 1600) || region.is_some() || inline_fit {
         let resident = develop.resident.clone();
         let pool = develop.pool.clone();
         let request = request.clone();
@@ -714,34 +775,45 @@ async fn render_preview(
                     return Ok(None);
                 };
                 ensure!(!cancelled(), "現像対象が変更されました。");
-                let mut png = Vec::new();
-                if binary {
-                    // Transient frames travel locally and are never stored in the disk cache.
-                    use image::ImageEncoder;
-                    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+                let mut encoded = Vec::new();
+                let handoff = if encoding == PreviewEncoding::Bitmap && display_bitmap(&rendered.image, &mut encoded) {
+                    matches!(target, PreviewTarget::Display(1600)).then_some(rendered.image)
+                } else if binary && (inline_fit || (bound == 0 && region.is_some())) {
+                    // Large transient frames cross the webview bridge once. Drop the
+                    // unused alpha plane when opaque, preserving warped edges.
                     let image = &rendered.image;
-                    png.reserve(image.as_raw().len() + image.height() as usize + 16 * 1024);
-                    let encoder = PngEncoder::new_with_quality(
-                        &mut png, CompressionType::Uncompressed, FilterType::NoFilter,
-                    );
-                    encoder.write_image(image, image.width(), image.height(), image::ExtendedColorType::Rgba8)?;
+                    encoded.reserve(image.as_raw().len() / 4 * 3 + image.height() as usize + 16 * 1024);
+                    advanced_explorer_media::encode_display_preview(&mut encoded, rendered.image)?;
+                    None
                 } else {
-                    advanced_explorer_media::encode_preview(&mut png, &rendered.image)?;
-                }
+                    if binary {
+                        use image::ImageEncoder;
+                        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+                        let image = &rendered.image;
+                        encoded.reserve(image.as_raw().len() + image.height() as usize + 16 * 1024);
+                        let encoder = PngEncoder::new_with_quality(
+                            &mut encoded, CompressionType::Uncompressed, FilterType::NoFilter,
+                        );
+                        encoder.write_image(image, image.width(), image.height(), image::ExtendedColorType::Rgba8)?;
+                    } else {
+                        advanced_explorer_media::encode_preview(&mut encoded, &rendered.image)?;
+                    }
+                    matches!(target, PreviewTarget::Display(1600)).then_some(rendered.image)
+                };
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 engine::refresh_raw_profile(&mut info);
                 let source_version = request.source_version();
-                if matches!(target, PreviewTarget::Display(1600)) {
+                if let Some(image) = handoff {
                     *library.last_develop.lock().unwrap() = Some(DisplayHandoff {
-                        id, key: request.image, image: rendered.image, base: info.clone(),
+                        id, key: request.image, image, base: info.clone(),
                     });
                 }
                 Ok(Some(DevelopedPreview {
                     region,
                     path: String::new(),
                     source_version,
-                    image_bytes: png.len() as u64,
-                    png,
+                    image_bytes: encoded.len() as u64,
+                    encoded,
                     info: rendered.info,
                     base: info,
                 }))
@@ -789,7 +861,7 @@ async fn render_preview(
                 let write_frame = |(rendered, info): (engine::RenderedImage, BaseInfo)| -> Result<_> {
                     ensure!(!cancelled(), "現像対象が変更されました。");
                     if binary && matches!(bound, 0 | 1601..=4096) && info.raw.is_some() {
-                        advanced_explorer_media::write_display_preview(&png, &rendered.image)?;
+                        advanced_explorer_media::write_display_preview(&png, rendered.image)?;
                     } else {
                         advanced_explorer_media::write_preview(&png, &rendered.image)?;
                     }
@@ -819,7 +891,7 @@ async fn render_preview(
                     region: None,
                     path: request.image.to_string_lossy().into_owned(),
                     source_version: request.source_version(),
-                    png: Vec::new(),
+                    encoded: Vec::new(),
                     image_bytes: std::fs::metadata(&png)?.len(),
                     info: frame_info,
                     base: info,
@@ -893,10 +965,12 @@ pub async fn develop_preview(
     settings: Settings,
     bound: u32,
     binary: Option<bool>,
+    accepts_bitmap: Option<bool>,
     region: Option<[u32; 4]>,
 ) -> Reply<tauri::ipc::InvokeResponseBody> {
     let binary = binary.unwrap_or(false);
-    render_preview(&state, &develop, id, settings, PreviewTarget::display(bound, region), binary)
+    let encoding = PreviewEncoding::display(binary, accepts_bitmap.unwrap_or(false));
+    render_preview(&state, &develop, id, settings, PreviewTarget::display(bound, region), encoding)
         .await?
         .response(binary)
         .map_err(|e| e.to_string())
@@ -907,7 +981,7 @@ pub async fn recipe_thumbnail(
 ) -> Reply<tauri::ipc::InvokeResponseBody> {
     let bound = bound.unwrap_or(384);
     if !matches!(bound, 384 | 1600) { return Err("Invalid recipe preview size".into()); }
-    render_preview(&state, &develop, id, settings, PreviewTarget::RecipePreview(bound), true)
+    render_preview(&state, &develop, id, settings, PreviewTarget::RecipePreview(bound), PreviewEncoding::Png)
         .await?.response(true).map_err(|e| e.to_string())
 }
 #[cfg(test)]
@@ -918,7 +992,7 @@ async fn preview_inner(
     settings: Settings,
     bound: u32,
 ) -> Reply<DevelopedPreview> {
-    render_preview(state, develop, id, settings, PreviewTarget::Display(bound), true).await
+    render_preview(state, develop, id, settings, PreviewTarget::Display(bound), PreviewEncoding::Png).await
 }
 // One finished full-display frame can pass to the library without a PNG round-trip.
 pub(super) struct DisplayHandoff {
@@ -1439,11 +1513,45 @@ mod tests {
     }
 
     fn preview_bytes(preview: &DevelopedPreview) -> Vec<u8> {
-        if preview.png.is_empty() {
+        if preview.encoded.is_empty() {
             std::fs::read(&preview.path).unwrap()
         } else {
-            preview.png.clone()
+            preview.encoded.clone()
         }
+    }
+
+    #[test]
+    fn display_bitmap_preserves_colours_and_rejects_transparency() {
+        for width in [1, 2, 3, 4, 513] {
+            let mut image = image::RgbaImage::from_fn(width, 263, |x, y| {
+                image::Rgba([x as u8, y as u8, (x ^ y) as u8, 255])
+            });
+            let mut bytes = Vec::new();
+            assert!(display_bitmap(&image, &mut bytes));
+            assert!(image::load_from_memory(&bytes).unwrap().to_rgba8() == image);
+            image.get_pixel_mut(width - 1, 262)[3] = 254;
+            bytes.clear();
+            assert!(!display_bitmap(&image, &mut bytes));
+            assert!(bytes.is_empty());
+        }
+    }
+
+    #[test]
+    fn bitmap_delivery_is_opt_in_and_matches_png() {
+        assert!(PreviewEncoding::display(false, true) == PreviewEncoding::Legacy);
+        assert!(PreviewEncoding::display(true, false) == PreviewEncoding::Png);
+        let (_dir, state, id) = fixture();
+        let develop = DevelopState::new().unwrap();
+        let render = |encoding| tauri::async_runtime::block_on(render_preview(
+            &state, &develop, id, Settings::default(), PreviewTarget::Display(1600), encoding,
+        )).unwrap();
+        let bitmap = render(PreviewEncoding::Bitmap);
+        let png = render(PreviewEncoding::Png);
+        assert!(bitmap.encoded.starts_with(b"BM"));
+        assert_eq!(bitmap.image_bytes, bitmap.encoded.len() as u64);
+        assert_eq!(png.info.histogram, bitmap.info.histogram);
+        assert!(image::load_from_memory(&bitmap.encoded).unwrap().to_rgba8()
+            == image::load_from_memory(&png.encoded).unwrap().to_rgba8());
     }
 
     #[test]
@@ -1459,14 +1567,14 @@ mod tests {
             1600,
         ))
         .unwrap();
-        assert!(!frame.png.is_empty());
+        assert!(!frame.encoded.is_empty());
         let Raw(bytes) = frame.clone().response(true).unwrap() else {
             panic!("expected PNG packet")
         };
         let end = bytes.len() - 4;
         let length = u32::from_le_bytes(bytes[end..].try_into().unwrap()) as usize;
         let (png, metadata) = bytes[..end].split_at(end - length);
-        assert_eq!(png, frame.png);
+        assert_eq!(png, frame.encoded);
         assert_eq!(metadata, serde_json::to_vec(&frame).unwrap());
         let metadata: serde_json::Value = serde_json::from_slice(metadata).unwrap();
         let Json(json) = frame.response(false).unwrap() else {
@@ -1545,10 +1653,10 @@ mod tests {
         let frame = tauri::async_runtime::block_on(preview_inner(&state, &develop, id, settings.clone(), 1600)).unwrap();
         let bytes = preview_bytes(&frame);
         let expected = image::load_from_memory(&bytes).unwrap().into_rgb8();
-        assert!(!frame.png.is_empty());
+        assert!(!frame.encoded.is_empty());
         let reference = Settings { film_base: Some([255; 3]), ..Default::default() };
         let generation = develop.generation.load(Ordering::SeqCst);
-        let sample = tauri::async_runtime::block_on(render_preview(&state, &develop, id, reference, PreviewTarget::RecipePreview(1600), true)).unwrap();
+        let sample = tauri::async_runtime::block_on(render_preview(&state, &develop, id, reference, PreviewTarget::RecipePreview(1600), PreviewEncoding::Png)).unwrap();
         let rgb = image::load_from_memory(&preview_bytes(&sample)).unwrap().into_rgb8();
         assert_eq!(rgb.get_pixel(10, 10).0, [80, 120, 160]);
         assert_eq!(develop.generation.load(Ordering::SeqCst), generation);
@@ -1625,13 +1733,38 @@ mod tests {
         #[cfg(desktop_rtengine)]
         {
             let settings = Settings { exposure: 0.5, ..Default::default() };
-            let frame = tauri::async_runtime::block_on(preview_inner(
-                &state, &DevelopState::new().unwrap(), id, settings.clone(), 384,
+            let develop = DevelopState::new().unwrap();
+            // A recipe thumbnail has its own fast demosaic. The live slider instead
+            // downsamples the already corrected 1600px projection when it is resident.
+            let frame = tauri::async_runtime::block_on(render_preview(
+                &state, &develop, id, settings.clone(), PreviewTarget::RecipePreview(384), PreviewEncoding::Png,
             )).unwrap();
             let base = engine::prepare_with_camera_saturation(&source, 384, gain).unwrap();
             let expected = engine::render(&base, &settings, &|| false).unwrap();
             assert_eq!(image::load_from_memory(&preview_bytes(&frame)).unwrap().to_rgba8(), expected.image);
             assert_eq!(frame.info.histogram, expected.info.histogram);
+            if uses_raw_worker(&source) {
+                let draft = tauri::async_runtime::block_on(preview_inner(
+                    &state, &develop, id, settings.clone(), 384,
+                )).unwrap();
+                let mut stage = None;
+                engine::RawPreviewStage::render(&mut stage, &source, 1600, &Settings::default(), gain).unwrap();
+                let (expected, _) = engine::RawPreviewStage::render_view(
+                    &mut stage, &source, 384, &settings, gain, None, true,
+                ).unwrap();
+                assert!(image::load_from_memory(&preview_bytes(&draft)).unwrap().to_rgba8() == expected.image);
+                assert_eq!(draft.info.histogram, expected.info.histogram);
+                let fit = |binary| tauri::async_runtime::block_on(render_preview(
+                    &state, &develop, id, settings.clone(), PreviewTarget::Display(1920), PreviewEncoding::display(binary, true),
+                )).unwrap();
+                let inline = fit(true);
+                assert!(inline.path.is_empty() && !inline.encoded.is_empty());
+                let stored = fit(false);
+                assert!(!stored.path.is_empty());
+                assert_eq!(inline.info.histogram, stored.info.histogram);
+                assert!(image::load_from_memory(&inline.encoded).unwrap().to_rgba8()
+                    == image::open(&stored.path).unwrap().to_rgba8());
+            }
         }
         assert_eq!(catalog.develop_recipe(id).unwrap(), (None, 0));
         if gain.is_some() {
@@ -2158,7 +2291,7 @@ mod tests {
                         bound,
                     ))
                     .map_err(anyhow::Error::msg)?;
-                    let pixels = image::load_from_memory(&frame.png)?.into_rgba8();
+                    let pixels = image::load_from_memory(&frame.encoded)?.into_rgba8();
                     let resident = copied_develop.resident.lock().unwrap();
                     let resident = resident.as_ref().unwrap();
                     let base = if bound == 384 {

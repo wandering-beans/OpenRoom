@@ -71,6 +71,7 @@ impl FilmLook {
         pixels: &mut Rgba32FImage,
         info: &BaseInfo,
         settings: &Settings,
+        view: Option<[u32; 4]>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
         let p = self.profile();
@@ -85,8 +86,9 @@ impl FilmLook {
         };
         let map = crate::geometry_mapping(settings, rw, rh);
         let [cx, cy, cw, ch] = settings.crop;
-        let dx = rw * cw / width as f32;
-        let dy = rh * ch / height as f32;
+        let [left, top, canvas_w, canvas_h] = view.unwrap_or([0, 0, width, height]);
+        let dx = rw * cw / canvas_w as f32;
+        let dy = rh * ch / canvas_h as f32;
         let cell = p.radius * (sw.max(sh) / 3200.).max(0.85);
         let shift = [
             (info.grain_seed & 65535) as f32 / 256.,
@@ -110,8 +112,8 @@ impl FilmLook {
                     let shadow = (1. - tone).powi(2);
                     let light = tone * tone;
                     let noise = if grain_amount > 0. && settings.grain == 0. {
-                        let mut u = cx * rw + (x as f32 + 0.5) * dx;
-                        let mut v = cy * rh + (y as f32 + 0.5) * dy;
+                        let mut u = cx * rw + ((left + x as u32) as f32 + 0.5) * dx;
+                        let mut v = cy * rh + ((top + y as u32) as f32 + 0.5) * dy;
                         let (dx, dy) = if let Some(map) = &map {
                             // Map the pixel centre and its two axes back through the same warp as the photo.
                             let (x, y) = (u - 0.5, v - 0.5);

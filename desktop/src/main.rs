@@ -312,7 +312,16 @@ fn prepare_render(
     id: i64,
     size: u32,
 ) -> anyhow::Result<RenderRequest> {
-    let path = source(&Catalog::open(db)?, id)?;
+    prepare_catalog_render(&Catalog::open(db)?, cache, renderer, id, size)
+}
+fn prepare_catalog_render(
+    catalog: &Catalog,
+    cache: PathBuf,
+    renderer: Renderer,
+    id: i64,
+    size: u32,
+) -> anyhow::Result<RenderRequest> {
+    let path = source(catalog, id)?;
     let m = std::fs::metadata(&path)?;
     let mut hash = DefaultHasher::new();
     (

@@ -137,12 +137,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for alpha in [255, 37] {
             let path = dir.path().join(format!("{alpha}.png"));
-            let pixels = image::RgbaImage::from_fn(7, 5, |x, y| image::Rgba([
-                (x * 29) as u8, (y * 41) as u8, 83, if x == y { alpha } else { 255 },
+            let pixels = image::RgbaImage::from_fn(397, 227, |x, y| image::Rgba([
+                (x * 29) as u8, (y * 41) as u8, 83, if (x, y) == (396, 226) { alpha } else { 255 },
             ]));
-            crate::write_display_preview(&path, &pixels).unwrap();
-            assert_eq!(image::open(&path).unwrap().into_rgba8(), pixels);
-            assert!(crate::write_display_preview(&path, &pixels).is_err());
+            crate::write_display_preview(&path, pixels.clone()).unwrap();
+            let decoded = image::open(&path).unwrap();
+            assert_eq!(decoded.color().has_alpha(), alpha != 255);
+            assert_eq!(decoded.into_rgba8(), pixels);
+            assert!(crate::write_display_preview(&path, pixels).is_err());
         }
     }
 

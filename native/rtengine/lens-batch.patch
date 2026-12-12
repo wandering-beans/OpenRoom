@@ -1,0 +1,175 @@
+diff --git a/rtengine/iptransform.cc b/rtengine/iptransform.cc
+--- a/rtengine/iptransform.cc
++++ b/rtengine/iptransform.cc
+@@ -17,6 +17,7 @@
+  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
+  */
+ #include <array>
++#include <cstring>
+ #include <limits>
+ #include <new>
+ 
+@@ -327,6 +328,96 @@
+     const float w0Hor = t1Hor - (t1Hor * Dx);
+ 
+     dest = mul * xexpf(cv[0] * w0Hor + cv[1] * w1Hor + cv[2] * w2Hor + cv[3] * w3Hor);
++}
++#endif
++
++#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9)
++using Quad = float __attribute__((vector_size(16)));
++using Int4 = int __attribute__((vector_size(16)));
++
++inline Quad load4(const float* values)
++{
++    Quad a;
++    std::memcpy(&a, values, sizeof(a));
++    return a;
++}
++
++// Four lanes of sleef.h's scalar xexpf. Copyright Naoki Shibata and
++// contributors 2010-2021, Boost Software License 1.0 (licenses/sleef_LICENSE.txt).
++// The SIMD overload in sleefsseavx.h rounds a different final polynomial.
++inline bool exp4(Quad d, float* dest)
++{
++    // Here ldexpkf reduces to multiplication by a single normal power of two.
++    const auto normal = (d > -40.f) & (d < 40.f);
++    if (!(normal[0] & normal[1] & normal[2] & normal[3])) return false;
++    const Quad z = d * R_LN2f;
++#if defined(__SSE2__) || defined(RT_SIMDE)
++    const Int4 exponent = (Int4)_mm_cvtps_epi32(z);
++#else
++    const Quad half = {.5f, .5f, .5f, .5f};
++    const Int4 exponent = __builtin_convertvector(z + (z < 0 ? -half : half), Int4);
++#endif
++    const Quad q = __builtin_convertvector(exponent, Quad);
++    Quad s = q * (-L2Uf) + d;
++    s = q * (-L2Lf) + s;
++    Quad u = 0.00136324646882712841033936f * s + 0.00836596917361021041870117f;
++    u = u * s + 0.0416710823774337768554688f;
++    u = u * s + 0.166665524244308471679688f;
++    u = u * s + 0.499999850988388061523438f;
++    u = s * u + 1.f;
++    u = s * u + 1.f;
++    const Int4 bits = (exponent + 127) << 23;
++    Quad factor;
++    std::memcpy(&factor, &bits, sizeof(bits));
++    u *= factor;
++    std::memcpy(dest, &u, sizeof(u));
++    return true;
++}
++
++inline Quad cubic4(Quad a, Quad b, Quad c, Quad d, Quad f, bool vertical)
++{
++    const Quad t1 = -0.85f * (f - f * f);
++    const Quad t2 = (3.f - 2.f * f) * f * f;
++    const Quad w3 = t1 * f;
++    const Quad w2 = t1 * f - t1 + t2;
++    const Quad w1 = 1.f - t1 * f - t2;
++    const Quad w0 = t1 - t1 * f;
++    // Match the platform's existing summation order, including SSE's vhadd.
++#if defined(__SSE2__) || defined(RT_SIMDE)
++    if (vertical) return (w0 * a + w1 * b) + (w2 * c + w3 * d);
++    return (w0 * a + w2 * c) + (w1 * b + w3 * d);
++#else
++    return w0 * a + w1 * b + w2 * c + w3 * d;
++#endif
++}
++
++inline bool cubicRun(const float* const* src, const float* xy, double dx, double dy,
++                     int sx, int sy, int width, int height, float* dest)
++{
++    Quad fx, fy;
++    int xs[4], ys[4];
++    for (int i = 0; i < 4; ++i) {
++        const double u = xy[6*i] + dx, v = xy[6*i+1] + dy;
++        // Reject unmapped coordinates and defer edge and tile retries to the normal path.
++        if (!(u >= sx + 1 && u < sx + width - 2 && v >= sy + 1 && v < sy + height - 2)) return false;
++        fx[i] = u - int(u);
++        fy[i] = v - int(v);
++        xs[i] = int(u) - sx - 1;
++        ys[i] = int(v) - sy - 1;
++    }
++    // When all four footprints are adjacent we can load each column in one read.
++    if (xs[1] == xs[0]+1 && xs[2] == xs[0]+2 && xs[3] == xs[0]+3 &&
++        ys[1] == ys[0] && ys[2] == ys[0] && ys[3] == ys[0]) {
++        const auto column = [&](int k) {
++            const int x = xs[0]+k, y = ys[0];
++            return cubic4(load4(src[y] + x), load4(src[y+1] + x),
++                          load4(src[y+2] + x), load4(src[y+3] + x), fy, true);
++        };
++        if (exp4(cubic4(column(0), column(1), column(2), column(3), fx, false), dest)) return true;
++    }
++    for (int i = 0; i < 4; ++i)
++        interpolateTransformChannelsCubicLog(src, xs[i], ys[i], fx[i], fy[i], dest[i], 1.f);
++    return true;
+ }
+ #endif
+ 
+@@ -1221,6 +1312,10 @@
+     // cubic sampler. Edges retain the normal footprint and retry checks.
+     const bool direct = flags && useLog && !enableCA && !enableDistortion &&
+         !enableVignetting && !enableGradient && !enablePCVignetting;
++#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9)
++    const bool batch = direct && enableLCPCA && sx >= 0 && sy >= 0 &&
++        perspectiveType == PerspType::NONE && !params->distortion.defish && sint == 0 && cost == 1;
++#endif
+     int missingX = 0, missingY = 0;
+ #ifdef _OPENMP
+     #pragma omp parallel for schedule(dynamic, 16) if(multiThread) reduction(max:missingX,missingY)
+@@ -1231,23 +1326,42 @@
+             float* xy = map && size_t(y) < rows ? map + size_t(y) * rowSize + x * stride : nullptr;
+             double Dxr = 0., Dyr = 0.;
+             std::array<Coord2D, 3> positions;
+-            if (xy && reuse && std::isfinite(xy[0])) {
+-                if (direct && enableLCPCA) {
+-                    // The stored Lensfun coordinates include the integral optical
+-                    // center. Restore the remaining half-pixel before interpolation.
++#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9)
++            if (batch && x + 4 <= transformed->getWidth()) {
++                float tmp[24];
++                float* coords = xy ? xy : tmp;
++                bool valid = true;
++                if (!xy || !reuse) {
++                    for (int i = 0; i < 4; ++i) {
++                        pLCPMap->correctCAChannels(hscale * (x+i + centerFactorx), vscale * (y + centerFactory),
++                                                   w2, h2, enableLCPDist, positions);
++                        for (int c = 0; c < 3; ++c) {
++                            float* pair = coords + 6*i + 2*c;
++                            pair[0] = float(positions[c].x + int(w2));
++                            pair[1] = float(positions[c].y + int(h2));
++                            if (double(pair[0]) - int(w2) != positions[c].x ||
++                                double(pair[1]) - int(h2) != positions[c].y) {
++                                coords[6*i] = std::numeric_limits<float>::quiet_NaN();
++                                valid = false;
++                            }
++                        }
++                    }
++                }
++                if (valid) {
++                    // The cached center is integral. Restore the remaining half pixel.
+                     const double dx = w2 - int(w2), dy = h2 - int(h2);
+-                    if (std::min({xy[0],xy[2],xy[4]}) + dx >= sx+1 &&
+-                        std::max({xy[0],xy[2],xy[4]}) + dx < sx + original->getWidth()-2 &&
+-                        std::min({xy[1],xy[3],xy[5]}) + dy >= sy+1 &&
+-                        std::max({xy[1],xy[3],xy[5]}) + dy < sy + original->getHeight()-2) {
+-                        for (int c = 0; c < 3; ++c) {
+-                            const double u = xy[2*c] + dx, v = xy[2*c+1] + dy;
+-                            interpolateTransformChannelsCubicLog(chOrig[c], int(u)-sx-1, int(v)-sy-1,
+-                                u-int(u), v-int(v), chTrans[c][y][x], 1.f);
+-                        }
++                    int c = 0;
++                    for (; c < 3; ++c)
++                        if (!cubicRun(chOrig[c], coords + 2*c, dx, dy, sx, sy, original->getWidth(),
++                                     original->getHeight(), &chTrans[c][y][x])) break;
++                    if (c == 3) {
++                        x += 3;
+                         continue;
+                     }
+                 }
++            }
++#endif
++            if (xy && reuse && std::isfinite(xy[0])) {
+                 if (enableLCPCA) {
+                     for (int c = 0; c < 3; ++c)
+                         positions[c].set(double(xy[2*c]) - int(w2), double(xy[2*c+1]) - int(h2));

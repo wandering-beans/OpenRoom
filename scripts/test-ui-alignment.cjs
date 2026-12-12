@@ -3,6 +3,19 @@ const assert = require('node:assert/strict');
 module.exports = async function testUiAlignment(page) {
   await page.goto(new URL('/', page.url()).href);
   await page.locator('.film-tile.active-photo').waitFor();
+  const checkTools = async () => {
+    const clipped = await page.locator('.view-tools, .navigator h2, .develop-scroll, .develop-bottom').evaluateAll(
+      rows => rows.filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className || node.tagName));
+    assert.deepEqual(clipped, [], 'visible controls must fit without horizontal scrolling');
+  };
+  const nav = await page.locator('#navigator-100').boundingBox();
+  assert.ok(nav.width >= 39 && nav.height >= 27, '100% zoom must have an accessible click target');
+  assert.equal(await page.getAttribute('#navigator-fit', 'aria-pressed'), 'true');
+  await page.click('#navigator-100');
+  assert.equal(await page.getAttribute('#navigator-100', 'aria-pressed'), 'true');
+  assert.equal(await page.getAttribute('#navigator-fit', 'aria-pressed'), 'false');
+  await page.click('#navigator-fit');
+  assert.equal(await page.textContent('#zoom-level'), '全体');
   const weight = selector => page.locator(selector).first().evaluate(el => getComputedStyle(el).fontWeight);
   const panelWeight = await weight('#folder-panel > summary h2');
   assert.equal(await weight('#library-inspector .panel > summary'), panelWeight);
@@ -35,6 +48,7 @@ module.exports = async function testUiAlignment(page) {
   }
   await checkPanelEdges();
   await page.setViewportSize({width:900, height:600});
+  await checkTools();
   await page.click('#toggle-filmstrip');
   for (let i = 1; i <= 14; i++) {
     await page.keyboard.press('ArrowRight');
@@ -55,7 +69,33 @@ module.exports = async function testUiAlignment(page) {
   }
   assert.equal(await weight('#develop-basic .adjustment-heading'), subsectionWeight);
   assert.equal(await weight('#film-looks button[aria-pressed=true]'), selectedWeight);
+  await checkTools();
+  const jumps = await page.locator('.library-main').evaluate(stage => {
+    const status = stage.querySelector('#develop-status'), zoom = stage.querySelector('#zoom-in');
+    const flex = stage.style.flex, original = status.textContent, saved = status.classList.contains('saved');
+    const jumps = [330, 620, 650, 770].filter(width => {
+      stage.style.flex = '0 0 ' + width + 'px';
+      const positions = ['編集中', '保存済み', 'Loading and developing original…'].map(text => {
+        status.textContent = text;
+        status.classList.toggle('saved', text === '保存済み');
+        return zoom.getBoundingClientRect().top + '/' + status.parentElement.parentElement.offsetHeight;
+      });
+      return new Set(positions).size !== 1;
+    });
+    stage.style.flex = flex;
+    status.textContent = original;
+    status.classList.toggle('saved', saved);
+    return jumps;
+  });
+  assert.deepEqual(jumps, [], 'changing save status must not move zoom controls or resize the photo');
+  assert.ok((await page.locator('#develop-exposure-value').boundingBox()).height >= 22);
+  assert.deepEqual(await page.locator('.develop-toolstrip button').allTextContents(), ['補正', '切り抜き', '修復', 'マスク']);
+  await page.hover('[data-tool="repair"]');
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-tool="repair"]'), '::before').visibility === 'visible');
+  assert.equal(await page.getAttribute('[data-tool="repair"]', 'aria-keyshortcuts'), 'Q');
+  assert.equal(await page.getAttribute('[data-tool=""]', 'aria-pressed'), 'true', 'hover must preserve the active tool');
   await page.locator('#color-grading-panel > summary').click();
+  assert.deepEqual(await page.locator('.grading-modes button').allTextContents(), ['3方向', 'シャドウ', '中間調', 'ハイライト', '全体']);
 
   async function centered(selector, square = false) {
     const measurements = await page.locator(selector).evaluateAll((buttons, square) => buttons.map(button => {
@@ -75,9 +115,19 @@ module.exports = async function testUiAlignment(page) {
 
   for (const width of [900, 1320, 2048]) {
     await page.setViewportSize({width, height: 1000});
-    await centered('.grading-modes button');
+    await checkTools();
+    const labelsFit = await page.locator('.grading-modes button, .develop-toolstrip button').evaluateAll(buttons => buttons.every(button => {
+      const box = button.getBoundingClientRect(), row = button.parentElement.getBoundingClientRect();
+      const text = document.createRange();
+      text.selectNodeContents(button.lastChild);
+      const label = text.getBoundingClientRect();
+      const icon = button.querySelector('svg')?.getBoundingClientRect();
+      return box.left >= row.left && box.right <= row.right && label.width <= box.width &&
+        Math.abs(label.left + label.width / 2 - box.left - box.width / 2) < 1 &&
+        (!icon || (icon.bottom <= label.top && Math.abs(icon.left + icon.width / 2 - box.left - box.width / 2) < .1));
+    }));
+    assert.ok(labelsFit, 'grading tabs and tool labels fit and stay centered at ' + width);
     await centered('#curve-channel-buttons button', true);
-    await centered('.develop-toolstrip button');
     const wheels = await page.locator('.grading-wheel:visible').evaluateAll(buttons => buttons.map(button => {
       const wheel = button.getBoundingClientRect();
       const handle = button.querySelector('.grading-wheel-handle').getBoundingClientRect();
@@ -99,9 +149,13 @@ module.exports = async function testUiAlignment(page) {
   await page.click('[data-tool="crop"]');
   for (const width of [900, 1320, 2048]) {
     await page.setViewportSize({width, height: 1000});
-    await centered('.crop-icon:has(svg)');
+    await centered('#crop-orientation, #crop-lock');
+    assert.equal(await page.locator('#crop-straighten').innerText(), '水平線を指定');
+    assert.ok((await page.locator('.crop-ratio-row').boundingBox()).height <= 30, 'aspect ratio label stays on one line');
   }
   await page.click('[data-tool="brush"]');
+  assert.equal(await page.isDisabled('#mask-name'), true);
+  assert.equal(await page.getAttribute('#mask-name', 'placeholder'), '範囲を作ると入力できます');
   const createMask = page.getByRole('button', {name:'新しいマスクを作成', exact:true});
   for (const zoom of [1, 1.25, 1.5, 2]) {
     await createMask.evaluate((button, zoom) => { button.style.zoom = zoom; }, zoom);

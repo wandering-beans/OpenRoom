@@ -145,6 +145,12 @@ async function checkMcpWorkspace(page) {
   }
   await call('select_photos', {ids:[2]});
   await call('set_view', {view:'develop'});
+  await page.waitForFunction(() => document.getElementById('full-image').src.includes('develop-2-'));
+  const beforeZoom = await page.evaluate(() => calls.length);
+  assert.equal((await call('workspace_display', {zoom:1})).value.zoom, 1);
+  await page.waitForFunction(start => calls.slice(start).some(c => c.command === 'develop_preview'
+    && c.args.id === 2 && c.args.bound === 0), beforeZoom, {timeout:5000});
+  assert.equal((await call('workspace_display', {zoom:0})).value.zoom, 0);
   assert.equal((await call('develop_action', {id:2, action:'builtin', preset:'mono'})).error, null);
   assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'save_develop').at(-1).args.settings.monochrome), true);
   assert.ok((await call('develop_action', {id:1, action:'undo'})).error);
@@ -1046,14 +1052,14 @@ async function run() {
       const rect = id => { const box = document.getElementById(id).getBoundingClientRect(); return { x: box.x, y: box.y, width: box.width, height: box.height }; };
       return { header: rect('module-bar'), sidebar: rect('sidebar'), viewer: rect('viewer'), filmstrip: rect('filmstrip'), image: rect('full-image') };
     });
-    assert.equal(initialLayout.header.height, 64);
+    assert.equal(initialLayout.header.height, 48);
     assert.ok(initialLayout.sidebar.width >= 300 && initialLayout.sidebar.width <= 320);
     assert.ok(initialLayout.viewer.width > 1600);
     assert.ok(initialLayout.filmstrip.y > 850, 'filmstrip must sit below the main workspace');
     assert.ok(initialLayout.image.height <= initialLayout.viewer.height, 'photo must fit within the stage');
 
     assert.equal(await page.locator('#previous, #next, #fit, #mcp-open').count(), 0, 'duplicate controls and standalone AI entry are removed');
-    assert.equal(await page.locator('.import-actions button').count(), 1, 'export uses the photo context menu and leaves only import in the sidebar');
+    assert.deepEqual(await page.locator('.import-actions button').allTextContents(), ['読み込み', '書き出し']);
     for (const [panel, content] of [['navigator-panel', 'navigator-preview'], ['folder-panel', 'folder-content']]) {
       await page.locator(`#${panel} h2`).click();
       assert.equal(await page.locator(`#${content}`).isVisible(), false);
@@ -1256,7 +1262,7 @@ async function run() {
     assert.ok(await page.evaluate(() => !calls.some(call => call.command === 'preview' && call.args.bound === 4096)));
     console.log('Library zoom keeps the stored preview and centers the clicked point.');
     await page.click('#full-image');
-    assert.equal(await page.textContent('#zoom-level'), '', 'the next photo click must restore fit');
+    assert.equal(await page.textContent('#zoom-level'), '全体', 'the next photo click must restore fit');
     const restoredFit = await fittedBounds();
     assert.ok(Math.abs(restoredFit.width-restoredFit.expectedWidth)<1 && Math.abs(restoredFit.height-restoredFit.expectedHeight)<1,
       'returning from 100% must fit the photo to the stage');
@@ -1337,7 +1343,7 @@ async function run() {
     closeTo(pinchChecks.minScale, .05, 'pinch must respect the 5% limit');
     closeTo(pinchChecks.offCenterZoomed.x, pinchChecks.offCenter.x, 'zoom must preserve an off-center horizontal focus');
     closeTo(pinchChecks.offCenterZoomed.y, pinchChecks.offCenter.y, 'zoom must preserve an off-center vertical focus');
-    assert.equal(await page.textContent('#zoom-level'), '', 'fit button must still reset pinch zoom');
+    assert.equal(await page.textContent('#zoom-level'), '全体', 'fit button must still reset pinch zoom');
     if (!process.env.AE_WEBKIT) {
       const cdp = await page.context().newCDPSession(page);
       const photo = page.locator('#full-image');
@@ -1473,13 +1479,24 @@ async function run() {
       await page.waitForFunction(() => document.querySelector('#navigator-viewport').hidden);
       if (collapsed) await page.click('#toggle-sidebar');
     }
-    const photoFocus = () => page.evaluate(() => {
+    const photoFocus = point => page.evaluate(point => {
       const image = document.querySelector('#full-image'), area = document.querySelector('#image-area');
-      const rect = image.getBoundingClientRect(), viewport = area.getBoundingClientRect();
-      return { x:(viewport.left+area.clientLeft+area.clientWidth/2-rect.left)/rect.width,
-        y:(viewport.top+area.clientTop+area.clientHeight/2-rect.top)/rect.height,
+      const viewport = area.getBoundingClientRect();
+      const centerX = viewport.left + area.clientLeft + area.clientWidth / 2;
+      const centerY = viewport.top + area.clientTop + area.clientHeight / 2;
+      // Record the pan in the same frame, before a different sized preview can replace the image.
+      if (point) {
+        document.querySelector('#viewer').dispatchEvent(new WheelEvent('wheel', {deltaY:0,bubbles:true,cancelable:true}));
+        const rect = image.getBoundingClientRect();
+        area.scrollLeft += rect.left + point.x * rect.width - centerX;
+        area.scrollTop += rect.top + point.y * rect.height - centerY;
+        document.activeElement.blur();
+      }
+      const rect = image.getBoundingClientRect();
+      return { x:(centerX-rect.left)/rect.width, y:(centerY-rect.top)/rect.height,
+        width:rect.width, height:rect.height,
         scale:rect.width/Number(image.getAttribute('width')) };
-    });
+    }, point);
     async function checkNavigationFocus(module) {
       const ready = () => page.waitForFunction(() => {
         const image = document.querySelector('#full-image');
@@ -1491,15 +1508,7 @@ async function run() {
       await page.locator('#navigator-100').evaluate(button => button.click());
       await ready();
       for (const point of [{x:.5,y:.5}, {x:.7,y:.3}]) {
-        await page.evaluate(point => {
-          const area = document.querySelector('#image-area');
-          document.querySelector('#viewer').dispatchEvent(new WheelEvent('wheel', {deltaY:0,bubbles:true,cancelable:true}));
-          const rect = document.querySelector('#full-image').getBoundingClientRect(), viewport = area.getBoundingClientRect();
-          area.scrollLeft += rect.left + point.x*rect.width - viewport.left - area.clientLeft - area.clientWidth/2;
-          area.scrollTop += rect.top + point.y*rect.height - viewport.top - area.clientTop - area.clientHeight/2;
-          document.activeElement.blur();
-        }, point);
-        const before = await photoFocus();
+        const before = await photoFocus(point);
         for (const [key, count] of [['ArrowRight', 1], ['ArrowLeft', 1], ['ArrowRight', 2], ['ArrowLeft', 2]]) {
           for (let step = 0; step < count; step++) {
             const title = await page.textContent('#view-title');
@@ -1508,8 +1517,9 @@ async function run() {
           }
           await ready();
           const after = await photoFocus();
-          closeTo(after.x, before.x, `${module}: ${key} must preserve horizontal photo focus`, .003);
-          closeTo(after.y, before.y, `${module}: ${key} must preserve vertical photo focus`, .003);
+          // Navigating between odd and even image dimensions must not accumulate scroll rounding.
+          closeTo(after.x, before.x, `${module}: ${key} must preserve horizontal photo focus`, 1.01 / after.width);
+          closeTo(after.y, before.y, `${module}: ${key} must preserve vertical photo focus`, 1.01 / after.height);
           closeTo(after.scale, before.scale, `${module}: ${key} must preserve zoom`, .001);
         }
       }
@@ -1799,9 +1809,11 @@ async function run() {
     assert.equal(await page.locator('#develop-export, #batch-export').count(), 0);
     await page.locator('.film-tile').filter({has:page.locator('.film-number', {hasText:/^1$/})}).click({button:'right'});
     await page.click('#photo-export');
-    await page.click('#export-start');
-    assert.match(await page.textContent('#export-result'), /フォルダを選択/);
+    assert.equal(await page.isDisabled('#export-start'), true);
+    assert.match(await page.textContent('#export-hint'), /保存先/);
     await page.click('#export-browse');
+    assert.equal(await page.isVisible('#export-hint'), false);
+    assert.equal(await page.isEnabled('#export-start'), true);
     await page.click('#export-start');
     await page.waitForFunction(() => document.querySelector('#export-result').textContent.includes('1/1'));
     assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'export_develop_batch').at(-1).args.request.options.border), null);
@@ -2199,10 +2211,12 @@ async function run() {
     assert.ok(Math.abs(comparison.main.width-comparison.before.width)<1 && Math.abs(comparison.main.height-comparison.before.height)<1, 'matching before/after images must use the same scale');
     assert.ok(comparison.main.width+comparison.before.width+12 <= comparison.area.width-48, 'comparison must fit both images with padding');
     await page.selectOption('#compare-mode','');
+    assert.equal(await page.isVisible('#sync-hint'), true);
     assert.equal(await page.locator('.develop-bottom #sync-open').isDisabled(), true);
     assert.equal(await page.locator('.develop-bottom #auto-sync').isDisabled(), true);
     await page.locator('.film-tile').filter({has:page.locator('.film-number', {hasText:/^2$/})}).click({modifiers:['Meta']});
     assert.match(await page.textContent('#selection-count'),/2枚/);
+    assert.equal(await page.isVisible('#sync-hint'), false);
     await page.click('#sync-open');
     assert.equal(await page.textContent('#develop-sync'), '1枚に同期');
     await page.uncheck('#sync-fields [data-group="masks"]');
@@ -2419,7 +2433,9 @@ async function run() {
     await page.locator('#navigator-100').evaluate(button => button.click());
     await page.locator('#navigator-fit').evaluate(button => button.click());
     await page.click('#develop-before');
-    await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-1600'));
+    // The previous edit can also be a 1600px Fit frame. Wait for the
+    // unedited exposure before resizing, or its upgrade can race this check.
+    await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-0-1600'));
     // The 720px cropped result needs a larger source at Fit. Request just enough sensor pixels to cover the viewport.
     await page.setViewportSize({width: 3000, height: 1350});
     const beforeFitFallback = await page.evaluate(() => calls.length);
@@ -2432,6 +2448,20 @@ async function run() {
     assert.equal(fitBounds.length, 2);
     assert.equal(fitBounds[0], 1600);
     assert.ok(fitBounds[1] <= 4096 && fitBounds[1] % 128 === 0);
+    const stepStart = await page.evaluate(() => {
+      const start = calls.length;
+      const input = document.getElementById('develop-exposure');
+      input.value = '0.45';
+      input.dispatchEvent(new Event('input', {bubbles:true}));
+      input.dispatchEvent(new Event('change', {bubbles:true}));
+      return start;
+    });
+    await page.waitForFunction(edge => document.querySelector('#full-image').src.endsWith('-0.45-' + edge), fitBounds[1]);
+    assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview').map(c => c.args.bound), stepStart),
+      [fitBounds[1]], 'a single edit of the same crop skips both the draft and the undersized Fit request');
+    await page.click('#develop-undo');
+    await page.waitForFunction(edge => document.querySelector('#full-image').src.endsWith('-' + edge)
+      && !document.querySelector('#full-image').src.endsWith('-0.45-' + edge), fitBounds[1]);
     await page.setViewportSize({width: 3000, height: 2500});
     const beforeLargeFit = await page.evaluate(() => calls.length);
     await page.click('#develop-before');

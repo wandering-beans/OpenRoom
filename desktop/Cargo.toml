@@ -1,6 +1,6 @@
 [package]
 name = "advanced-explorer-desktop"
-version = "0.7.32"
+version = "0.7.33"
 edition = "2024"
 license = "GPL-3.0-or-later"
 build = "build.rs"
@@ -55,6 +55,7 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dy
 rawler = { path = "../native/rawler" }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp"] }
 tauri = { version = "2", features = ["test"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 

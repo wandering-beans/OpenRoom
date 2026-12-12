@@ -25,6 +25,19 @@ pub struct Spot {
     pub opacity: f32,
 }
 
+// Bounds are inclusive in the full, unrotated sensor. Compute all stroke
+// coordinates there so tile origins cannot affect rounding or healing offsets.
+pub(crate) struct SpotLayout<'a> {
+    spot: &'a Spot,
+    w: i32,
+    h: i32,
+    dx: i32,
+    dy: i32,
+    radius: f32,
+    points: Vec<[f32; 2]>,
+    bounds: [i32; 4],
+}
+
 impl Spot {
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
@@ -50,14 +63,21 @@ impl Spot {
         pixels: &mut Rgba32FImage,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
-        let (w, h) = (pixels.width() as i32, pixels.height() as i32);
+        if let Some(layout) = self.layout(pixels.dimensions()) {
+            layout.apply(pixels, [0, 0], cancelled)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn layout(&self, size: (u32, u32)) -> Option<SpotLayout<'_>> {
+        let (w, h) = (size.0 as i32, size.1 as i32);
         let center = |[x, y]: [f32; 2]| ((x * w as f32) as i32, (y * h as f32) as i32);
         let (tx, ty) = center(self.target);
         let (sx, sy) = center(self.source);
         let (tx, ty, sx, sy) = (tx.min(w - 1), ty.min(h - 1), sx.min(w - 1), sy.min(h - 1));
         let (dx, dy) = (sx - tx, sy - ty);
         if dx == 0 && dy == 0 {
-            return Ok(());
+            return None;
         }
         let radius = (self.radius * w.min(h) as f32).max(0.5);
         let first = [tx as f32, ty as f32];
@@ -77,13 +97,44 @@ impl Spot {
         let right = (points.iter().map(|p| p[0]).fold(first[0], f32::max) + radius).ceil() as i32;
         let (left, right) = (left.max(0).max(-dx), right.min(w - 1).min(w - 1 - dx));
         if top > bottom || left > right {
-            return Ok(());
+            return None;
         }
 
+        Some(SpotLayout {
+            spot: self, w, h, dx, dy, radius, points, bounds: [left, top, right, bottom],
+        })
+    }
+}
+
+impl SpotLayout<'_> {
+    /// Work backwards through the edits. If this destination is needed, include
+    /// its source and the full perimeter sampled by Heal, including earlier repairs.
+    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
+    pub(crate) fn include_if_needed(&self, rect: &mut [u32; 4]) -> bool {
+        let [x, y, w, h] = rect.map(|v| v as i32);
+        let [left, top, right, bottom] = self.bounds;
+        if left >= x + w || top >= y + h || right < x || bottom < y {
+            return false;
+        }
+        let x0 = x.min(left + self.dx.min(0));
+        let y0 = y.min(top + self.dy.min(0));
+        let x1 = (x + w).max(right + self.dx.max(0) + 1);
+        let y1 = (y + h).max(bottom + self.dy.max(0) + 1);
+        *rect = [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32];
+        true
+    }
+
+    pub(crate) fn apply(
+        &self,
+        pixels: &mut Rgba32FImage,
+        [ox, oy]: [u32; 2],
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
+        let Self { spot, w, h, dx, dy, radius, ref points, bounds: [left, top, right, bottom] } = *self;
         // Match the tone at the perimeter, keeping texture from the source intact.
         let tone_at = |&[cx, cy]: &[f32; 2]| {
             let mut offset = [0f32; 3];
-            if self.mode == Mode::Clone {
+            if spot.mode == Mode::Clone {
                 return offset;
             }
             let mut count = 0;
@@ -98,8 +149,8 @@ impl Spot {
                 {
                     continue;
                 }
-                let a = pixels.get_pixel(x as u32, y as u32);
-                let b = pixels.get_pixel((x + dx) as u32, (y + dy) as u32);
+                let a = pixels.get_pixel(x as u32 - ox, y as u32 - oy);
+                let b = pixels.get_pixel((x + dx) as u32 - ox, (y + dy) as u32 - oy);
                 if a[3] <= 0. || b[3] <= 0. {
                     continue;
                 }
@@ -150,7 +201,7 @@ impl Spot {
                     let dist = &mut distances[(x - left) as usize];
                     if d2 < dist.0 {
                         dist.0 = d2;
-                        if self.mode == Mode::Heal {
+                        if spot.mode == Mode::Heal {
                             let a = offsets[index];
                             let b = offsets[index + 1];
                             dist.1 = std::array::from_fn(|c| a[c] + u * (b[c] - a[c]));
@@ -174,14 +225,14 @@ impl Spot {
                     continue;
                 }
                 let distance = squared.sqrt() / radius;
-                let coverage = if self.feather == 0. {
+                let coverage = if spot.feather == 0. {
                     1.
                 } else {
-                    ((1. - distance) / self.feather).min(1.)
+                    ((1. - distance) / spot.feather).min(1.)
                 };
-                let src = *pixels.get_pixel((x + dx) as u32, (y + dy) as u32);
-                let dst = pixels.get_pixel_mut(x as u32, y as u32);
-                let alpha = self.opacity * src[3] * coverage * coverage * (3. - 2. * coverage);
+                let src = *pixels.get_pixel((x + dx) as u32 - ox, (y + dy) as u32 - oy);
+                let dst = pixels.get_pixel_mut(x as u32 - ox, y as u32 - oy);
+                let alpha = spot.opacity * src[3] * coverage * coverage * (3. - 2. * coverage);
                 for c in 0..3 {
                     dst[c] += (src[c] + offset[c] - dst[c]) * alpha;
                 }
@@ -309,7 +360,8 @@ mod tests {
         let saved: crate::Settings = serde_json::from_str(&s.catalog_recipe().unwrap()).unwrap();
         assert_eq!(s, saved);
         assert!(saved.preview_cache_recipe().unwrap().contains("repairs"));
-        assert!(!saved.can_render_region());
+        assert!(saved.can_render_region());
+        assert!(!saved.can_render_draft_region());
         let preview = crate::render(&base, &saved, &|| false).unwrap().image;
         let out = dir.path().join("repair.png");
         crate::export(&base, &saved, &out, "png").unwrap();

@@ -34,7 +34,7 @@ Cargo.lock files pin Rust dependency versions. Dependency notices are listed in
 - Geometric interpolation: imageproc 0.27.0 https://github.com/image-rs/imageproc (MIT).
 - Parallel development: Rayon https://github.com/rayon-rs/rayon (MIT/Apache-2.0).
 
-Windows/Linux development uses rawler sensor decoding and demosaicing, followed by the Rust camera-profile processing described below. macOS development uses the pinned rtengine described below. No Adobe profiles, algorithms, models, icons, or logos are bundled. The UI reference and official documentation describe intended behavior; the processing results differ from Lightroom Classic.
+The default desktop builds for macOS, Windows and Linux use the pinned rtengine described below. Builds without rtengine can use rawler and the Rust camera-profile processing. No Adobe profiles, algorithms, models, icons, or logos are bundled. The UI reference and official documentation describe intended behavior; the processing results differ from Lightroom Classic.
 
 - Catalog recipe and Photoshop composite ZIP compression: flate2 https://github.com/rust-lang/flate2-rs (MIT/Apache-2.0). Development reads precision-preserving RGB/grayscale saved composites separately from ag-psd.
 
@@ -58,7 +58,7 @@ apply to the profiles. The reviewed snapshot is pinned in `native/rtengine/lensf
 Before tagging a release, run `python scripts/check-lensfun-release.py`.
 If the upstream data have changed, run it with `--update`, test the profiles and commit the new pin.
 
-## macOS rtengine integration
+## Desktop rtengine integration
 
 RawTherapee 5.13, commit `1924179107995b01b73cdc7f4fe91e44fc8227a7`:
 [upstream source](https://github.com/RawTherapee/RawTherapee/tree/1924179107995b01b73cdc7f4fe91e44fc8227a7),
@@ -70,12 +70,34 @@ The C ABI and Rust FFI crate are part of this GPL-covered integration.
 `native/rtengine/source.json` pins the upstream revision.
 `native/rtengine/float-preview.patch` records the engine-only CMake target,
 scene-linear float access without unused display stages or buffers, explicit preview scale,
-extended-color retention, a four-thread OpenMP limit inside the preview worker,
+extended-color retention, OpenMP limits inside the preview worker,
 initialized X-Trans homogeneity-map halos, and ordered accumulation of overlapping
-denoise tiles with serial per-tile reductions. The bridge uses tiled denoising to bound scratch memory, with at most four simultaneous noise-reduction tiles. Other full-size filters
-use up to eight threads; previews use four.
+denoise tiles with serial per-tile reductions. The bridge uses tiled denoising to bound scratch memory, with at most four simultaneous noise-reduction tiles. Full-size filters and settled color edits use up to eight threads. Interactive drafts use up to four.
 Reduced RAW previews reuse sensor-channel sums across white balance edits.
+`native/rtengine/preview-region.patch` also joins the preceding preview thread
+before the next parameter update so completed edits do not retain thread resources.
 The Lensfun integration uses all three channel positions from each correction lookup.
+`native/rtengine/lens-map.patch` reuses losslessly representable coordinates for
+repeated projections and measures the extra source pixels required for interpolation.
+`native/rtengine/lens-batch.patch` processes adjacent Lensfun samples together.
+Its four-lane exponential follows the scalar routine in RawTherapee's `sleef.h`
+(Naoki Shibata and contributors, Boost Software License 1.0).
+`native/rtengine/lens-rgb.patch` shares the interpolation coordinates across
+RGB channels when the lens profile only corrects distortion and the scalar
+exponential matches the platform's three-channel sampler.
+`native/rtengine/denoise-region.patch` limits manual noise reduction to overlapping
+tiles that contribute to a zoomed preview, keeping the full photo’s tile grid.
+`native/rtengine/decoded-thumbnail.patch` samples the decoded single-frame Bayer
+or X-Trans mosaic for tone matching when its layout allows exact reuse.
+`native/rtengine/mosaic-prepare.patch` reuses automatic camera multipliers and
+scales eligible sensor data directly from the original mosaic.
+`native/rtengine/amaze-tiles.patch` resets two reused AMaZE interpolation buffers
+so tile borders do not depend on which tile a thread processed previously.
+`native/rtengine/portrait-preview.patch` transposes short strips for quarter
+turns and lets a pending viewport interrupt a background RAW projection.
+`native/rtengine/preview-sharpen.h` adapts the standard unsharp mask from
+`rtengine/ipsharpen.cc` (Gabor Horvath, GPL-3.0-or-later) to reuse the Lab
+projection and the blur and contrast planes across viewport edits.
 `native/rtengine/bridge.cc` provides native sessions, manual detail processing,
 and an initial RAW tone fitted to the embedded camera JPEG using the upstream
 auto-matched curve. The bridge keeps the fitted curve monotonic and preserves

@@ -109,24 +109,25 @@ export function createDevelopTools({
   const maskPalette = $<HTMLFieldSetElement>('mask-palette');
   const layersView = createView($('mask-layers'));
   const toolbar = $('develop-toolstrip');
-  createView(toolbar).render((['', 'crop', 'repair', 'brush'] as const).map((tool, index) => <button key={tool} data-tool={tool} aria-pressed={tool === ''} title={[t('補正'), t('切り抜きと角度補正'), t('スポット修復')+' (Q)', t('マスク')][index]} aria-label={[t('補正'), t('切り抜きと角度補正'), t('スポット修復'), t('マスク')][index]} onClick={() => {
-    const selected = get().settings?.masks[maskIndex]?.shapes[partIndex];
-    setMode(tool === 'brush' && selected && ['linear','radial'].includes(selected.kind) ? selected.kind : tool);
-    if (tool === 'brush' || tool === 'repair') $('develop-panel').querySelector('.develop-scroll')!.scrollTop = 0;
-    else if (tool) sections[0].scrollIntoView({block:'nearest'});
-  }}><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true">
-    {tool === '' ? <><path d="M2 5h4m4 0h12M2 12h12m4 0h4M2 19h6m4 0h10" /><circle cx="8" cy="5" r="2" /><circle cx="16" cy="12" r="2" /><circle cx="10" cy="19" r="2" /></>
-      : tool === 'crop' ? <g strokeWidth="2" strokeLinecap="square">
-          <path d="M6 2.5V18h15.5M2.5 6H3M9 6h9v9M18 21v.5" />
-        </g>
-      : tool === 'repair' ? <>
-          <path d="m4 13 9.6-9.6a1.8 1.8 0 0 1 2.5 0l4.5 4.5a1.8 1.8 0 0 1 0 2.5L12 19H8.5L4 14.5a1.1 1.1 0 0 1 0-1.5Z" />
-          <path d="m4 13 4-4 7 7-3 3H8.5L4 14.5a1.1 1.1 0 0 1 0-1.5Z" fill="currentColor" />
-          <g fill="currentColor" stroke="none"><circle cx="16.5" cy="19.5" r="1.15" /><circle cx="20.5" cy="18" r=".85" /></g>
-        </>
-      : <path d="M4.2 9C4.2 5.6 7.2 3.1 10.4 4c2.5.8 2.6 3.4 5.5 3.7 3 .3 5 2.1 4.5 5.4-.8 5.1-5 7.3-9.5 6.8C5.5 19.4 3.3 15.6 4.2 9Z"
-          pathLength="48" strokeWidth="2" strokeDasharray="3 3" />}
-  </svg></button>));
+  const tools = [
+    {tool: '', name: t('補正'), path: 'M3 5h4m5 0h9M3 12h10m5 0h3M3 19h4m5 0h9M12 5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0m6 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0m-6 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0'},
+    {tool: 'crop', name: t('切り抜き'), label: t('切り抜きと角度補正'), path: 'M6 2v14q0 2 2 2h14M2 6h14q2 0 2 2v14M10 14l4-4'},
+    {tool: 'repair', name: t('修復'), label: t('スポット修復'), path: 'M3 14 14 3a3 3 0 0 1 4 4L10 18 4 20 2 18zM6 11l7 7m1-10 2 2M14 21h7'},
+    {tool: 'brush', name: t('マスク'), path: 'M21 12a9 9 0 0 1-9 9M3 12a9 9 0 0 1 9-9m3 .5 1.4.7m2.5 2.5.8 1.4M3.5 15l.7 1.4m2.5 2.5 1.4.8M12 3v18m3-10 2-2m-2 6 3-3'},
+  ] as const;
+  createView(toolbar).render(tools.map(entry => {
+    const {tool, name, path} = entry;
+    const label = 'label' in entry ? entry.label : name;
+    return <button key={tool} data-tool={tool} aria-pressed={tool === ''} aria-label={label}
+      aria-keyshortcuts={tool === 'repair' ? 'Q' : undefined} data-tip={tool === 'repair' ? label + '　Q' : label} onClick={() => {
+        const selected = get().settings?.masks[maskIndex]?.shapes[partIndex];
+        setMode(tool === 'brush' && selected && ['linear','radial'].includes(selected.kind) ? selected.kind : tool);
+        if (tool === 'brush' || tool === 'repair') $('develop-panel').querySelector('.develop-scroll')!.scrollTop = 0;
+        else if (tool) sections[0].scrollIntoView({block:'nearest'});
+      }}>
+      <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d={path} /></svg>{name}
+    </button>;
+  }));
   const groups: Record<string, SettingKey[]> = {
     basic: [
       "exposure",
@@ -607,7 +608,10 @@ export function createDevelopTools({
             ? "pan"
             : "new";
       if (drag.handle === 'pan') {
-        drag.pan = {bounds: svg.getBoundingClientRect(), offset: [...photoOffset]};
+        // The SVG can round a translated image's fractional width to another CSS pixel.
+        const bounds = $('full-image').getBoundingClientRect();
+        drag.start = point(event, bounds);
+        drag.pan = {bounds, offset: [...photoOffset]};
         svg.style.cursor = 'grabbing';
       }
     } else if (mode !== "straighten") {
@@ -906,6 +910,7 @@ export function createDevelopTools({
   function showNewTools(open: boolean) {
     newMaskTools.hidden = !open;
     newMaskButton.setAttribute('aria-expanded', String(open));
+    if (open) newMaskTools.querySelector('button')?.focus({preventScroll: true});
   }
   newMaskButton.onclick = () => showNewTools(Boolean(newMaskTools.hidden));
   document.addEventListener('pointerdown', event => {
@@ -1049,7 +1054,7 @@ export function createDevelopTools({
     const mask = s.masks[maskIndex];
     if (!mask || partIndex >= mask.shapes.length) partIndex = -1;
     const selected = mask?.shapes[partIndex];
-    let help = t('写真をドラッグして新しいマスクの範囲を指定してください。');
+    let help = mode === 'brush' ? t('写真の上をドラッグして範囲を塗ります。') : t('写真をドラッグして新しいマスクの範囲を指定してください。');
     if (mask) {
       help = operation === 'subtract' ? t('写真をドラッグして範囲を消去します。') :
         operation === 'intersect' ? t('写真をドラッグして、重なる範囲だけを残します。') : t('写真をドラッグして範囲を追加します。');
@@ -1057,6 +1062,8 @@ export function createDevelopTools({
       if (selected?.kind === 'radial') help += t('中心で移動、四辺で半径、外側の点で回転を調整できます。');
     }
     $('mask-draw-help').textContent = help;
+    const placeholder = mask ? '' : t('範囲を作ると入力できます');
+    if ($('mask-name').placeholder !== placeholder) $('mask-name').placeholder = placeholder;
     $('local-heading').textContent = mask ? t("{0}の基本補正", mask.name) : t("マスクの基本補正");
     for (const id of ['mask-reset', 'local-monochrome'] as const) $(id).disabled = !mask;
     $('local-monochrome').checked = Boolean(mask?.adjustments.monochrome);
@@ -1281,6 +1288,7 @@ export function createDevelopTools({
     $('develop-sync').textContent = t('{0}枚に同期', count);
     const overLimit = count > 10_000;
     $('sync-limit').hidden = !overLimit;
+    $('sync-hint').hidden = count > 0;
     syncOpen.title = overLimit ? t('同期先は10,000枚まで選択できます。')
       : count ? t('ほかの{0}枚に同期…', count) : t('同期する写真を複数選択してください');
     syncOpen.disabled = $('auto-sync').disabled = !count || overLimit;

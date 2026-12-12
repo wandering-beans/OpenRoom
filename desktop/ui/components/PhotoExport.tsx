@@ -20,6 +20,7 @@ interface ExportActions {
 }
 interface PhotoExportHandle {
   readonly busy: boolean;
+  open(ids: number[], trigger: HTMLElement): Promise<void>;
   menu(selection: CatalogRemoval, x: number, y: number, tile: HTMLElement): void;
 }
 type Phase = 'idle' | 'choosing' | 'running';
@@ -30,7 +31,6 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
   const menu = useRef<HTMLDivElement>(null);
   const browse = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
-  const ids = useRef<number[]>([]);
   const [selection, setSelection] = useState<CatalogRemoval>({ kind: 'photos', ids: [] });
   const opening = useRef(false);
   const phaseRef = useRef<Phase>('idle');
@@ -56,6 +56,8 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
   const raw = format === 'raw';
   const targets = useMemo(() => raw ? photos.filter(p => rawExtensions.has(p.extension.toLowerCase())) : photos, [photos, raw]);
   const current = targets[index];
+  const action = targets.length === 1 ? t(raw ? '1枚をコピー' : '1枚を書き出す')
+    : t(raw ? '{0}枚をコピー' : '{0}枚を書き出す', targets.length);
   const filename = !current ? '' : raw ? current.name : naming.replace(/\{(name|seq|id)\}/g, (_, token) =>
     token === 'name' ? current.name.replace(/\.[^.]+$/, '') : token === 'seq' ? String(index + 1).padStart(4, '0') : String(current.id))
     + '.' + ({jpeg:'jpg', png:'png', tiff:'tif'} as const)[format];
@@ -74,9 +76,9 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
   }
   useImperativeHandle(ref, () => ({
     get busy() { return dialog.current?.open ?? false; },
+    open,
     menu(selection, x, y, tile) {
       if (opening.current || dialog.current?.open) return;
-      ids.current = selection.kind === 'photos' ? [...selection.ids] : [];
       returnFocus.current = tile;
       flushSync(() => { setSelection(selection); setMenuOpen(true); });
       const element = menu.current!;
@@ -121,15 +123,14 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
     };
   }, [error]);
 
-  async function open() {
+  async function open(ids: number[], trigger = returnFocus.current) {
+    if (!ids.length || opening.current || dialog.current?.open) return;
     closeMenu();
-    if (opening.current || dialog.current?.open) return;
-    const selection = [...ids.current];
+    returnFocus.current = trigger;
     opening.current = true;
     try {
       if (!await prepare()) return;
-      ids.current = selection;
-      const items = await selectedItems(selection);
+      const items = await selectedItems(ids);
       flushSync(() => { setPhotos(items); setIndex(0); setResult(''); });
       dialog.current?.showModal();
     } catch (failure) { error(failure); }
@@ -143,6 +144,7 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
       const chosen = await command('choose_export_folder');
       if (chosen) {
         setFolder(chosen);
+        setResult('');
         try { localStorage.setItem(exportFolderKey, chosen); }
         catch { /* Export still works when local preferences cannot be saved. */ }
       }
@@ -193,7 +195,9 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
         const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
         buttons[event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length]?.focus();
       }}>
-      <button id="photo-export" role="menuitem" hidden={selection.kind !== 'photos'} onClick={open}>{t('書き出し…')}</button>
+      <button id="photo-export" role="menuitem" hidden={selection.kind !== 'photos'} onClick={() => {
+        if (selection.kind === 'photos') void open(selection.ids);
+      }}>{t('書き出し…')}</button>
       {selection.kind !== 'photos' && <button id="catalog-relink" role="menuitem" onClick={() => {
         closeMenu();
         void relink(selection).catch(error).finally(focusPhoto);
@@ -208,7 +212,7 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
           <ExportPreview photos={targets} index={index} select={setIndex} load={loadPreview} filename={filename}
             border={border} ratio={ratio} longEdge={Number(longEdge)} raw={raw} adjusted={!!current && adjusted(current.id)} />
           <div className="export-inspector">
-            <header><h2 id="export-title">{t('写真の書き出し')}</h2><span id="export-selection">{t('{0}枚の写真を選択中', photos.length)}</span></header>
+            <header><h2 id="export-title">{t('写真の書き出し')}</h2><span id="export-selection">{photos.length === 1 ? t('1枚の写真を選択中') : t('{0}枚の写真を選択中', photos.length)}</span></header>
             <fieldset id="export-settings" disabled={phase !== 'idle'}>
               <section><h3>{t('形式と画質')}</h3>
               <label>{t('ファイル形式')}<select id="export-format" value={format} onChange={event => {
@@ -258,8 +262,11 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
                 <option value={16 / 9}>16:9</option><option value={9 / 16}>9:16</option>
               </select></label>
               </div><details hidden={border === 'none'}><summary>{t('余白について')}</summary><p>{t('写真を切り抜かず中央に配置し、四辺に短辺の約4％以上の余白を加えます。長辺の指定は枠を含むサイズに適用します。0の場合は写真を縮小せず、枠の分だけ画像が大きくなります。')}</p></details></section>
-              <section><h3>{t(raw ? '書き出し先フォルダ' : '保存先とファイル名')}</h3><div className="export-folder-row"><label aria-label={t('書き出し先フォルダ')}><input aria-label={t('書き出し先フォルダ')} id="export-folder" placeholder={t('フォルダを選択してください')} value={folder} readOnly /></label>
-              <button id="export-browse" type="button" ref={browse} onClick={chooseFolder} disabled={phase !== 'idle'}>{t(folder ? '変更…' : 'フォルダを選択…')}</button></div>
+              <section><h3>{t(raw ? '書き出し先フォルダ' : '保存先とファイル名')}</h3><div className="export-folder-row"><label aria-label={t('書き出し先フォルダ')}><input aria-label={t('書き出し先フォルダ')} id="export-folder" placeholder={t('保存先を選んでください')} value={folder} title={folder} readOnly /></label>
+              <button id="export-browse" type="button" ref={browse} onClick={chooseFolder} disabled={phase !== 'idle'}>
+                <svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3z" /></svg>
+                {t(folder ? '変更…' : '保存先を選ぶ…')}
+              </button></div>
               {raw && <p className="panel-note">{t('同名のファイルがある場合は、コピーの末尾に番号を付けます。')}</p>}
               <label hidden={raw}>{t('命名規則')}<input id="export-naming" name="naming" disabled={raw} value={naming} onChange={e => setNaming(e.target.value)} maxLength={200} required /></label>
               <details hidden={raw}><summary>{t('命名規則（拡張子は自動で追加）')}</summary><p>{t('{name}＝元の名前、{seq}＝4桁の連番、{id}＝写真ID。同名ファイルがある場合は末尾に番号を付けます。')}</p></details></section>
@@ -268,9 +275,10 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
         </div>
         <p id="export-result" role="status" aria-live="polite">{result}</p>
         <div className="export-actions">
+          {!folder && targets.length > 0 && <span id="export-hint">{t('保存先を指定すると書き出せます')}</span>}
           <button id="export-close" type="button" disabled={phase !== 'idle'} onClick={() => dialog.current?.close()}>{t('閉じる')}</button>
           <button id="export-cancel" type="button" hidden={phase !== 'running'} disabled={cancelling} onClick={cancel}>{t('書き出しを中止')}</button>
-          <button id="export-start" type="submit" disabled={phase !== 'idle' || !targets.length}>{t(raw ? '{0}枚をコピー' : '{0}枚を書き出す', targets.length)}</button>
+          <button id="export-start" type="submit" disabled={phase !== 'idle' || !targets.length || !folder}>{action}</button>
         </div>
       </form>
     </dialog>
@@ -285,6 +293,7 @@ export function createPhotoExport(actions: ExportActions): PhotoExportHandle {
   flushSync(() => createRoot(container).render(createPortal(<PhotoExport {...actions} ref={handle} />, document.body)));
   return {
     get busy() { return handle.current!.busy; },
+    open: (...args) => handle.current!.open(...args),
     menu: (...args) => handle.current!.menu(...args),
   };
 }

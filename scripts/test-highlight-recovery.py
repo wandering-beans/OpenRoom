@@ -14,8 +14,9 @@ worker = import_module("test-develop-worker")
 resident = import_module("test-preview-equivalence")
 
 
-def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None):
-    width, height = 256, 128
+def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None, *,
+                width=256, height=128, orientation=1, stagger=False):
+    assert width >= 4 and width % 2 == 0 and height > 0 and height % 2 == 0
     entries = []
 
     def tag(code, kind, values):
@@ -37,6 +38,8 @@ def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None):
         tag(code, 3, [value])
     tag(271, 2, maker)
     tag(272, 2, model)
+    if orientation != 1:
+        tag(274, 3, [orientation])
     tag(50708, 2, f'{maker} {model}')
     tag(33421, 3, [2, 2])
     tag(33422, 1, [0, 1, 1, 2])
@@ -74,12 +77,21 @@ def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None):
         if entry[0] == 273:
             struct.pack_into('<I', directory, 2 + 12 * index + 8, data_offset + len(extra))
     pixels = bytearray()
-    for y in range(height):
+    # The Bayer ramp repeats every two rows, even in a large sensor fixture.
+    for y in range(2):
         for x in range(width):
             sensitivity = [[.5, 1], [1, .65]][y % 2][x % 2]
             exposure = .1 + 3.9 * (x // 2) / (width // 2 - 1)
             pixels.extend(struct.pack('<H', min(4095, round(exposure * sensitivity * 4095))))
-    path.write_bytes(b'II*\0' + struct.pack('<I', 8) + directory + bytes(4) + extra + pixels)
+    with path.open('wb') as output:
+        output.write(b'II*\0' + struct.pack('<I', 8) + directory + bytes(4) + extra)
+        for y in range(height // 2):
+            if stagger:
+                shift = 4 * (y % (width // 2))
+                row = width * 2
+                output.write(pixels[shift:row] + pixels[:shift] + pixels[row+shift:] + pixels[row:row+shift])
+            else:
+                output.write(pixels)
 
 
 def float_pixels(path):

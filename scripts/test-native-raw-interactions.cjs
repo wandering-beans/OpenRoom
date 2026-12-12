@@ -46,7 +46,7 @@ module.exports = async function interactions(page, photo, second) {
   const area = page.locator('#image-area');
   await page.waitForFunction(() => {
     const el = document.querySelector('#image-area');
-    return el.scrollWidth > el.clientWidth + 100 && document.querySelector('#navigator-100').classList.contains('active');
+    return el.scrollWidth > el.clientWidth + 100 && document.querySelector('#navigator-100').getAttribute('aria-pressed') === 'true';
   });
   const start = await area.evaluate(el => {
     el.scrollLeft=(el.scrollWidth-el.clientWidth)/2;
@@ -60,7 +60,7 @@ module.exports = async function interactions(page, photo, second) {
   await page.mouse.move(start.x-40,start.y,{steps:5});
   await page.mouse.up();
   assert(Math.abs(await area.evaluate(el=>el.scrollLeft) - start.left - 40) <= 2,'mouse drag must pan by 40px');
-  assert(await page.locator('#navigator-100').evaluate(el=>el.classList.contains('active')),'drag must preserve zoom');
+  assert.equal(await page.getAttribute('#navigator-100', 'aria-pressed'), 'true', 'drag must preserve zoom');
   await page.locator('#navigator-fit').click();
   await page.locator('#module-develop').click();
   await page.waitForFunction(()=>document.querySelector('#develop-histogram').hasAttribute('title'));

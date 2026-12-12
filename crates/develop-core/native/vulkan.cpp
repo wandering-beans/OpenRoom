@@ -13,7 +13,7 @@
 namespace {
 constexpr size_t tilePixels = 1024 * 1024;
 constexpr size_t pixelStride = 4 * sizeof(float);
-constexpr size_t parameterSize = 31 * 16;
+constexpr size_t parameterSize = 32 * 16;
 constexpr size_t transferSize = (4097 + 3 * 65537) * sizeof(float);
 constexpr size_t toneSize = 4097 * sizeof(float);
 constexpr size_t curvesSize = 8 * toneSize;
@@ -206,9 +206,9 @@ extern "C" bool openroom_gpu_color(float* pixels, size_t bytes, const uint32_t* 
                                    size_t shaderBytes, bool testCpu) noexcept {
     if (!pixels || !params || !tone || !curves || !transfer || !shader || !shaderBytes || shaderBytes % 4
         || paramsBytes != parameterSize || !params[0] || !params[1] || bytes % pixelStride
-        || bytes / pixelStride != uint64_t(params[0]) * params[1] || bytes / pixelStride > 64000000
+        || bytes / pixelStride != uint64_t(params[0]) * params[1] || bytes / pixelStride > 120000000
         || transferBytes != transferSize || toneBytes != ((params[2] & 1) ? toneSize : sizeof(float))
-        || curvesBytes != ((params[2] & 1024) ? curvesSize : curvesSize / 2)) return false;
+        || curvesBytes != ((params[2] & 1024) ? curvesSize : (params[2] & 240) ? curvesSize / 2 : sizeof(float))) return false;
 
     static std::mutex mutex;
     static std::unique_ptr<Vulkan> gpu;

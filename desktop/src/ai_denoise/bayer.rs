@@ -405,8 +405,8 @@ pub(super) fn denoise(
         header
             .width
             .checked_mul(header.height)
-            .is_some_and(|n| n > 0 && n <= 64_000_000),
-        "Development input exceeds 64 megapixels or is empty"
+            .is_some_and(|n| n > 0 && n <= advanced_explorer_media::MAX_DEVELOP_PIXELS as usize),
+        "Development input exceeds 120 megapixels or is empty"
     );
     ensure!(
         header.cpp == 1

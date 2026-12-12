@@ -14,7 +14,7 @@ struct Parameters {
     float4 from_wide[3];
     float4 grading[4];
     float4 mixer[8];
-    float4 mask_crop, mask_ends, mask_controls, mask_target;
+    float4 mask_crop, mask_ends, mask_controls, mask_target, preview_rect;
 };
 float lookup(device const float* table, float position, uint last) {
     uint i = min(uint(position), last - 1);
@@ -94,8 +94,8 @@ float4 corrected(float4 pixel, uint index, constant Parameters& p, device const 
     uint mask_kind = (flags >> 12) & 7u;
     float weight = 1.f;
     if (mask_kind != 0u) {
-        float2 coord = float2(float(index % width) / float(width), float(index / width) / float(height));
-        float2 half_pixel = float2(0.5f / float(width), 0.5f / float(height));
+        float2 coord = (float2(float(index % width), float(index / width)) + p.preview_rect.xy) / p.preview_rect.zw;
+        float2 half_pixel = float2(0.5f, 0.5f) / p.preview_rect.zw;
         float2 xy = p.mask_crop.xy + coord * p.mask_crop.zw + half_pixel * p.mask_crop.zw;
         float3 encoded = mask_kind >= 3u ? srgb3(rgb, transfer) : float3(0.f, 0.f, 0.f);
         weight = local_mask_weight(mask_kind, xy, encoded, p.mask_ends, p.mask_controls,
@@ -185,8 +185,8 @@ float4 corrected(float4 pixel, uint index, constant Parameters& p, device const 
     if (flags & 512u) rgb += p.grading[3].rgb;
     float x = (float(index%width)+0.5f)/float(width), y=(float(index/width)+0.5f)/float(height);
     if (flags & (1u << 17)) {
-        x = (float(index % width) + p.mask_crop.x + 0.5f) / p.mask_crop.z;
-        y = (float(index / width) + p.mask_crop.y + 0.5f) / p.mask_crop.w;
+        x = (float(index % width) + p.preview_rect.x + 0.5f) / p.preview_rect.z;
+        y = (float(index / width) + p.preview_rect.y + 0.5f) / p.preview_rect.w;
     }
     if (p.vignette.x != 0.f) {
         float radius = sqrt((x*2.f-1.f)*(x*2.f-1.f)+(y*2.f-1.f)*(y*2.f-1.f))/sqrt(2.f);

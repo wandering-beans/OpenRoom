@@ -60,19 +60,58 @@ module.exports={measure};
 
 // Requires the real RAW benchmark server. Hold a decoded viewport response across a change of zoom.
 async function checkViewportRace(page) {
-  const zoomStart = await page.evaluate(() => calls.length);
+  const zoomStart = await page.evaluate(() => {
+    const native = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (name, args) => {
+      const result = await native(name, args);
+      if (name === 'develop_preview' && args.bound === 0 && args.region && !window.releaseZoom)
+        await new Promise(resolve => { window.releaseZoom = resolve; });
+      return result;
+    };
+    return calls.length;
+  });
   await page.click('#navigator-100');
+  await page.waitForFunction(() => typeof window.releaseZoom === 'function');
+  await page.click('#navigator-100');
+  await page.evaluate(() => window.releaseZoom());
   await page.waitForFunction(() => {
     const image = document.getElementById('develop-region');
     return !image.hidden && image.complete && image.naturalWidth > 0;
   });
   await page.waitForTimeout(250);
+  assert.ok(await page.evaluate(() => {
+    const area = document.getElementById('image-area'), view = area.getBoundingClientRect();
+    const rect = document.getElementById('full-image').getBoundingClientRect();
+    return Math.abs(rect.left + rect.width / 2 - view.left - area.clientLeft - area.clientWidth / 2) <= 1
+      && Math.abs(rect.top + rect.height / 2 - view.top - area.clientTop - area.clientHeight / 2) <= 1;
+  }), 'navigator zoom must center the photo, not its top left corner');
   assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'
     && c.args.bound === 0 && !c.args.region), zoomStart), 'zoom must settle without a full-image render');
+  assert.equal(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview'
+    && c.args.bound === 0 && c.args.region).length, zoomStart), 1, 'repeat zoom should share the pending region');
+  const ready = await page.evaluate(() => calls.length);
+  await page.click('#navigator-100');
+  await page.waitForTimeout(100);
+  assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'), ready),
+    'an already sharp viewport must not render again');
+  await page.click('#navigator-fit');
+  await page.waitForTimeout(100);
+  assert.ok(await page.locator('#develop-region').isHidden());
+  assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'), ready),
+    'the unchanged Fit image should still be displayed underneath the tile');
+  await page.click('#navigator-100');
+  await page.waitForFunction(() => {
+    const image = document.getElementById('develop-region');
+    return !image.hidden && image.complete && image.naturalWidth > 0;
+  });
+  assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'), ready),
+    'returning to an unchanged sharp region should reuse the decoded tile');
   // Hold a zoomed slider, then release it. The draft covers the same sensor pixels as
   // the sharp tile but carries at most 384 pixels on its longest edge.
   await page.evaluate(() => {
     const tile = document.getElementById('develop-region');
+    // WebKit can round the settled scroll anchor by one pixel after zooming.
+    document.getElementById('image-area').scrollLeft += 1;
     window.zoomDraftSeen = false;
     const observe = () => {
       if (tile.hidden || !tile.naturalWidth || Math.max(tile.naturalWidth, tile.naturalHeight) > 384) return;
@@ -92,6 +131,13 @@ async function checkViewportRace(page) {
     const tile = document.getElementById('develop-region');
     return !realPreviewPending && !tile.hidden && tile.complete && Math.max(tile.naturalWidth, tile.naturalHeight) > 384;
   });
+  const zoomRegions = await page.evaluate(start => calls.slice(start)
+    .filter(c => c.command === 'develop_preview' && c.args.region)
+    .map(c => c.args.region), zoomStart);
+  assert.ok(zoomRegions.length >= 3);
+  for (const area of zoomRegions.slice(1)) {
+    assert.deepEqual(area, zoomRegions[0], 'the first slider edit should reuse the covering zoom tile');
+  }
   // Stay within the overscan, then pan far enough to need another original-resolution tile.
   const panStart = await page.evaluate(() => {
     const area = document.getElementById('image-area');
@@ -128,6 +174,9 @@ async function checkViewportRace(page) {
     const fit = calls.slice(start).filter(c => c.command === 'develop_preview' && c.args.bound >= 1600).at(-1);
     return fit?.end && document.getElementById('full-image').naturalWidth === fit.width;
   }, start);
+  assert.equal(await page.evaluate(start => calls.slice(start)
+    .filter(c => c.command === 'develop_preview' && c.args.bound >= 1600).length, start), 1,
+    'returning to Fit should not size the photo with the previous zoom scrollbars');
   assert.equal(await page.evaluate(() => window.visibleTiles), 0);
   assert.ok(await page.locator('#develop-region').isHidden());
   await page.click('#navigator-100');
@@ -167,4 +216,50 @@ async function checkViewportRace(page) {
       return ctx.getImageData(0,0,1,1).data.every((value,i) => value === rgba[i]);
     });
   }, samples), 'each tile pixel must be placed at the corresponding whole-photo coordinate');
+
+  // A geometry change invalidates the *coordinates*, not the ability to use
+  // viewport rendering. Re-establish the canvas before requesting new pixels.
+  const dimensions = await page.locator('#full-image').evaluate(image => [image.width, image.height]);
+  for (const [button, turns] of [['#develop-rotate', 1], ['#develop-undo', 0]]) {
+    const start = await page.evaluate(() => calls.length);
+    await page.locator(button).evaluate(element => element.click());
+    await page.waitForFunction(({start, turns}) => calls.slice(start).some(c => c.command === 'develop_preview'
+      && c.args.bound === 0 && c.args.settings.quarter_turns === turns), {start, turns});
+    assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'
+      && c.args.bound === 0 && !c.args.region), start), 'rotating a zoomed RAW must not request the full sensor');
+    await page.waitForFunction(({start, turns, dimensions}) => {
+      const frame = calls.slice(start).find(c => c.command === 'develop_preview'
+        && c.args.bound === 0 && c.args.region && c.args.settings.quarter_turns === turns);
+      const tile = document.getElementById('develop-region');
+      const image = document.getElementById('full-image');
+      return frame?.end && !tile.hidden && tile.complete && tile.naturalWidth === frame.args.region[2]
+        && image.width === dimensions[turns] && image.height === dimensions[1 - turns];
+    }, {start, turns, dimensions});
+  }
+
+  // A wide desktop at 50% can expose over 12 MP. Keep the original pixels
+  // inside that view without going through a whole-sensor display file.
+  const source = await page.locator('#full-image').evaluate(image =>
+    [Number(image.getAttribute('width')), Number(image.getAttribute('height'))]);
+  if (Math.min(...source) >= 4800 && source[0] * source[1] >= 45_000_000) {
+    const previous = page.viewportSize();
+    try {
+      await page.setViewportSize({width:3440, height:1940});
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const start = await page.evaluate(() => calls.length);
+      await page.click('#navigator-50');
+      // A smaller 100% request from ResizeObserver can still be in flight.
+      await page.waitForFunction(start => calls.slice(start).some(({command,args}) =>
+        command === 'develop_preview' && args.bound === 0 &&
+        (!args.region || args.region[2] * args.region[3] > 12_000_000)), start);
+      assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'
+        && c.args.bound === 0 && !c.args.region), start), 'wide 50% zoom should request only visible RAW pixels');
+      await page.waitForFunction(() => {
+        const image = document.getElementById('develop-region');
+        return !image.hidden && image.complete && image.naturalWidth * image.naturalHeight > 12_000_000;
+      }, null, {timeout:60000});
+    } finally {
+      await page.setViewportSize(previous);
+    }
+  }
 }

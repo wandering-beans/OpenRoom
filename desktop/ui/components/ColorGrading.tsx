@@ -1,6 +1,6 @@
 import { useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react';
 import type { SliderHandle } from './AdjustmentSlider';
-import { t } from '../i18n';
+import { language, t } from '../i18n';
 
 interface Props {
   ref: Ref<SliderHandle>;
@@ -15,7 +15,7 @@ interface Props {
   blending: ReactNode;
   balance: ReactNode;
 }
-const labels = ['シャドウ', '中間調', 'ハイライト', '全体'];
+const labels = [t('シャドウ'), t('中間調'), t('ハイライト'), language === 'en' ? 'Global' : '全体'];
 
 export function ColorGrading(props: Props) {
   const [mode, setMode] = useState(-1);
@@ -41,25 +41,21 @@ export function ColorGrading(props: Props) {
     props.finish();
   }
   return <div className={`color-grading ${mode === -1 ? 'grading-three' : 'grading-single'}`}>
-    <div className="grading-modes" role="group" aria-label={t('カラーグレーディングの範囲')}>
-      <span>{t('色調補正:')}</span>
-      {[-1, 0, 1, 2, 3].map(zone => <button type="button" key={zone} data-grading-mode={zone} aria-label={t(zone === -1 ? '3方向' : labels[zone])}
-        title={t(zone === -1 ? '3方向' : labels[zone])} aria-pressed={mode === zone} onClick={() => { props.finish(); setMode(zone); }}>
-        <svg viewBox="0 0 24 24" aria-hidden="true">
-          {zone === -1 ? <g fill="none" stroke="currentColor" strokeWidth="2.4"><circle cx="12" cy="6" r="3.5"/><circle cx="6" cy="17" r="3.5"/><circle cx="18" cy="17" r="3.5"/></g>
-            : <><circle cx="12" cy="12" r="8" fill={['#242424', '#888', '#ddd', 'none'][zone]} stroke="currentColor" strokeWidth="2"/>{zone === 3 && <path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/>}</>}
-        </svg>
+    <div className="grading-modes tool-row" role="group" aria-label={t('カラーグレーディングの範囲')}>
+      {[-1, 0, 1, 2, 3].map(zone => <button type="button" key={zone} data-grading-mode={zone}
+        aria-pressed={mode === zone} onClick={() => { props.finish(); setMode(zone); }}>
+        {zone === -1 ? t('3方向') : labels[zone]}
       </button>)}
     </div>
     <div className="grading-wheels">
       {[1, 0, 2, 3].map(zone => {
         const [hue, saturation] = values[zone];
         const angle = hue * Math.PI / 180;
-        return <section key={zone} className={`grading-zone grading-zone-${zone}`} data-grading={zone} hidden={mode === -1 ? zone === 3 : zone !== mode} aria-label={t(labels[zone])}>
-          <h3>{t(labels[zone])}</h3>
+        return <section key={zone} className={`grading-zone grading-zone-${zone}`} data-grading={zone} hidden={mode === -1 ? zone === 3 : zone !== mode} aria-label={labels[zone]}>
+          <h3>{labels[zone]}</h3>
           <div className="grading-wheel-row">
             <button type="button" className="grading-wheel" data-wheel={zone}
-              aria-label={t('{0}の色相と彩度。左右キーで色相、上下キーで彩度を調整', t(labels[zone]))}
+              aria-label={t('{0}の色相と彩度。左右キーで色相、上下キーで彩度を調整', labels[zone])}
               title={t('色相 {0}°・彩度 {1}。ダブルクリックでリセット', hue, saturation)}
               onPointerDown={event => {
                 if (event.button !== 0 || !event.isPrimary || pointer.current !== null || props.blocked()) return;
@@ -98,7 +94,7 @@ export function ColorGrading(props: Props) {
           </div>
           <div className="grading-hue-saturation" hidden={mode === -1}>{props.sliders[zone].slice(0, 2)}</div>
           <div className="grading-luminance">{props.sliders[zone][2]}</div>
-          <button type="button" className="grading-reset" aria-label={t('{0}のカラーグレーディングをリセット', t(labels[zone]))} onClick={() => props.reset(zone)}>{t('リセット')}</button>
+          <button type="button" className="grading-reset" aria-label={t('{0}のカラーグレーディングをリセット', labels[zone])} onClick={() => props.reset(zone)}><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v6h6M4 10a8 8 0 1 1 1 7" /></svg>{t('リセット')}</button>
         </section>;
       })}
     </div>

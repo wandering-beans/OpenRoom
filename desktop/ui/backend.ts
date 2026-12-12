@@ -142,7 +142,7 @@ export function command<K extends keyof Commands>(
   ...args: Commands[K]['args'] extends undefined ? [] : [Commands[K]['args']]
 ): Promise<Commands[K]['result']> {
   if (name === 'develop_preview' || name === 'recipe_thumbnail') {
-    return window.__TAURI__.core.invoke<DevelopedPreview | ArrayBuffer | number[]>(name, {...args[0], binary:true})
+    return window.__TAURI__.core.invoke<DevelopedPreview | ArrayBuffer | number[]>(name, {...args[0], binary:true, acceptsBitmap:name === 'develop_preview'})
       .then(decodePreview) as Promise<Commands[K]['result']>;
   }
   return window.__TAURI__.core.invoke(name, args[0]);
@@ -158,7 +158,9 @@ function decodePreview(value: DevelopedPreview | ArrayBuffer | number[]): Develo
   if (imageSize <= 0 || !metadataSize) throw new Error('Invalid preview size');
   const frame: DevelopedPreview = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, imageSize, metadataSize)));
   if (frame.image_bytes !== imageSize) throw new Error('Incomplete preview image');
-  frame.blob = new Blob([new Uint8Array(buffer, 0, imageSize)], {type:'image/png'});
+  const bytes = new Uint8Array(buffer, 0, imageSize);
+  const type = bytes[0] === 0x42 && bytes[1] === 0x4d ? 'image/bmp' : 'image/png';
+  frame.blob = new Blob([bytes], {type});
   return frame;
 }
 

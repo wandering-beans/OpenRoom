@@ -9,7 +9,9 @@
 #include <cstring>
 #include <cstdint>
 #include <array>
+#include <memory>
 #include <mutex>
+#include <new>
 #ifdef OPENROOM_PRECOMPILED_D3D
 #include "correct_color.h"
 #include "pack_preview.h"
@@ -34,6 +36,7 @@ struct ColorGPU {
     ComPtr<ID3D11Buffer> parameters;
     ComPtr<ID3D11ShaderResourceView> transferView;
     ImageBuffers preview, packed;
+    ImageBuffers draft, draftPacked;
     // Packed previews only read these input tiles. Keep one immutable frame per worker.
     std::array<ImageBuffers, 6> resident;
     uint64_t residentGeneration = 0;
@@ -130,7 +133,7 @@ struct ColorGPU {
         if (!initializeDevice()) return false;
         if (colorAttempted) return parameters != nullptr;
         D3D11_BUFFER_DESC desc = {};
-        desc.ByteWidth = 31 * 16;
+        desc.ByteWidth = 32 * 16;
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         HRESULT result = table(tables, tableBytes, transferView);
@@ -181,6 +184,8 @@ struct ColorGPU {
             releaseInput();
             preview = {};
             packed = {};
+            draft = {};
+            draftPacked = {};
             return false;
         }
         return true;
@@ -204,33 +209,41 @@ extern "C" bool openroom_d3d_color(
     const float* previewInput, unsigned char* rgba, unsigned* histogram, uint64_t inputGeneration) {
     const float* input = rgba ? previewInput : pixels;
     if (!input || !parameters || !tone || !curves || !transfer || !source
-        || parameterBytes != 31 * 16 || pixelBytes == 0 || pixelBytes % 16
-        || pixelBytes > 64000000ULL * 16 || toneBytes % 4 || curveBytes % 4
-        || toneBytes < 4 || toneBytes > 4097 * 4 || curveBytes < 4 * 4097 * 4
-        || curveBytes > 8 * 4097 * 4 || transferBytes != (4097 + 3 * 65537) * 4
+        || parameterBytes != 32 * 16 || pixelBytes == 0 || pixelBytes % 16
+        || pixelBytes > 120000000ULL * 16 || transferBytes != (4097 + 3 * 65537) * 4
         || sourceBytes == 0 || (rgba == nullptr) != (histogram == nullptr)) return false;
     UINT dimensions[4];
     std::memcpy(dimensions, parameters, sizeof(dimensions));
     if (dimensions[0] == 0 || dimensions[1] == 0
         || static_cast<unsigned long long>(dimensions[0]) * dimensions[1] != pixelBytes / 16
-        || ((dimensions[2] & 1) && toneBytes != 4097 * 4)
-        || ((dimensions[2] & 1024) && curveBytes != 8 * 4097 * 4)) return false;
+        || toneBytes != ((dimensions[2] & 1) ? 4097 * 4 : 4)
+        || curveBytes != ((dimensions[2] & 1024) ? 8 * 4097 * 4 : (dimensions[2] & 240) ? 4 * 4097 * 4 : 4)) return false;
     ColorGPU& gpu = sharedGPU();
     std::lock_guard<std::mutex> lock(gpu.mutex);
     auto& shader = rgba ? gpu.pack : gpu.shader;
     if (!gpu.initializeColor(transfer, transferBytes)
         || !gpu.ensureShader(rgba ? Kernel::Pack : Kernel::Color, source, sourceBytes, shader)) return false;
-    // A 50 MP RGBA32F upload and its packed result would reserve over 1 GB at once.
-    // Stream packed previews through display-sized buffers, including the staging copy.
+    // Stream both large float edits and packed previews through display-sized
+    // buffers. A 100 MP float input and readback would otherwise reserve 3.2 GB.
     constexpr UINT displayBytes = 32 * 1024 * 1024;
-    const UINT capacity = rgba ? std::min(static_cast<UINT>(pixelBytes), displayBytes) : static_cast<UINT>(pixelBytes);
+    const UINT capacity = rgba || pixelBytes > 128 * 1024 * 1024
+        ? std::min(static_cast<UINT>(pixelBytes), displayBytes) : static_cast<UINT>(pixelBytes);
+    // Never leave a partially corrected image for the CPU fallback after device loss.
+    std::unique_ptr<float[]> staged;
+    if (!rgba && pixelBytes > capacity) {
+        staged.reset(new (std::nothrow) float[pixelBytes / sizeof(float)]);
+        if (!staged) return false;
+    }
     ImageBuffers full;
     const bool fitsResident = pixelBytes <= gpu.resident.size() * size_t(displayBytes);
     if (!fitsResident) gpu.releaseInput();
-    bool retain = rgba && inputGeneration && fitsResident;
+    // A zoom draft uses the same shader as the full photo. Isolate its small
+    // buffers so that moving a slider keeps the sharp input and readback alive.
+    const bool draft = rgba && dimensions[0] <= 384 && dimensions[1] <= 384;
+    bool retain = rgba && !draft && inputGeneration && fitsResident;
     const bool reuse = retain && gpu.residentGeneration == inputGeneration;
-    ImageBuffers& scratch = capacity <= displayBytes ? gpu.preview : full;
-    ImageBuffers& packed = gpu.packed;
+    ImageBuffers& scratch = draft ? gpu.draft : (capacity <= displayBytes ? gpu.preview : full);
+    ImageBuffers& packed = draft ? gpu.draftPacked : gpu.packed;
     const UINT packedBytes = capacity / 4;
     constexpr UINT histogramBytes = 768 * sizeof(UINT);
     auto& resultBuffer = rgba ? packed : scratch;
@@ -238,8 +251,8 @@ extern "C" bool openroom_d3d_color(
     if ((rgba && !gpu.allocate(packed, packedBytes + histogramBytes, sizeof(UINT)))
         || (!rgba && !gpu.allocate(scratch, capacity, 4 * sizeof(float)))
         || !gpu.ensureReadback(resultBuffer)
-        || FAILED(gpu.table(tone, toneBytes, toneView))
-        || FAILED(gpu.table(curves, curveBytes, curveView))) {
+        || (toneBytes > 4 && FAILED(gpu.table(tone, toneBytes, toneView)))
+        || (curveBytes > 4 && FAILED(gpu.table(curves, curveBytes, curveView)))) {
         gpu.releaseInput();
         return false;
     }
@@ -261,9 +274,13 @@ extern "C" bool openroom_d3d_color(
         gpu.releaseInput();
         return false;
     }
-    ID3D11ShaderResourceView* views[] = {toneView.Get(), curveView.Get(), gpu.transferView.Get()};
+    // Inactive lookup tables can bind the existing read-only transfer buffer.
+    ID3D11ShaderResourceView* views[] = {
+        toneView ? toneView.Get() : gpu.transferView.Get(),
+        curveView ? curveView.Get() : gpu.transferView.Get(), gpu.transferView.Get()
+    };
     ID3D11Buffer* constants[] = {gpu.parameters.Get()};
-    UINT tileParameters[31 * 4];
+    UINT tileParameters[32 * 4];
     std::memcpy(tileParameters, parameters, sizeof(tileParameters));
     UINT totals[768] = {};
     const UINT zeros[768] = {};
@@ -299,11 +316,13 @@ extern "C" bool openroom_d3d_color(
             const auto* bins = reinterpret_cast<const UINT*>(data + image.bytes / 4);
             for (UINT i = 0; i < 768; ++i) totals[i] += bins[i];
         } else {
-            std::memcpy(pixels, mapped.pData, bytes);
+            float* destination = staged ? staged.get() : pixels;
+            std::memcpy(destination + offset / sizeof(float), mapped.pData, bytes);
         }
         gpu.context->Unmap(resultBuffer.readback.Get(), 0);
     }
     if (retain) gpu.residentGeneration = inputGeneration;
+    if (staged) std::memcpy(pixels, staged.get(), pixelBytes);
     if (rgba) std::memcpy(histogram, totals, histogramBytes);
     return true;
 }

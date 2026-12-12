@@ -1,0 +1,142 @@
+diff --git a/rtengine/rawimage.h b/rtengine/rawimage.h
+--- a/rtengine/rawimage.h
++++ b/rtengine/rawimage.h
+@@ -62,6 +62,9 @@
+     bool canSampleMosaic = false;
+     float asShotMul[4]{};
+     float asShotBlack[4]{};
++    // The auto preprocess multipliers depend only on the unmodified mosaic.
++    bool hasAutoMultipliers = false;
++    float autoPreMul[4]{}, autoScaleMul[4]{};
+     unsigned prefilters;               // original filters saved ( used for 4 color processing )
+     unsigned int getFrameCount() const { return is_raw; }
+ 
+diff --git a/rtengine/rawimagesource.h b/rtengine/rawimagesource.h
+--- a/rtengine/rawimagesource.h
++++ b/rtengine/rawimagesource.h
+@@ -147,7 +147,7 @@
+ 
+     void        processFlatField(const procparams::RAWParams &raw, RawImage *riFlatFile, array2D<float> &rawData, const float black[4]);
+     void        copyOriginalPixels(const procparams::RAWParams &raw, RawImage *ri, const RawImage *riDark, RawImage *riFlatFile, array2D<float> &rawData, float &reddeha, float &greendeha, float &bluedeha);
+-    void        scaleColors (int winx, int winy, int winw, int winh, const procparams::RAWParams &raw, array2D<float> &rawData); // raw for cblack
++    void        scaleColors (int winx, int winy, int winw, int winh, const procparams::RAWParams &raw, array2D<float> &rawData, bool fromMosaic = false);
+     void        WBauto(bool extra, double &tempref, double &greenref, array2D<float> &redloc, array2D<float> &greenloc, array2D<float> &blueloc, int bfw, int bfh, double &avg_rm, double &avg_gm, double &avg_bm, double &tempitc, double &greenitc, float &temp0, float &delta, int &bia,  int &dread, int &kcam, int &nocam, float &studgood, float &minchrom, int &kmin, float &minhist, float &maxhist, bool &twotimes, const procparams::WBParams & wbpar, int begx, int begy, int yEn, int xEn, int cx, int cy, const procparams::ColorManagementParams &cmp, const procparams::RAWParams &raw, const procparams::ToneCurveParams &hrp) override;
+     void        getAutoWBMultipliersitc(bool extra, double &tempref, double &greenref, double &tempitc, double &greenitc, float &temp0, float &delta, int &bia, int &dread, int &kcam, int &nocam, float &studgood, float &minchrom, int &kmin, float &minhist, float &maxhist, int begx, int begy, int yEn, int xEn, int cx, int cy, int bf_h, int bf_w, double &rm, double &gm, double &bm, const procparams::WBParams & wbpar, const procparams::ColorManagementParams &cmp, const procparams::RAWParams &raw, const procparams::ToneCurveParams &hrp) override;
+     void        getrgbloc(int begx, int begy, int yEn, int xEn, int cx, int cy, int bf_h, int bf_w, const procparams::WBParams & wbpar) override;
+diff --git a/rtengine/rawimagesource.cc b/rtengine/rawimagesource.cc
+--- a/rtengine/rawimagesource.cc
++++ b/rtengine/rawimagesource.cc
+@@ -1492,8 +1492,19 @@
+     {
+         // Recalculate the scaling coefficients, using auto WB if selected in the Preprocess WB param.
+         // Auto WB gives us better demosaicing and CA auto-correct performance for strange white balance settings (such as UniWB)
+-        float dummy_cblk[4] = { 0.f }; // Avoid overwriting c_black, see issue #5676
+-        ri->get_colorsCoeff(ref_pre_mul, scale_mul, dummy_cblk, raw.preprocessWB.mode == RAWParams::PreprocessWB::Mode::AUTO);
++        const bool automatic = raw.preprocessWB.mode == RAWParams::PreprocessWB::Mode::AUTO;
++        if (automatic && ri->hasAutoMultipliers) {
++            std::copy_n(ri->autoPreMul, 4, ref_pre_mul);
++            std::copy_n(ri->autoScaleMul, 4, scale_mul);
++        } else {
++            float dummy_cblk[4]{}; // Avoid overwriting c_black, see issue #5676
++            ri->get_colorsCoeff(ref_pre_mul, scale_mul, dummy_cblk, automatic);
++            if (automatic && ri->canSampleMosaic) {
++                std::copy_n(ref_pre_mul, 4, ri->autoPreMul);
++                std::copy_n(scale_mul, 4, ri->autoScaleMul);
++                ri->hasAutoMultipliers = true;
++            }
++        }
+ 
+         refwb_red = ri->get_pre_mul(0) / ref_pre_mul[0];
+         refwb_green = ri->get_pre_mul(1) / ref_pre_mul[1];
+@@ -1556,7 +1567,15 @@
+         printf("Flat Field Correction:%s\n", rif->get_filename().c_str());
+     }
+ 
+-    if (numFrames == 4) {
++    // In a single-frame preview with no black estimation or calibration frames,
++    // scale directly from the immutable mosaic. No copy or minimum scan is needed.
++    const bool direct = numFrames == 1 && ri->canSampleMosaic && !rid && !rif &&
++        !raw.bayersensor.Dehablack && !raw.xtranssensor.Dehablackx &&
++        !(raw.ff_FromMetaData && isGainMapSupported());
++    if (direct) {
++        if (!rawData) rawData(W, H);
++        reddeha = greendeha = bluedeha = 0.f;
++    } else if (numFrames == 4) {
+         int bufferNumber = 0;
+ 
+         for (unsigned int i = 0; i < 4; ++i) {
+@@ -1638,7 +1657,7 @@
+             scaleColors(0, 0, W, H, raw, *rawDataFrames[i]);
+         }
+     } else {
+-        scaleColors(0, 0, W, H, raw, rawData); //+ + raw parameters for black level(raw.blackxx)
++        scaleColors(0, 0, W, H, raw, rawData, direct);
+     }
+ 
+     // Correct vignetting of lens profile
+@@ -2805,7 +2824,7 @@
+ }
+ 
+ // Scale original pixels into the range 0 65535 using black offsets and multipliers
+-void RawImageSource::scaleColors(int winx, int winy, int winw, int winh, const RAWParams &raw, array2D<float> &rawData)
++void RawImageSource::scaleColors(int winx, int winy, int winw, int winh, const RAWParams &raw, array2D<float> &rawData, bool fromMosaic)
+ {
+     chmax[0] = chmax[1] = chmax[2] = chmax[3] = 0; //channel maxima
+     float black_lev[4] = {0.f};//black level
+@@ -2875,15 +2894,35 @@
+             #pragma omp for nowait
+ #endif
+ 
+-            for (int row = winy; row < winy + winh; row ++)
+-            {
+-                for (int col = winx; col < winx + winw; col++) {
+-                    const int c = FC(row, col);                        // three colors,  0=R, 1=G,  2=B
+-                    const int c4 = (c == 1 && !(row & 1)) ? 3 : c;    // four  colors,  0=R, 1=G1, 2=B, 3=G2
+-                    const float val = max(0.f, rawData[row][col] - cblacksom[c4]) * scale_mul[c4];
+-                    rawData[row][col] = val;
+-                    tmpchmax[c] = max(tmpchmax[c], val);
+-                }
++            for (int row = winy; row < winy + winh; ++row) {
++                // FC repeats every two columns. Keep separate maxima for the
++                // two lanes so the compiler can vectorize the row.
++                const float *input = fromMosaic ? ri->data[row] : rawData[row];
++                float *output = rawData[row];
++                const int c0 = FC(row, winx), c1 = FC(row, winx + 1);
++                const int i0 = c0 == 1 && !(row & 1) ? 3 : c0;
++                const int i1 = c1 == 1 && !(row & 1) ? 3 : c1;
++                const float black0 = cblacksom[i0], black1 = cblacksom[i1];
++                const float scale0 = scale_mul[i0], scale1 = scale_mul[i1];
++                const int end = winx + (winw & ~1);
++                float peak0 = 0.f, peak1 = 0.f;
++#ifdef _OPENMP
++                #pragma omp simd reduction(max:peak0,peak1)
++#endif
++                for (int col = winx; col < end; col += 2) {
++                    const float v0 = max(0.f, input[col] - black0) * scale0;
++                    const float v1 = max(0.f, input[col + 1] - black1) * scale1;
++                    output[col] = v0;
++                    output[col + 1] = v1;
++                    peak0 = max(peak0, v0);
++                    peak1 = max(peak1, v1);
++                }
++                if (winw & 1) {
++                    output[end] = max(0.f, input[end] - black0) * scale0;
++                    peak0 = max(peak0, output[end]);
++                }
++                tmpchmax[c0] = max(tmpchmax[c0], peak0);
++                tmpchmax[c1] = max(tmpchmax[c1], peak1);
+             }
+ 
+ #ifdef _OPENMP
+@@ -2934,9 +2973,10 @@
+ 
+             for (int row = winy; row < winy + winh; row ++)
+             {
++                const float *input = fromMosaic ? ri->data[row] : rawData[row];
+                 for (int col = winx; col < winx + winw; col++) {
+                     const int c = ri->XTRANSFC(row, col);
+-                    const float val = max(0.f, rawData[row][col] - cblacksom[c]) * scale_mul[c];
++                    const float val = max(0.f, input[col] - cblacksom[c]) * scale_mul[c];
+                     rawData[row][col] = val;
+                     tmpchmax[c] = max(tmpchmax[c], val);
+                 }

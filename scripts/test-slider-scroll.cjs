@@ -48,6 +48,10 @@ module.exports = async function testSliderScroll(page, url) {
   assert.equal(await scrollTop(), beforeFocus, 'focusing a partially visible slider must not reposition the panel');
   await page.mouse.move(partial.x - 80, partial.y + partial.height - 2);
   await page.mouse.up();
+  assert.equal(await slider.evaluate(node => document.activeElement === node), true, 'releasing outside the track must keep keyboard focus');
+  const afterDrag = Number(await slider.inputValue());
+  await page.keyboard.press('ArrowRight');
+  assert.ok(Number(await slider.inputValue()) > afterDrag, 'arrow keys must adjust the slider immediately after a drag');
   await page.mouse.move(partial.x + partial.width / 2, partial.y + partial.height - 2);
   await page.mouse.wheel(0, 80);
   await page.waitForFunction(before => document.querySelector('.develop-scroll').scrollTop > before, beforeFocus);

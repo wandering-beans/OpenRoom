@@ -112,6 +112,8 @@ fn frontend_benchmark_server() {
                     region: Option<[u32; 4]>,
                     #[serde(default)]
                     binary: bool,
+                    #[serde(default, rename = "acceptsBitmap")]
+                    accepts_bitmap: bool,
                 }
                 let input: Input = serde_json::from_slice(&body).unwrap();
                 let result = tauri::async_runtime::block_on(render_preview(
@@ -120,12 +122,12 @@ fn frontend_benchmark_server() {
                     id,
                     input.settings,
                     PreviewTarget::display(input.bound, input.region),
-                    input.binary,
+                    PreviewEncoding::display(input.binary, input.accepts_bitmap),
                 ));
                 match result {
                     Ok(mut frame) => {
-                        if frame.png.is_empty() {
-                            frame.png = std::fs::read(&frame.path).unwrap();
+                        if frame.encoded.is_empty() {
+                            frame.encoded = std::fs::read(&frame.path).unwrap();
                             frame.path.clear();
                         }
                         return match frame.response(input.binary).unwrap() {
