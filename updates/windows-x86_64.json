@@ -1,10 +1,10 @@
 {
-  "version": "0.7.32",
-  "notes": "切り抜き後にマスクや修復ブラシを開いたとき、元の構図に戻ったり、回転・反転した写真で補正位置がずれたりする不具合を修正しました。\n\nRAWの等倍表示では、画面に見える範囲を優先して描画します。スライダーを動かしている間はプレビューを再利用し、操作後に高画質表示へ切り替えます。\n\nアプリを開き直すと、前回表示していた写真と画面を復元します。星評価を変更して写真が絞り込み対象から外れたときは、隣の写真に移ります。モノクロから別のプリセットへの切り替えも修正しました。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
+  "version": "0.7.33",
+  "notes": "現像画面でスライダーを動かしたときや、RAW写真を拡大して表示位置を移動したときに、前回の描画結果を再利用して待ち時間を減らしました。読み込める写真の上限は1枚あたり1億2,000万画素、ファイルサイズは1 GiBです。\n\nホワイトバランスは、写真の中で本来グレーに見える部分をクリックして調整できます。左パネルには「読み込み」と「書き出し」を並べました。\n\n拡張子と実際の形式が異なるJPEG・HEICの一部で「プレビュー不可」と表示される問題を修正しました。WindowsとUbuntuでは、小さいJPEG・PNGからプレビューを作る際に元の画像サイズを保ちます。\n\nMCPから写真の絞り込みや比較、現像プリセットの適用などができます。原本をゴミ箱に移すとき、カタログを切り替えるとき、更新して再起動するときは、OpenRoomでその都度確認します。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.32/OpenRoom-0.7.32-windows-x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbXFpRVpJQ0p4K0krVlhRK3hRN0lCNWVjNjB5Q3kyOHVYYkg1R3dJazFDVSsvRjAwUDQ0dGVYYUY4clBTQzg4dWJuM25heThyVUVqYVdJc3VxWjVUTVFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjE4MzEzCWZpbGU6T3BlblJvb20tMC43LjMyLXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zMgpwWFkydlRJeGZjekhIUHJvOU12WU9sUEJSZXcxakt4Y2JWNHhzQ2hrQ0UwQVpOYnV5Y1NNVlRrVXluazdwckZQWmV4cmFVbDNFWWZKQnErRmZ3cWJDQT09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.33/OpenRoom-0.7.33-windows-x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbW0zdFNxd0tyMDhLUm4xdTJBaG1uRE56QmpmSXBUN3VRZ1FkTWJURU5XZG81TEFBeHh5WEdhVzQwVWhQVldsNWtldzBUSnhZR0tJUUhmMGJPZzhVNHdnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTE1MTQzCWZpbGU6T3BlblJvb20tMC43LjMzLXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zMwpYb1B4VGFQYXR2eWwyZFBkbXhlZVlPT2M3SHZPTnc2K1RBdkpsb2hXeEhTV0ZMY3YzQUJxNXVDbkJFOXJJbGJHSlR2a0ZZVW9oMHdBZjRIZzB3STJEZz09Cg=="
     }
   }
 }

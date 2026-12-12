@@ -1,11 +1,11 @@
 {
-  "version": "0.7.32",
-  "notes": "切り抜き後にマスクや修復ブラシを開いたとき、元の構図に戻ったり、回転・反転した写真で補正位置がずれたりする不具合を修正しました。\n\nRAWの等倍表示では、画面に見える範囲を優先して描画します。スライダーを動かしている間はプレビューを再利用し、操作後に高画質表示へ切り替えます。\n\nアプリを開き直すと、前回表示していた写真と画面を復元します。星評価を変更して写真が絞り込み対象から外れたときは、隣の写真に移ります。モノクロから別のプリセットへの切り替えも修正しました。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
+  "version": "0.7.33",
+  "notes": "現像画面でスライダーを動かしたときや、RAW写真を拡大して表示位置を移動したときに、前回の描画結果を再利用して待ち時間を減らしました。読み込める写真の上限は1枚あたり1億2,000万画素、ファイルサイズは1 GiBです。\n\nホワイトバランスは、写真の中で本来グレーに見える部分をクリックして調整できます。左パネルには「読み込み」と「書き出し」を並べました。\n\n拡張子と実際の形式が異なるJPEG・HEICの一部で「プレビュー不可」と表示される問題を修正しました。WindowsとUbuntuでは、小さいJPEG・PNGからプレビューを作る際に元の画像サイズを保ちます。\n\nMCPから写真の絞り込みや比較、現像プリセットの適用などができます。原本をゴミ箱に移すとき、カタログを切り替えるとき、更新して再起動するときは、OpenRoomでその都度確認します。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
   "minimum_macos": "26.0",
   "platforms": {
     "darwin-aarch64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.32/OpenRoom-0.7.32-macos-arm64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTako4RXNXcFFUNlppMFN6clR2ZTlpRUVXYlgyN0xnTU9nNXUyRmNZQlV2MEhVUXhmMHJJM1FxNXVMaXdFM2tJOG8zNzgvMDNOZzdyMlJZNkI4b3Q3NU5td1dLVm5FeVE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjE4MTA1CWZpbGU6T3BlblJvb20tMC43LjMyLW1hY29zLWFybTY0LmFwcC50YXIuZ3oJdmVyc2lvbjowLjcuMzIKRkxZTEVVa0JMSHd4dHFyQWRQT01SUzBHOHB3d0wxaStwanFhN3QzUHA5VFNEanJwei9kczRGK2hwdC8zeERHUUVzckhPZkd1L0kva0pBRGZscjk3QUE9PQo="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.33/OpenRoom-0.7.33-macos-arm64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTako4RXNXcFFUNlJ6cGlvOUNHdWtrNWxrekJOZmhLYXlhd0xpNWhLK1VqUnFOTU9QaHNMRUJPR2FoUXNQa2tUanZKRC9qa3lUNUZDZFlEREROVzNRMERHQk5yek91cGdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTE1NTc4CWZpbGU6T3BlblJvb20tMC43LjMzLW1hY29zLWFybTY0LmFwcC50YXIuZ3oJdmVyc2lvbjowLjcuMzMKa01RZTBFaEIxemxQaTRXNGFMTXRZakxOYWtaS3ZvTnFGSXZiQlMwZlU5UFhIb3JQNEtXYVVHR2cvOUxTZGN5dWM5VDEvVkVVM0RKa0lINFZ4RjF5Q1E9PQo="
     }
   }
 }
