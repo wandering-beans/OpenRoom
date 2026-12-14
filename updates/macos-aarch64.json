@@ -1,11 +1,11 @@
 {
-  "version": "0.7.33",
-  "notes": "現像画面でスライダーを動かしたときや、RAW写真を拡大して表示位置を移動したときに、前回の描画結果を再利用して待ち時間を減らしました。読み込める写真の上限は1枚あたり1億2,000万画素、ファイルサイズは1 GiBです。\n\nホワイトバランスは、写真の中で本来グレーに見える部分をクリックして調整できます。左パネルには「読み込み」と「書き出し」を並べました。\n\n拡張子と実際の形式が異なるJPEG・HEICの一部で「プレビュー不可」と表示される問題を修正しました。WindowsとUbuntuでは、小さいJPEG・PNGからプレビューを作る際に元の画像サイズを保ちます。\n\nMCPから写真の絞り込みや比較、現像プリセットの適用などができます。原本をゴミ箱に移すとき、カタログを切り替えるとき、更新して再起動するときは、OpenRoomでその都度確認します。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
+  "version": "0.7.34",
+  "notes": "現像画面のスライダーを細くし、目盛りとグラデーションを付けました。三角形のつまみの先端が現在の値を示します。RAW写真を全体表示したときに、高画質のプレビューに切り替わると写真の位置がわずかにずれる問題も修正しました。\n\n左パネルでは、ナビゲーターとフォルダーの高さをライブラリと現像画面で別々に保存できます。境界線をダブルクリックすると、高さが自動調整に戻ります。現像画面でフォルダーを検索するときは、虫眼鏡をクリックしてください。\n\n写真の原本を一時的に開けないときは、ほかの写真の一覧画像を先に更新してから再試行します。それでも開けない場合は、写真の名前と対処方法を表示します。同じ編集に対する警告が写真を切り替えるたびに出る問題も修正しました。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
   "minimum_macos": "26.0",
   "platforms": {
     "darwin-aarch64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.33/OpenRoom-0.7.33-macos-arm64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTako4RXNXcFFUNlJ6cGlvOUNHdWtrNWxrekJOZmhLYXlhd0xpNWhLK1VqUnFOTU9QaHNMRUJPR2FoUXNQa2tUanZKRC9qa3lUNUZDZFlEREROVzNRMERHQk5yek91cGdvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTE1NTc4CWZpbGU6T3BlblJvb20tMC43LjMzLW1hY29zLWFybTY0LmFwcC50YXIuZ3oJdmVyc2lvbjowLjcuMzMKa01RZTBFaEIxemxQaTRXNGFMTXRZakxOYWtaS3ZvTnFGSXZiQlMwZlU5UFhIb3JQNEtXYVVHR2cvOUxTZGN5dWM5VDEvVkVVM0RKa0lINFZ4RjF5Q1E9PQo="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.34/OpenRoom-0.7.34-macos-arm64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTako4RXNXcFFUNlZrSldINmpGU08xV3A1akFObWVTN0c3SGFlOHBOTnE3WDJZdnRMU2dhWjlxakl5SHo0MXNWRnN4Qk1wejZVUWJ2UXhKVCtwVngyOHVuYUVzQWloZmdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MjYxNTY4CWZpbGU6T3BlblJvb20tMC43LjM0LW1hY29zLWFybTY0LmFwcC50YXIuZ3oJdmVyc2lvbjowLjcuMzQKNm5uRWkxQnVIdGRubTNVNzY2Rk9ZMGMrTWVUS3orOExqMlFqbWorL0F6d3ZUNzk2dnV2eEZGcE93M2V5R2hwVVNhR2hqcWtLUC9PQWQyalp3dGRJQUE9PQo="
     }
   }
 }
