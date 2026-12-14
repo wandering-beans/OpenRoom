@@ -249,15 +249,23 @@ module.exports = async function testInteractivePreview(page) {
     assert.deepEqual(region, expected, '100% RAW uses the oriented crop rounded from the far edges');
   }
   // A larger Fit should prepare its projection without waiting for an edit.
-  await page.setViewportSize({width: 2048, height: 1120});
+  await page.setViewportSize({width: 2048, height: 1012});
   await page.goto(new URL('/', page.url()).href);
-  await page.evaluate(() => { window.rawFixture = true; });
+  await page.evaluate(() => {
+    window.rawFixture = true;
+    window.holdFitUpgrade = new Promise(resolve => { window.releaseFitUpgrade = resolve; });
+  });
   await page.click('#module-develop');
+  await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('develop-1-0-1600'));
+  const firstFit = await page.locator('#full-image').boundingBox();
+  await page.evaluate(() => window.releaseFitUpgrade());
   await page.waitForFunction(() => calls.some(c => c.command === 'warm_develop_preview'));
   const sizes = await page.evaluate(() => calls.filter(c => c.command === 'develop_preview').map(c => c.args.bound));
   assert.equal(sizes[0], 1600);
   assert.equal(sizes.length, 2);
   assert.ok(sizes[1] > 1600 && sizes[1] <= 2048 && sizes[1] % 128 === 0);
   assert.ok((await page.locator('#full-image').getAttribute('src')).endsWith('-' + sizes[1]));
+  assert.deepEqual(await page.locator('#full-image').boundingBox(), firstFit,
+    'rounding the upgraded RAW preview must not shift or resize the fitted photo');
   console.log('Interactive preview: lightweight drag, final quality, stable zoom, and superseded render checks passed.');
 };

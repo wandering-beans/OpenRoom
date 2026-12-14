@@ -335,13 +335,13 @@ const develop = createDevelop({
     sourcePixels = result.base.source_width * result.base.source_height;
     visibleDevelopSource.clear();
     visibleDevelopSource = candidate;
-    // Changing preview resolution must not shrink a photo viewed at 100% while dragging.
-    const displayScale = interactive && currentPreview
+    // Fit and zoom share the exact RAW crop. Rounded preview pixels would shift the frame on upgrade.
+    const displayScale = !nativeCrop && interactive && currentPreview
       ? Math.max(currentPreview.render_width, currentPreview.render_height) / Math.max(result.info.width, result.info.height) : 1;
-    const sameAspect = interactive && currentPreview && Math.abs(result.info.height - result.info.width * currentPreview.render_height / currentPreview.render_width) <= 1;
+    const sameAspect = !nativeCrop && interactive && currentPreview && Math.abs(result.info.height - result.info.width * currentPreview.render_height / currentPreview.render_width) <= 1;
     currentPreview = { path: result.path, inline_image: src, width: result.info.width, height: result.info.height,
-      render_width: Math.round(result.info.width * displayScale),
-      render_height: sameAspect ? currentPreview!.render_height : Math.round(result.info.height * displayScale), bound: 1600 };
+      render_width: nativeCrop?.[2] ?? Math.round(result.info.width * displayScale),
+      render_height: nativeCrop?.[3] ?? (sameAspect ? currentPreview!.render_height : Math.round(result.info.height * displayScale)), bound: 1600 };
     const image = $('full-image');
     image.alt = items[selected]?.name || t("現像プレビュー");
     $('view-message').hidden = true;
@@ -1544,8 +1544,8 @@ function setPreviewImage(preview: Preview, libraryKey: string | null = null) {
   // With unchanged geometry a slider step only has to replace the pixels.
   // Keep the current scroll position, including any pan during decoding.
   const sameBox = develop.active && nativeCrop && !image.hidden && !pendingPhotoAnchor && !zoomAnchor
-    && Number(image.getAttribute('width')) === (zoom ? nativeCrop[2] : preview.render_width)
-    && Number(image.getAttribute('height')) === (zoom ? nativeCrop[3] : preview.render_height);
+    && Number(image.getAttribute('width')) === preview.render_width
+    && Number(image.getAttribute('height')) === preview.render_height;
   const anchor = sameBox ? null : pendingPhotoAnchor || capturePhotoAnchor(zoomAnchor);
   if (!sameBox) {
     pendingPhotoAnchor = null;
@@ -1621,10 +1621,6 @@ function applyZoom() {
   }
   zoomAnchor = null;
   const image = $('full-image');
-  if (develop.active && nativeCrop && currentPreview) {
-    image.width = zoom ? nativeCrop[2] : currentPreview.render_width;
-    image.height = zoom ? nativeCrop[3] : currentPreview.render_height;
-  }
   image.classList.toggle('can-pan', Boolean(zoom) && viewMode === 'loupe');
   const {width, height} = loupeViewport();
   // Leave room to center any photo point even when the stored preview is narrower than the viewport.
