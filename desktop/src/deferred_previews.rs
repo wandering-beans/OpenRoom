@@ -7,12 +7,18 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tauri::{Emitter, State};
 
+#[derive(Default)]
+struct Worker {
+    running: bool,
+    warned: Option<(i64, i64)>,
+}
+
 pub struct Updates {
     pub active: AtomicI64,
     pub editor: AtomicI64,
     pub generation: AtomicUsize,
     last_input: Mutex<Instant>,
-    running: Mutex<bool>,
+    worker: Mutex<Worker>,
     selection: AtomicUsize,
     foreground: AtomicUsize,
 }
@@ -23,7 +29,7 @@ impl Default for Updates {
             editor: AtomicI64::new(0),
             generation: AtomicUsize::new(0),
             last_input: Mutex::new(Instant::now()),
-            running: Mutex::new(false),
+            worker: Mutex::default(),
             selection: AtomicUsize::new(0),
             foreground: AtomicUsize::new(0),
         }
@@ -73,18 +79,18 @@ pub async fn set_preview_photo(
     work(move || {
         let catalog = Catalog::open(&state.db)?;
         catalog.detail(id)?;
-        let mut running = state.library.updates.running.lock().unwrap();
+        let mut worker = state.library.updates.worker.lock().unwrap();
         if selection != state.library.updates.selection.load(Ordering::SeqCst) { return Ok(()); }
         if state.library.updates.active.swap(id, Ordering::SeqCst) == id { return Ok(()); }
         state.library.updates.interrupt();
         catalog.release_preview_updates(id)?;
-        if *running || catalog.pending_preview_updates()?.is_empty() { return Ok(()); }
-        *running = true;
-        drop(running);
+        if worker.running || catalog.pending_preview_updates()?.is_empty() { return Ok(()); }
+        worker.running = true;
+        drop(worker);
         std::thread::spawn(move || {
             let result = drain(&state, |id| { let _ = app.emit("library-preview-updated", id); });
             if let Err(error) = result {
-                let _ = app.emit("library-preview-failed", format!("一覧画像を更新できませんでした。設定は保存済みです。次の写真切り替えで再試行します。{error}"));
+                let _ = app.emit("library-preview-failed", format!("設定は保存済みです。一覧画像の更新を保留しました。\n{error}"));
             }
         });
         Ok(())
@@ -95,7 +101,7 @@ pub(crate) fn drain(state: &AppState, updated: impl Fn(i64)) -> anyhow::Result<(
         Ok(None) => Ok(()),
         Ok(Some(error)) => Err(error),
         Err(error) => {
-            *state.library.updates.running.lock().unwrap() = false;
+            state.library.updates.worker.lock().unwrap().running = false;
             Err(error)
         }
     }
@@ -104,22 +110,46 @@ pub(crate) fn drain(state: &AppState, updated: impl Fn(i64)) -> anyhow::Result<(
 fn drain_pending(state: &AppState, updated: impl Fn(i64)) -> anyhow::Result<Option<anyhow::Error>> {
     let mut after = 0;
     let mut failure = None;
+    let mut deferred = None;
+    let mut retried = false;
     let mut selection = state.library.updates.active.load(Ordering::SeqCst);
     let catalog = Catalog::open(&state.db)?;
     loop {
-        let mut running = state.library.updates.running.lock().unwrap();
+        let mut worker = state.library.updates.worker.lock().unwrap();
         let active = state.library.updates.active.load(Ordering::SeqCst);
         if selection != active {
             selection = active;
             after = 0;
             failure = None;
+            deferred = None;
+            retried = false;
         }
         let jobs = catalog.pending_preview_updates_after(after)?;
         if jobs.is_empty() {
-            *running = false;
+            if failure.is_none() && deferred != worker.warned {
+                // Give temporary locks one retry, after processing all other photos.
+                if deferred.is_some() && !retried {
+                    drop(worker);
+                    retried = true;
+                    after = 0;
+                    deferred = None;
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+                if let Some((id, revision)) = deferred
+                    && catalog.preview_update(id)? == Some((revision, true))
+                {
+                    let name = catalog.detail(id)?.item.name;
+                    failure = Some(anyhow::anyhow!(
+                        "原本を開けません。保存場所とアクセス権を確認し、ライブラリで「再読み込み」を押してください：{name}"
+                    ));
+                }
+                worker.warned = deferred;
+            }
+            worker.running = false;
             return Ok(failure);
         }
-        drop(running);
+        drop(worker);
         for (id, revision) in jobs {
             while state.library.updates.busy() {
                 std::thread::sleep(Duration::from_millis(100));
@@ -139,20 +169,30 @@ fn drain_pending(state: &AppState, updated: impl Fn(i64)) -> anyhow::Result<Opti
             }
             let result = result.and_then(|_| {
                 let current_stamp = catalog.preview_stamp(id)?;
-                anyhow::ensure!(
-                    catalog.library_preview(id)?.is_some_and(|record|
-                        record.stamp == current_stamp && record.data.is_some()),
-                    "原本が利用できないため一覧画像の更新を保留しました。"
-                );
-                Ok(())
+                Ok(catalog.library_preview(id)?.is_some_and(|record| {
+                    record.stamp == current_stamp && record.data.is_some()
+                }))
             });
-            if let Err(error) = result {
-                failure = Some(error);
-                after = id;
+            if matches!(result, Ok(true)) {
+                if catalog.complete_preview_update(id, revision)? {
+                    updated(id);
+                }
                 continue;
             }
-            catalog.complete_preview_update(id, revision)?;
-            updated(id);
+            if cancelled() || catalog.preview_update(id)? != Some((revision, true)) {
+                continue;
+            }
+            after = id;
+            // A stale cache alone does not mean the original is inaccessible.
+            if (!retried && matches!(result, Ok(false)))
+                || catalog.source_path(id).is_err_and(|error| error.is::<std::io::Error>())
+            {
+                deferred.get_or_insert((id, revision));
+            } else {
+                failure = Some(result.err().unwrap_or_else(|| {
+                    anyhow::anyhow!("一覧画像が最新の編集内容と一致しません。")
+                }));
+            }
         }
     }
 }

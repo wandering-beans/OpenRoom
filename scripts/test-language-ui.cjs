@@ -83,6 +83,10 @@ module.exports = async function testLanguage(page, url) {
   assert.equal(await page.locator('#module-library').textContent(), 'Library');
   assert.equal(await page.locator('#module-develop').textContent(), 'Develop');
   assert.equal(await page.locator('#all > span').first().textContent(), 'All Photos');
+  await page.evaluate(() => window.listeners['library-preview-failed']({
+    payload: '設定は保存済みです。一覧画像の更新を保留しました。\n原本を開けません。保存場所とアクセス権を確認し、ライブラリで「再読み込み」を押してください：夜景.jpg',
+  }));
+  assert.match(await page.textContent('#error [role="alert"]'), /^Your settings are saved\..*\nCannot open the original\..*夜景\.jpg$/);
   await page.click('#module-develop');
   await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-'));
   assert.equal(await page.locator('#develop-exposure-value').getAttribute('aria-label'), 'Exposure value');

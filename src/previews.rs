@@ -78,14 +78,18 @@ impl Catalog {
         self.pending_preview_updates_after(0)
     }
     pub fn pending_preview_updates_after(&self, after: i64) -> Result<Vec<(i64, i64)>> {
-        Ok(self.conn.prepare("SELECT item_id,revision FROM develop_preview_updates WHERE ready=1 AND item_id>? ORDER BY item_id LIMIT 32")?.query_map([after], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+        // A rescan or relink makes a missing photo eligible again without losing its edit.
+        Ok(self.conn.prepare(
+            "SELECT u.item_id,u.revision FROM develop_preview_updates u
+             JOIN items i ON i.id=u.item_id
+             WHERE u.ready=1 AND u.item_id>? AND i.missing=0 ORDER BY u.item_id LIMIT 32",
+        )?.query_map([after], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     }
-    pub fn complete_preview_update(&self, id: i64, revision: i64) -> Result<()> {
-        self.conn.execute(
+    pub fn complete_preview_update(&self, id: i64, revision: i64) -> Result<bool> {
+        Ok(self.conn.execute(
             "DELETE FROM develop_preview_updates WHERE item_id=? AND revision=? AND ready=1",
             params![id, revision],
-        )?;
-        Ok(())
+        )? != 0)
     }
     pub fn refresh_preview_source(&self, id: i64) -> Result<bool> {
         Ok(self.current_source(id)?.2)
@@ -546,15 +550,22 @@ mod tests {
         assert!(catalog.pending_preview_updates().unwrap().is_empty());
         catalog.release_preview_updates(id + 1).unwrap();
         assert_eq!(catalog.pending_preview_updates().unwrap(), vec![(id, 2)]);
-        catalog.complete_preview_update(id, 1).unwrap();
+        std::fs::rename(photos.join("a.jpg"), dir.path().join("away.jpg")).unwrap();
+        catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        assert!(catalog.pending_preview_updates().unwrap().is_empty(), "skip missing originals until rescan");
+        assert_eq!(catalog.preview_update(id).unwrap(), Some((2, true)));
+        std::fs::rename(dir.path().join("away.jpg"), photos.join("a.jpg")).unwrap();
+        catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(catalog.pending_preview_updates().unwrap(), vec![(id, 2)]);
+        assert!(!catalog.complete_preview_update(id, 1).unwrap());
         assert_eq!(catalog.preview_update(id).unwrap(), Some((2, true)));
         catalog.save_develop_recipe(id, settings, 2).unwrap();
-        catalog.complete_preview_update(id, 2).unwrap();
+        assert!(!catalog.complete_preview_update(id, 2).unwrap());
         drop(catalog);
         let reopened = Catalog::open(path).unwrap();
         assert_eq!(reopened.preview_update(id).unwrap(), Some((3, false)));
         reopened.release_preview_updates(id + 1).unwrap();
-        reopened.complete_preview_update(id, 3).unwrap();
+        assert!(reopened.complete_preview_update(id, 3).unwrap());
         assert!(reopened.preview_update(id).unwrap().is_none());
     }
 

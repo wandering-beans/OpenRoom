@@ -14,23 +14,26 @@ export function initSidebar(resized: () => void) {
     panel.open = read(id) !== 'false';
     panel.addEventListener('toggle', () => { write(id, panel.open); resized(); });
   }
-  for (const [handleId, targetId, dimension, minimum, limit] of [
+  const switchHeights: ((develop: boolean) => void)[] = [];
+  for (const [handleId, targetId, dimension, defaultMin, limit] of [
     ['sidebar-resize', 'sidebar', 'width', 190, () => Math.min(420, innerWidth * .35)],
     ['navigator-resize', 'navigator-preview', 'height', 80, () => innerHeight * .5],
     ['folder-resize', 'folder-content', 'height', 100, () => innerHeight * .6],
   ] as [string, string, 'width' | 'height', number, () => number][]) {
     const handle = $(handleId), target = $(targetId);
     const horizontal = dimension === 'width';
-    let preferred = Number(read(handleId)) || null;
+    let key = handleId, minimum = defaultMin;
+    let preferred = Number(read(key)) || null;
     let drag: { coordinate: number; size: number } | null = null;
-    function apply(value: number) {
+    function apply(value: number | null) {
       const maximum = Math.max(minimum, limit());
-      const size = Math.max(minimum, Math.min(maximum, value));
-      target.style[dimension] = `${size}px`;
+      const property = horizontal ? 'width' : '--panel-height';
+      const size = value === null ? null : Math.max(minimum, Math.min(maximum, value));
+      if (size === null) target.style.removeProperty(property);
+      else target.style.setProperty(property, `${size}px`);
       handle.setAttribute('aria-valuemin', String(minimum));
       handle.setAttribute('aria-valuemax', String(Math.round(maximum)));
-      handle.setAttribute('aria-valuenow', String(Math.round(size)));
-      resized();
+      if (size !== null || horizontal) handle.setAttribute('aria-valuenow', String(Math.round(size ?? target.offsetWidth)));
     }
     handle.onpointerdown = event => {
       if (event.button !== 0) return;
@@ -43,15 +46,41 @@ export function initSidebar(resized: () => void) {
       if (!drag) return;
       preferred = drag.size + (horizontal ? event.clientX : event.clientY) - drag.coordinate;
       apply(preferred);
+      resized();
     };
     handle.onpointerup = handle.onpointercancel = event => {
       if (!drag) return;
       drag = null;
       if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+      if (preferred === null) return;
       preferred = target.getBoundingClientRect()[dimension];
-      write(handleId, preferred);
+      write(key, preferred);
     };
+    function resetHeight() {
+      preferred = null;
+      write(key, '');
+      apply(null);
+      resized();
+    }
+    if (!horizontal) {
+      // A fixed Library height must not override automatic sizing in Develop.
+      switchHeights.push(develop => {
+        key = develop ? `develop.${handleId}` : handleId;
+        minimum = develop && targetId === 'folder-content' ? 30 : defaultMin;
+        preferred = Number(read(key)) || null;
+        apply(preferred);
+      });
+      handle.ondblclick = resetHeight;
+      new ResizeObserver(() => {
+        if (target.offsetHeight) handle.setAttribute('aria-valuenow', String(target.offsetHeight));
+      }).observe(target);
+    }
     handle.onkeydown = event => {
+      if (!horizontal && event.key === 'Enter') {
+        event.preventDefault(); event.stopPropagation();
+        resetHeight();
+        return;
+      }
       const decrease = horizontal ? 'ArrowLeft' : 'ArrowUp';
       const increase = horizontal ? 'ArrowRight' : 'ArrowDown';
       if (![decrease, increase, 'Home', 'End'].includes(event.key)) return;
@@ -59,14 +88,11 @@ export function initSidebar(resized: () => void) {
       preferred = event.key === 'Home' ? minimum : event.key === 'End' ? limit()
         : target.getBoundingClientRect()[dimension] + (event.key === increase ? 10 : -10);
       apply(preferred);
-      write(handleId, target.getBoundingClientRect()[dimension]);
+      write(key, target.getBoundingClientRect()[dimension]);
+      resized();
     };
-    if (preferred) apply(preferred);
-    else {
-      handle.setAttribute('aria-valuemin', String(minimum));
-      handle.setAttribute('aria-valuemax', String(Math.round(Math.max(minimum, limit()))));
-      handle.setAttribute('aria-valuenow', String(Math.round(target.getBoundingClientRect()[dimension])));
-    }
-    window.addEventListener('resize', () => { if (preferred) apply(preferred); });
+    apply(preferred);
+    window.addEventListener('resize', () => { if (preferred) { apply(preferred); resized(); } });
   }
+  return (develop: boolean) => { for (const restore of switchHeights) restore(develop); };
 }

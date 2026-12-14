@@ -22,6 +22,7 @@ module.exports = async function testAiDenoise(page, url) {
   });
   await page.click('#module-develop');
   if (!await page.locator('#sidebar').isVisible()) await page.click('#toggle-sidebar');
+  await page.click('#film-looks > summary');
   await page.locator('[data-film-look="tri-x-400-v3"]').click();
   const grain = page.locator('#develop-film_grain-value');
   await grain.fill('65');

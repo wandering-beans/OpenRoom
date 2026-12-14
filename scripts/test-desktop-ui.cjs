@@ -989,6 +989,7 @@ async function run() {
       await curve.click({ position: { x: 64, y: 96 } });
       await page.waitForFunction(() => document.querySelectorAll('#curve-handles circle').length === 3);
       const userCurve = await page.locator('#develop-curve-line').getAttribute('points');
+      await page.click('#film-looks > summary');
       const buttons = page.locator('#film-looks button');
       assert.equal(await buttons.count(), 8);
       const grain = page.locator('#develop-film_grain-value');
@@ -1930,6 +1931,7 @@ async function run() {
     const history = await page.evaluate(() => __TAURI__.core.invoke('develop_history', {id:1,before:null}));
     const previous = history[1];
     assert.equal(await page.evaluate(async historyId => (await __TAURI__.core.invoke('history_settings', {id:1,historyId})).exposure, previous.id), 3.25);
+    await page.click('#develop-history-panel > summary');
     await page.locator('#develop-history-list button').nth(1).click();
     await page.waitForFunction(() => document.querySelector('#develop-exposure-value').value === '3.25' && document.querySelector('#develop-save').disabled);
     await page.click('#module-library'); await page.click('#module-develop');
@@ -2194,6 +2196,7 @@ async function run() {
     await page.click('#presets-panel .recipe-commands button:first-child');
     await page.fill('#recipe-name','空のプリセット'); await page.click('#preset-save');
     await page.locator('#user-presets button').filter({hasText:'空のプリセット'}).waitFor();
+    await page.click('#snapshots-panel > summary');
     await page.click('#snapshots-panel .recipe-commands button:first-child');
     await page.fill('#snapshot-name','空の仕上げ'); await page.click('#snapshot-save');
     await page.locator('#snapshot-list button').filter({hasText:'空の仕上げ'}).click();

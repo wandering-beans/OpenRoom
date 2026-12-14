@@ -1494,7 +1494,9 @@ mod tests {
         writer.save_develop_recipe(other, "{\"version\":1,\"exposure\":2}", 0).unwrap();
         catalog.release_preview_updates(0).unwrap();
         updated.lock().unwrap().clear();
-        assert!(crate::deferred_previews::drain(&state, |id| updated.lock().unwrap().push(id)).is_err());
+        let warning = crate::deferred_previews::drain(&state, |id| updated.lock().unwrap().push(id)).unwrap_err();
+        assert!(warning.to_string().contains("photo.png"));
+        crate::deferred_previews::drain(&state, |_| panic!("original is still offline")).unwrap();
         assert_eq!(*updated.lock().unwrap(), vec![other]);
         assert!(catalog.preview_update(other).unwrap().is_none());
         assert_eq!(catalog.preview_update(id).unwrap(), Some((2, true)));
@@ -1510,6 +1512,46 @@ mod tests {
         std::fs::rename(moved, source).unwrap();
         crate::deferred_previews::drain(&state, |_| {}).unwrap();
         assert!(catalog.preview_update(id).unwrap().is_none());
+        assert_eq!(catalog.library_preview(id).unwrap().unwrap().stamp, catalog.preview_stamp(id).unwrap());
+    }
+
+    #[test]
+    fn deferred_preview_recovers_when_local_file_returns_during_the_batch() {
+        let (_directory, state, id) = fixture();
+        let mut catalog = Catalog::open(&state.db).unwrap();
+        let source = catalog.source_path(id).unwrap();
+        let moved = source.with_extension("offline");
+        std::fs::copy(&source, source.with_file_name("second.png")).unwrap();
+        catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        let other = catalog.preview_items(None, id).unwrap()[0];
+        state.library.generate(&state, id, &|| false, true).unwrap();
+        for photo in [id, other] {
+            catalog.save_develop_recipe(photo, r#"{"version":1,"exposure":1}"#, 0).unwrap();
+        }
+        catalog.release_preview_updates(0).unwrap();
+        std::fs::rename(&source, &moved).unwrap();
+        let updated = std::cell::RefCell::new(Vec::new());
+        crate::deferred_previews::drain(&state, |photo| {
+            updated.borrow_mut().push(photo);
+            if photo == other {
+                std::fs::rename(&moved, &source).unwrap();
+            }
+        }).unwrap();
+        assert_eq!(updated.into_inner(), [other, id]);
+        assert!(catalog.pending_preview_updates().unwrap().is_empty());
+        assert_eq!(catalog.library_preview(id).unwrap().unwrap().stamp, catalog.preview_stamp(id).unwrap());
+    }
+
+    #[test]
+    fn deferred_preview_does_not_treat_decode_errors_as_missing_originals() {
+        let (_directory, state, id) = fixture();
+        let mut catalog = Catalog::open(&state.db).unwrap();
+        std::fs::write(catalog.source_path(id).unwrap(), b"invalid png").unwrap();
+        catalog.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0).unwrap();
+        catalog.release_preview_updates(0).unwrap();
+        let failure = crate::deferred_previews::drain(&state, |_| panic!("invalid image")).unwrap_err();
+        assert!(!failure.to_string().contains("保存場所とアクセス権"));
+        assert_eq!(catalog.preview_update(id).unwrap(), Some((1, true)));
     }
 
     fn preview_bytes(preview: &DevelopedPreview) -> Vec<u8> {

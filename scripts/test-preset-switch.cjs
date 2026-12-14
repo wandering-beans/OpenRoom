@@ -52,6 +52,7 @@ module.exports = async function testPresetSwitch(page, url) {
   await preset('鮮やか').click();
   assert.deepEqual(await settings(), vivid, 'Leaving a calibrated negative must restore positive colors after reopen');
 
+  await page.click('#film-looks > summary');
   await page.click('[data-film-look="tri-x-400-v3"]');
   assert.equal((await settings()).film_look, 'tri-x-400-v3');
   await preset('鮮やか').click();

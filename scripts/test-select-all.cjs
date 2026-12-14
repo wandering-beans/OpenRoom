@@ -71,6 +71,7 @@ module.exports = async function testSelectAll(page, url) {
   await page.waitForFunction(() => document.querySelector('#selection-count').textContent.includes('800枚選択'));
   assert.equal(await page.locator('#roots .folder-row.active').count(), 1, 'Develop selects photos even when a folder was the last library target');
 
+  await page.click('#toggle-folder-search');
   await page.fill('#folder-search', '選定');
   const childFolder = '[data-folder="20261019撮影/選定"] > .folder-label';
   assert.equal(await page.locator(childFolder).isVisible(), true);
@@ -80,7 +81,10 @@ module.exports = async function testSelectAll(page, url) {
   await page.keyboard.press('Escape');
   await choose(childFolder, '400');
   await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-1-'));
-  await page.fill('#folder-search', '');
+  await page.locator('#folder-search').press('Escape');
+  assert.equal(await page.isVisible('#folder-search'), false);
+  assert.equal(await page.inputValue('#folder-search'), '');
+  await page.locator(otherFolder).waitFor();
   await page.evaluate(() => { window.failDevelopSave = true; });
   await page.fill('#develop-exposure-value', '0.5');
   await page.click(otherFolder);

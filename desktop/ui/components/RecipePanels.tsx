@@ -14,7 +14,7 @@ function RecipePanel({kind}: {kind: 'preset' | 'snapshot'}) {
     input.focus();
     input.select();
   }, [editor, preset]);
-  return <details className="panel recipe-panel" id={preset ? 'presets-panel' : 'snapshots-panel'} open>
+  return <details className="panel recipe-panel" id={preset ? 'presets-panel' : 'snapshots-panel'} open={preset}>
     <summary>{label}</summary>
     <div className="recipe-commands">
       <button aria-label={t('{0}を作成', label)} aria-expanded={editor === 'new'} onClick={() => setEditor(editor === 'new' ? null : 'new')}>＋</button>
@@ -40,7 +40,8 @@ function RecipePanel({kind}: {kind: 'preset' | 'snapshot'}) {
 
 export function RecipePanels() {
   return <>
-    {createPortal(<><RecipePanel kind="preset" /><RecipePanel kind="snapshot" /></>, $('develop-left-panels'))}
+    {createPortal(<RecipePanel kind="preset" />, $('develop-left-panels'))}
+    {createPortal(<RecipePanel kind="snapshot" />, $('develop-snapshots'))}
     {createPortal(<><label><input id="auto-sync" type="checkbox" />{t('自動同期')}</label>
       <button id="sync-open" aria-haspopup="dialog">{t('同期')}</button>
       <small id="sync-hint">{t('複数選択で有効')}</small>

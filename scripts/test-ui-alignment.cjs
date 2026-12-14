@@ -60,8 +60,30 @@ module.exports = async function testUiAlignment(page) {
   const strip = await page.locator('#filmstrip').boundingBox();
   assert.ok(selectedTile && selectedTile.x >= strip.x && selectedTile.x + selectedTile.width <= strip.x + strip.width,
     'Opening the filmstrip after navigating must reveal the current photo');
+  const height = async selector => (await page.locator(selector).boundingBox()).height;
+  const folderGrip = page.locator('#folder-resize');
+  const foldersAfterCatalog = page.locator('#navigator-panel + .sidebar-scroll > .catalog-panel:first-child + #folder-panel');
+  assert.ok(await foldersAfterCatalog.isVisible());
+  await folderGrip.press('End');
+  const libraryHeight = await height('#folder-content');
   await page.click('#module-develop');
   await page.locator('#develop-controls:not([disabled])').waitFor();
+  assert.ok(await foldersAfterCatalog.isVisible());
+  assert.equal(await page.isVisible('#folder-search'), false);
+  assert.deepEqual(await page.locator('#develop-left-controls details.panel, #develop-history-panel')
+    .evaluateAll(panels => panels.map(panel => [panel.id, panel.open])), [
+    ['presets-panel', true], ['film-looks', false], ['snapshots-panel', false], ['develop-history-panel', false],
+  ]);
+  const compact = await height('#folder-content');
+  assert.ok(compact < libraryHeight && Math.abs(compact - await height('#roots')) < 10,
+    'Develop should size the folder panel to its rows independently of Library');
+  await folderGrip.press('ArrowDown');
+  assert.equal(await height('#folder-content'), compact + 10);
+  await folderGrip.press('Enter');
+  assert.equal(await height('#folder-content'), compact);
+  await page.locator('#navigator-image:visible').waitFor();
+  assert.ok(Math.abs(await height('#navigator-preview') - await height('#navigator-image')) < 3,
+    'The navigator should fit the photo without extra vertical space');
   await page.setViewportSize({width:900, height:600});
   await checkPanelEdges();
   for (const selector of ['#navigator-panel h2', '#film-looks > summary', '.histogram-panel > summary', '#tone-curve-panel > summary']) {

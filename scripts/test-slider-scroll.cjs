@@ -9,7 +9,8 @@ module.exports = async function testSliderScroll(page, url) {
   await slider.scrollIntoViewIfNeeded();
   const box = await slider.boundingBox();
   const scrollTop = () => panel.evaluate(node => node.scrollTop);
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  assert.ok(box.height >= 20, 'thin rails must retain the full drag target');
+  await page.mouse.move(box.x + box.width / 2, box.y + 2); // Start on the ticks above the rail.
   await page.mouse.down();
   const start = await scrollTop();
   const value = Number(await slider.inputValue());

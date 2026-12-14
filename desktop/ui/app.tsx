@@ -610,6 +610,8 @@ async function setModule(name: Module, throwErrors = false) {
   if (!isDevelop) { $('full-image').hidden = true; visibleDevelopSource.clear(); clearDevelopRegion(); }
   $('library-inspector').hidden = true;
   document.body.classList.toggle('develop-mode', isDevelop);
+  switchSidebarHeights(isDevelop);
+  $('toggle-folder-search').setAttribute('aria-expanded', String(!!$('folder-search').value));
   for (const module of ['library', 'develop']) {
     const button = $('module-' + module);
     if (module === name) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
@@ -1811,6 +1813,24 @@ $('import-folders').onclick = () => { importDialog.close(); void addFolder(); };
 $('add-small').onclick = addFolder;
 $('export-selected').onclick = () => void photoExport.open(selectedIds(), $('export-selected'));
 $('folder-search').oninput = renderFolders;
+$('toggle-folder-search').onclick = event => {
+  event.preventDefault();
+  const panel = $('folder-panel'), search = $('folder-search'), toggle = $('toggle-folder-search');
+  const open = !panel.open || toggle.getAttribute('aria-expanded') !== 'true';
+  panel.open = true;
+  toggle.setAttribute('aria-expanded', String(open));
+  if (open) search.focus();
+  else {
+    if (search.value) { search.value = ''; renderFolders(); }
+    toggle.focus();
+  }
+};
+$('folder-search').onkeydown = event => {
+  if (event.key === 'Escape' && develop.active && !event.isComposing) {
+    event.preventDefault();
+    $('toggle-folder-search').click();
+  }
+};
 $('scan').onclick = () => scan([rootId]);
 $('cancel').onclick = () => {
   scanCancelled = true;
@@ -1926,7 +1946,7 @@ loupeImage.onclick = event => {
   });
   highQuality();
 };
-initSidebar(() => { scheduleDraw(); updateNavigatorViewport(); });
+const switchSidebarHeights = initSidebar(() => { scheduleDraw(); updateNavigatorViewport(); });
 viewport.onscroll = filmstrip.onscroll = scheduleScrollDraw;
 let filmWheelPixels = 0;
 let lastFilmWheel = -Infinity;
@@ -1959,7 +1979,12 @@ new ResizeObserver(applyZoom).observe($('image-area'));
 const navigatorObserver = new ResizeObserver(updateNavigatorViewport);
 for (const id of ['full-image', 'navigator-image', 'image-area']) navigatorObserver.observe($(id));
 $('image-area').addEventListener('scroll', () => { updateNavigatorViewport(); checkTileCoverage(); }, { passive: true });
-$('navigator-image').addEventListener('load', updateNavigatorViewport);
+$('navigator-image').addEventListener('load', () => {
+  // Keep the last ratio while the next photo loads so the panels below stay in place.
+  const image = $('navigator-image');
+  if (image.naturalHeight) $('navigator-panel').style.setProperty('--photo-ratio', String(image.naturalWidth / image.naturalHeight));
+  updateNavigatorViewport();
+});
 
 async function pastePhotoSettings() {
   const id = items[selected]?.id;
@@ -2029,7 +2054,7 @@ await listen<PreviewProgress>('preview-progress', event => {
   previewProgress = !report.total ? '' : t("プレビュー {0}/{1}枚を準備・{2}枚失敗", report.ready.toLocaleString(), report.total.toLocaleString(), report.failed.toLocaleString());
   showPreviewProgress();
 });
-await listen('library-preview-failed', event => showError(event.payload));
+await listen('library-preview-failed', event => showError(errorText(event.payload)));
 await listen<number>('library-preview-updated', event => {
   const id = event.payload;
   invalidatePhotoPreviews(new Set([id])); syncReview();

@@ -21,7 +21,7 @@ export function Workspace() {
         <details id="navigator-panel" className="navigator panel" open>
           <summary className="panel-heading"><h2>ナビゲーター</h2><div className="navigator-zoom tool-row"><button id="navigator-fit" aria-pressed="true">全体</button><button id="navigator-100" aria-pressed="false">100%</button><button id="navigator-50" aria-pressed="false">50%</button></div></summary>
           <div id="navigator-preview" className="navigator-preview"><img draggable={false} id="navigator-image" alt="選択した写真" hidden /><div id="navigator-viewport" aria-hidden="true" hidden></div><span id="navigator-empty">写真を選択してください</span></div>
-          <div id="navigator-resize" className="panel-resize" role="separator" tabIndex={0} aria-label="ナビゲーターの高さ" aria-orientation="horizontal" aria-controls="navigator-preview" title="ドラッグまたは上下キーで高さを調整"></div>
+          <div id="navigator-resize" className="panel-resize" role="separator" tabIndex={0} aria-label="ナビゲーターの高さ" aria-orientation="horizontal" aria-controls="navigator-preview" title="ドラッグまたは上下キーで高さを調整。ダブルクリックまたはEnterで元に戻す"></div>
         </details>
         <div className="sidebar-scroll">
           <details className="panel catalog-panel">
@@ -39,23 +39,28 @@ export function Workspace() {
             </details>
           </details>
           <details id="folder-panel" className="panel folder-panel" open>
-            <summary className="panel-heading"><h2>フォルダー</h2><button id="add-small" className="small-icon" aria-label="フォルダを追加"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14" /></svg></button></summary>
+            <summary className="panel-heading"><h2>フォルダー</h2>
+              <button id="toggle-folder-search" className="small-icon" aria-label="フォルダーをフィルタリング" aria-controls="folder-search" aria-expanded="false"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 5 5" /></svg></button>
+              <button id="add-small" className="small-icon" aria-label="フォルダを追加"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14" /></svg></button>
+            </summary>
             <div id="folder-content">
             <label className="folder-search"><svg className="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 5 5" /></svg><input id="folder-search" type="search" aria-label="フォルダーをフィルタリング" placeholder="フォルダーをフィルタリング" /></label>
             <div id="roots"></div>
             <p id="no-folders" className="panel-note" hidden>写真またはフォルダーを読み込んでください。</p>
             </div>
-            <div id="folder-resize" className="panel-resize" role="separator" tabIndex={0} aria-label="フォルダーの高さ" aria-orientation="horizontal" aria-controls="folder-content" title="ドラッグまたは上下キーで高さを調整"></div>
+            <div id="folder-resize" className="panel-resize" role="separator" tabIndex={0} aria-label="フォルダーの高さ" aria-orientation="horizontal" aria-controls="folder-content" title="ドラッグまたは上下キーで高さを調整。ダブルクリックまたはEnterで元に戻す"></div>
           </details>
           <fieldset id="develop-left-controls" className="develop-left"><div id="develop-left-panels"></div>
-            <details id="film-looks" className="panel film-looks" open><summary>フィルムルック</summary>
+            <details id="film-looks" className="panel film-looks"><summary>フィルムルック</summary>
               <button type="button" data-film-look="" aria-pressed="true">なし</button>
               {Object.entries(filmLooks).map(([id, name]) =>
                 <button key={id} type="button" data-film-look={id} aria-pressed="false">{name}</button>)}
               <div id="develop-film" hidden></div>
               <p id="film-grain-override" className="panel-note" hidden>「効果」の粒子の適用量を0にすると、フィルムの粒を調整できます。</p>
-            </details></fieldset>
-          <details id="develop-history-panel" className="panel" open hidden><summary>ヒストリー</summary><details className="history-options"><summary>履歴の操作</summary><label>履歴クリック時<select id="history-action"><option value="restore">復元</option><option value="reference">比較基準に指定</option><option value="rename">名前変更</option></select></label><input id="history-name" maxLength={80} placeholder="新しい名前" aria-label="新しい名前" hidden /></details><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
+            </details>
+            <div id="develop-snapshots"></div>
+          </fieldset>
+          <details id="develop-history-panel" className="panel" hidden><summary>ヒストリー</summary><details className="history-options"><summary>履歴の操作</summary><label>履歴クリック時<select id="history-action"><option value="restore">復元</option><option value="reference">比較基準に指定</option><option value="rename">名前変更</option></select></label><input id="history-name" maxLength={80} placeholder="新しい名前" aria-label="新しい名前" hidden /></details><div id="develop-history-list"></div><p id="develop-history-empty" className="panel-note">編集履歴はまだありません。</p><button id="develop-history-more" hidden>以前の履歴を表示</button></details>
         </div>
         <div className="import-actions tool-row">
           <button id="add" aria-haspopup="dialog">
