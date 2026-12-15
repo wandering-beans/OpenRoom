@@ -15,6 +15,13 @@ pub struct PhotoImport {
     pub report: ScanReport,
 }
 
+#[derive(Debug, Serialize)]
+pub struct FolderImport {
+    #[serde(flatten)]
+    pub root: Root,
+    pub folder: PathBuf,
+}
+
 impl Catalog {
     pub(super) fn photo_only_roots(&self) -> Result<HashSet<i64>> {
         Ok(self
@@ -74,9 +81,18 @@ impl Catalog {
     }
 
     pub fn add_roots(&self, paths: &[PathBuf]) -> Result<Vec<Root>> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let mut result = Vec::new();
-        let mut photo_only = self.photo_only_roots()?;
+        let mut seen = HashSet::new();
+        Ok(self
+            .import_folders(paths)?
+            .into_iter()
+            .map(|selection| selection.root)
+            .filter(|root| seen.insert(root.id))
+            .collect())
+    }
+
+    /// Keep each selected subtree separate from the recursive root that owns it.
+    pub fn import_folders(&self, paths: &[PathBuf]) -> Result<Vec<FolderImport>> {
+        let mut selected = Vec::<PathBuf>::new();
         for path in paths {
             let path = path.canonicalize()?;
             ensure!(path.is_dir(), "root must be a directory");
@@ -84,6 +100,18 @@ impl Catalog {
                 !path.ancestors().any(excluded_directory),
                 "アプリ、写真ライブラリ、カタログのプレビュー保存先は登録できません。"
             );
+            path.to_str().context("non-UTF8 root path")?;
+            if selected.iter().any(|parent| path.starts_with(parent)) {
+                continue;
+            }
+            selected.retain(|child| !child.starts_with(&path));
+            selected.push(path);
+        }
+
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut result = Vec::new();
+        let mut photo_only = self.photo_only_roots()?;
+        'selection: for path in selected {
             let text = path.to_str().context("non-UTF8 root path")?;
             let mut existing_id = None;
             let mut children = Vec::new();
@@ -93,15 +121,17 @@ impl Catalog {
                     existing_id = Some(root.id);
                     continue;
                 }
-                if photo_only.contains(&root.id) {
-                    if let Ok(relative) = old.strip_prefix(&path) {
-                        children.push((root.id, relative.to_owned()));
-                    }
-                } else {
-                    ensure!(
-                        !path.starts_with(old) && !old.starts_with(&path),
-                        "overlapping roots are not allowed"
-                    );
+                if !photo_only.contains(&root.id)
+                    && let Ok(folder) = path.strip_prefix(old)
+                {
+                    result.push(FolderImport {
+                        root,
+                        folder: folder.to_owned(),
+                    });
+                    continue 'selection;
+                }
+                if let Ok(relative) = old.strip_prefix(&path) {
+                    children.push((root.id, relative.to_owned()));
                 }
             }
             let id = if let Some(id) = existing_id {
@@ -120,15 +150,29 @@ impl Catalog {
             for (child, relative) in children {
                 photo_only.remove(&child);
                 let prefix = format!("{}{}", relative.display(), std::path::MAIN_SEPARATOR);
+                // The original and its bound cache file stay in place. Only the split
+                // between root and relative path changes, never the recorded revision.
+                tx.execute(
+                    "UPDATE library_previews AS p SET stamp=json_set(p.stamp,'$[0]',?1,'$[1]',?2||i.path)
+                     FROM items i JOIN roots r ON r.id=i.root_id
+                     WHERE i.root_id=?3 AND p.item_id=i.id AND CASE
+                       WHEN json_valid(p.stamp) AND json_valid(p.data) THEN
+                         json_extract(p.stamp,'$[0]')=r.path AND json_extract(p.stamp,'$[1]')=i.path
+                         AND json_type(p.data,'$.binding.storage_stamp')='text' END",
+                    params![text, prefix, child],
+                )?;
                 tx.execute(
                     "UPDATE items SET root_id=?,path=?||path WHERE root_id=?",
                     params![id, prefix, child],
                 )?;
                 tx.execute("DELETE FROM roots WHERE id=?", [child])?;
             }
-            result.push(Root {
-                id,
-                path: text.into(),
+            result.push(FolderImport {
+                root: Root {
+                    id,
+                    path: text.into(),
+                },
+                folder: PathBuf::new(),
             });
         }
         tx.commit()?;
@@ -208,6 +252,110 @@ impl Catalog {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn nested_import_only_scans_and_previews_selected_subtrees() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().join("写真");
+        let child = parent.join("秋葉原");
+        let sibling = parent.join("秋葉原2");
+        fs::create_dir_all(child.join("選定"))?;
+        fs::create_dir_all(&sibling)?;
+        fs::write(child.join("old.NEF"), b"old")?;
+        fs::write(sibling.join("keep.NEF"), b"keep")?;
+        let mut cat = Catalog::open(temp.path().join("catalog.db"))?;
+        let root = cat.add_root(&parent)?;
+        let cancel = AtomicBool::new(false);
+        cat.scan(&cancel, |_| {})?;
+        fs::remove_file(child.join("old.NEF"))?;
+        fs::write(child.join("選定/DSC_0391.NEF"), b"new")?;
+        fs::write(sibling.join("unselected.NEF"), b"unselected")?;
+
+        let targets = cat.import_folders(&[child.join("選定"), child.clone(), child.clone()])?;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].root.id, root.id);
+        assert_eq!(targets[0].folder, Path::new("秋葉原"));
+        let report = cat.scan_folder(root.id, &targets[0].folder, &cancel, |_| {})?;
+        assert_eq!((report.visited, report.indexed, report.missing), (1, 1, 1));
+        let ids = report.ids.unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            cat.source_path(ids[0])?,
+            child.join("選定/DSC_0391.NEF").canonicalize()?
+        );
+        assert_eq!(cat.count(&Query::default())?, 2);
+        let siblings = cat.import_folders(&[child.clone(), sibling])?;
+        assert_eq!(siblings.len(), 2);
+        assert!(
+            siblings
+                .iter()
+                .all(|selection| selection.root.id == root.id)
+        );
+        assert_eq!(cat.roots()?.len(), 1);
+        assert!(
+            cat.scan_folder(root.id, Path::new(".."), &cancel, |_| {})
+                .is_err()
+        );
+        assert!(cat.scan_folder(root.id, &parent, &cancel, |_| {}).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.path(), parent.join("outside"))?;
+            assert!(
+                cat.scan_folder(root.id, Path::new("outside"), &cancel, |_| {})
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn importing_parent_retains_edits_and_bound_previews_without_duplicates() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().join("写真");
+        let child = parent.join("旅/秋葉原");
+        fs::create_dir_all(&child)?;
+        let photo = child.join("DSC_0391.NEF");
+        fs::write(&photo, b"original")?;
+        let mut cat = Catalog::open(temp.path().join("catalog.db"))?;
+        let old = cat.add_root(&child)?;
+        let cancel = AtomicBool::new(false);
+        cat.scan(&cancel, |_| {})?;
+        let id = cat.preview_items(Some(old.id), 0)?[0];
+        cat.annotate(
+            &[id],
+            &Annotation {
+                rating: 4,
+                tags: vec!["夜景".into()],
+                memo: "駅前".into(),
+            },
+        )?;
+        cat.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0)?;
+        let history = cat.develop_history(id, None)?[0].id;
+        let data = r#"{"binding":{"storage_stamp":"original-key"}}"#;
+        cat.save_library_preview(id, &cat.preview_stamp(id)?, Some(data), None)?;
+        fs::write(parent.join("new.jpg"), b"new")?;
+
+        let root = cat.add_root(&parent)?;
+        let report = cat.scan_root(root.id, &cancel, |_| {})?;
+        assert_eq!(
+            (report.indexed, report.unchanged, report.missing),
+            (1, 1, 0)
+        );
+        assert_eq!(cat.count(&Query::default())?, 2);
+        let detail = cat.detail(id)?;
+        assert_eq!((detail.item.root_id, detail.item.rating), (root.id, 4));
+        assert_eq!(detail.tags, ["夜景"]);
+        assert_eq!(detail.memo, "駅前");
+        assert_eq!(cat.develop_history(id, None)?[0].id, history);
+        assert_eq!(cat.develop_recipe(id)?.1, 1);
+        assert_eq!(cat.source_path(id)?, photo.canonicalize()?);
+        let cached = cat.library_preview(id)?.unwrap();
+        assert_eq!(cached.stamp, cat.preview_stamp(id)?);
+        assert_eq!(cached.data.as_deref(), Some(data));
+        assert_eq!(cat.import_photos(&[photo])?.ids, [id]);
+        cat.check()?;
+        Ok(())
+    }
 
     #[test]
     fn reopening_and_rescanning_only_checks_selected_originals() -> Result<()> {

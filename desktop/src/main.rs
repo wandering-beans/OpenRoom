@@ -186,7 +186,10 @@ async fn photo_metadata(
     .await
 }
 #[tauri::command]
-async fn choose_folder(app: tauri::AppHandle, state: State<'_, AppState>) -> Reply<Vec<Root>> {
+async fn choose_folder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Reply<Vec<advanced_explorer::FolderImport>> {
     let db = state.db.clone();
     work(move || {
         let Some(paths) = app.dialog().file().blocking_pick_folders() else {
@@ -196,7 +199,7 @@ async fn choose_folder(app: tauri::AppHandle, state: State<'_, AppState>) -> Rep
             .into_iter()
             .map(|path| path.into_path().map_err(|e| anyhow::anyhow!(e.to_string())))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        Catalog::open(db)?.add_roots(&paths)
+        Catalog::open(db)?.import_folders(&paths)
     })
     .await
 }
@@ -219,6 +222,7 @@ async fn scan(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     root_id: Option<i64>,
+    folder: Option<PathBuf>,
 ) -> Reply<ScanReport> {
     if state.scanning.swap(true, Ordering::SeqCst) {
         return Err("フォルダを読み込み中です。".into());
@@ -232,7 +236,7 @@ async fn scan(
             let _ = app.emit("scan-progress", report);
         };
         match root_id {
-            Some(id) => catalog.scan_root(id, &cancel, progress),
+            Some(id) => catalog.scan_folder(id, &folder.unwrap_or_default(), &cancel, progress),
             None => catalog.scan(&cancel, progress),
         }
     })
@@ -597,6 +601,8 @@ fn initialize_workspace(app: &tauri::AppHandle, data: PathBuf) -> anyhow::Result
     app.manage(catalogs::CatalogSelection { data, temporary });
     app.manage(develop);
     app.manage(ai_denoise::DenoiseState::default());
+    #[cfg(all(ai_denoise, target_os = "macos"))]
+    tauri::async_runtime::spawn_blocking(ai_denoise::coreml_cache::cleanup);
     app.manage(batch_export::ExportState::default());
     app.manage(AppState {
         db,

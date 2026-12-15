@@ -28,12 +28,6 @@ fn multiple_roots_are_atomic_and_preserve_originals() {
             .is_err()
     );
     assert!(catalog.roots().unwrap().is_empty());
-    assert!(
-        catalog
-            .add_roots(&[first.clone(), directory.path().to_owned()])
-            .is_err()
-    );
-    assert!(catalog.roots().unwrap().is_empty());
     let roots = catalog.add_roots(&[first.clone(), second.clone()]).unwrap();
     assert_eq!(roots.len(), 2);
     assert_eq!(
@@ -41,6 +35,11 @@ fn multiple_roots_are_atomic_and_preserve_originals() {
         roots[0].id
     );
     assert_eq!(catalog.roots().unwrap().len(), 2);
+    let parent = directory.path().to_owned();
+    let merged = catalog.add_roots(&[first.clone(), parent.clone(), first.clone()]).unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(catalog.roots().unwrap().len(), 1);
+    assert_eq!(catalog.add_roots(&[parent, first.clone()]).unwrap()[0].id, merged[0].id);
     assert_eq!(std::fs::read(first.join("photo.jpg")).unwrap(), b"original");
 }
 fn all(c: &Catalog, q: &Query) -> Vec<Item> {
@@ -415,7 +414,8 @@ fn stale_cursor_atomic_annotations_backup_and_roots() {
     assert!(c.add_root(root.path()).is_ok());
     let sub = root.path().join("sub");
     std::fs::create_dir(&sub).unwrap();
-    assert!(c.add_root(&sub).is_err());
+    assert_eq!(c.add_root(&sub).unwrap().id, c.roots().unwrap()[0].id);
+    assert_eq!(c.roots().unwrap().len(), 1);
     let page = c.page(&Query::default(), 2, None).unwrap();
     let id = page.items[0].id;
     let annotation = Annotation {

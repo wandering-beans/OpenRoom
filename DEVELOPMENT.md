@@ -155,6 +155,8 @@ node scripts/test-desktop-ui.cjs
 
 開発ビルドでは最初に `python3 scripts/prepare-ai-denoise.py` を実行してください。パッケージ作成時にはこのスクリプトが自動で動きます。撮影データの読み込みから推論、プレビューの生成まで、すべて端末内で行います。
 
+Apple Silicon版は起動後に、`~/Library/Caches/local.advanced-explorer.desktop/coreml/` をバックグラウンドで整理します。ローカルの保存先からモデルがなくなった場合は、そのモデルのキャッシュを削除します。同じ場所でモデルを更新した場合は、新しいモデルのキャッシュを確認できてから旧版を削除します。AI処理で使用中のキャッシュ、`/Volumes/` 以下のモデルのキャッシュ、macOSが管理する推論用キャッシュは残します。
+
 RawNIND UtNet2のBayer版は、RGGB順にまとめた512×512画素の4チャンネル入力から、1024×1024画素のカメラRGBを生成します。各辺で128画素を重ね代として取り、中央の768×768画素を使います。外周はセンサーの配色を保つように折り返し、露出の倍率は画像全体で一度だけ求めます。対応する入力は1億2,000万画素までの2×2 Bayer RAWです。Core MLではML ProgramにCPUとGPUの使用を許可し、GPUの低精度積算を無効にしています。Apple SiliconではCore ML、Windows x64ではDirectML（DirectX 12）、Ubuntu x86_64ではWebGPU（Vulkan）を優先します。対応するGPUがない場合はCPUを使います。セッションの作成や推論に失敗した場合、または出力に無効な画素値が含まれる場合は、CPUで画像全体を自動的に再処理します。モデルの配布元も、低精度演算でのオーバーフローについて説明しています。[モデル仕様](https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind)
 
 切り出しで動作を確かめるには、空の作業フォルダーを用意し、次のコマンドを実行します。`--crop` は中央の最大766×766画素を1タイルで処理します。原寸で実行するときは作業フォルダーに現像レシピ `settings.json`（例 `{"version":1,"noise_luma":25,"noise_color":25}`）を置き、`--crop` を外します。実行ごとに空の作業フォルダーを使ってください。

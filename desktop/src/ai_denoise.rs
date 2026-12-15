@@ -17,6 +17,8 @@ use {crate::develop, std::path::Path};
 
 #[cfg(ai_denoise)]
 mod bayer;
+#[cfg(all(ai_denoise, target_os = "macos"))]
+pub(crate) mod coreml_cache;
 #[cfg(ai_denoise)]
 pub use bayer::GPU_PROVIDER;
 pub const SUPPORTED: bool = cfg!(ai_denoise);

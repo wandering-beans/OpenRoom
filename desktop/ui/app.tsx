@@ -1152,14 +1152,18 @@ async function selectAll() {
     updateRatingStars(); updatePhotoAttributes(); syncReview(); draw();
   } finally { selectingAll = false; }
 }
-async function showImportedRoots(roots: Root[], firstId: number | null = null) {
+async function showImportedRoots(roots: (Root & { folder?: string })[], firstId: number | null = null) {
   allFoldersSelected = false;
   aiIds = []; $('ai-selection').hidden = true;
-  rootId = roots.length === 1 ? roots[0].id : null;
-  folderPath = rootId === null ? null : '';
+  const single = roots.length === 1 ? roots[0] : null;
+  rootId = single?.id ?? null;
+  folderPath = single ? single.folder ?? '' : null;
   libraryFilters.clear();
   $('folder-search').value = '';
-  $('title').textContent = roots.length === 1 ? t("フォルダー：{0}", folderLabel(roots[0].path)) : t("すべての写真");
+  const name = single?.folder
+    ? single.folder.split(single.path.startsWith('/') ? '/' : '\\').at(-1)
+    : single && folderLabel(single.path);
+  $('title').textContent = name ? t("フォルダー：{0}", name) : t("すべての写真");
   await loadFolders();
   await refresh(firstId);
 }
@@ -1185,19 +1189,19 @@ async function addFolder() {
     const roots = await invoke('choose_folder');
     if (!roots.length) return;
     await showImportedRoots(roots);
-    await scan(roots.map(root => root.id));
+    await scan(roots);
   } catch (error) { showError(error); }
 }
-async function scan(scanRootIds: (number | null)[] = [null]) {
+async function scan(targets: { id: number | null; folder?: string }[]) {
   if (!await allowChange() || scanning) return;
   setImportBusy(true);
   scanCancelled = false;
   $('progress').hidden = false;
   $('progress-text').textContent = t("フォルダを読み込み中…");
   try {
-    for (const id of scanRootIds) {
-      const result = await invoke('scan', { rootId: id });
-      if (!result.cancelled && !scanCancelled) void preparePreviews(id, false);
+    for (const { id, folder } of targets) {
+      const result = await invoke('scan', { rootId: id, folder });
+      if (!result.cancelled && !scanCancelled) void preparePreviews(id, false, result.ids);
       if (result.indexed || result.missing) {
         libraryImageKey = null; thumbnailRequests.clear(); readyThumbnails.clear(); largePreviews.clear(); photoMetadata.clear();
       }
@@ -1827,7 +1831,7 @@ $('folder-search').onkeydown = event => {
     $('toggle-folder-search').click();
   }
 };
-$('scan').onclick = () => scan([rootId]);
+$('scan').onclick = () => scan([{ id: rootId, folder: folderPath ?? undefined }]);
 $('cancel').onclick = () => {
   scanCancelled = true;
   previewBatches.length = 0;

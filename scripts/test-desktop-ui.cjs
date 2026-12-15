@@ -432,7 +432,7 @@ async function run() {
             }
             if (command === 'choose_folder') {
               const selected = window.folderChoices ?? [{id:2,path:'/new-photos'}];
-              window.addedRoots = selected;
+              window.addedRoots = selected.filter(root => root.id !== 1);
               return selected;
             }
             if (command === 'prepare_library_previews') {
@@ -444,6 +444,10 @@ async function run() {
             }
             if (command === 'scan') {
               if (window.holdScan) await new Promise(resolve => {window.releaseScan = resolve;});
+              if (args.folder) {
+                const ids = items.filter(item => item.root_id === args.rootId && item.path.startsWith(args.folder + '/')).map(item => item.id);
+                return {ids, indexed:0, unchanged:ids.length, missing:0, visited:ids.length, errors:[], cancelled:false};
+              }
               const existing = items.filter(item => args.rootId == null || item.root_id === args.rootId).length;
               if (args.rootId >= 2 && !items.some(item => item.root_id === args.rootId)) {
                 for (let i = 0; i < 42; i++) items.push({...items[0],id:args.rootId*3000+i,root_id:args.rootId,path:`IMGP${i}.JPG`,name:`IMGP${i}.JPG`,extension:'jpg',rating:0});
@@ -771,6 +775,17 @@ async function run() {
     await page.evaluate(() => { window.folderChoices = []; });
     await page.click('#import-folders');
     await page.waitForFunction(() => calls.some(c => c.command === 'choose_folder'));
+    await page.evaluate(() => { window.folderChoices = [{id:1, path:'/photo-library', folder:'20261019撮影/選定'}]; });
+    await page.click('#add-small');
+    await page.waitForFunction(() => calls.some(c => c.command === 'scan' && c.args.rootId === 1 && c.args.folder === '20261019撮影/選定') && !document.querySelector('#add-small').disabled);
+    assert.equal(await page.locator('#result-count').textContent(), '400枚の写真');
+    assert.match(await page.textContent('#title'), /フォルダー：選定/);
+    assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'search').at(-1).args.query.folder), '20261019撮影/選定');
+    await page.waitForFunction(() => calls.some(c => c.command === 'prepare_library_previews' && c.args.ids?.length === 400));
+    await page.click('#filter-tabs [data-mode="text"]');
+    await page.click('#scan');
+    await page.waitForFunction(() => calls.filter(c => c.command === 'scan' && c.args.folder === '20261019撮影/選定').length === 2 && !document.querySelector('#scan').disabled);
+    assert.equal(await page.locator('#error').isVisible(), false);
     if (process.argv.includes('--photo-import')) { assert.deepEqual(failures, []); return; }
 
     await page.goto(`http://127.0.0.1:${server.address().port}?cameraThumbnail=2`);

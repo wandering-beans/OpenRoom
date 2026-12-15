@@ -1,6 +1,6 @@
 mod derived;
 mod photo_import;
-pub use photo_import::PhotoImport;
+pub use photo_import::{FolderImport, PhotoImport};
 pub mod library;
 pub mod photo_colors;
 pub mod previews;
@@ -158,6 +158,9 @@ pub struct ScanReport {
     pub missing: usize,
     pub errors: Vec<String>,
     pub cancelled: bool,
+    /// Only scoped imports need explicit preview IDs instead of a whole-root batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<i64>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Annotation {
@@ -553,11 +556,20 @@ PRAGMA user_version=9; COMMIT;")?;
         cancel: &AtomicBool,
         progress: impl FnMut(&ScanReport),
     ) -> Result<ScanReport> {
-        self.scan_roots(self.roots()?, cancel, progress)
+        self.scan_roots(self.roots()?, Path::new(""), cancel, progress)
     }
     pub fn scan_root(
         &mut self,
         root_id: i64,
+        cancel: &AtomicBool,
+        progress: impl FnMut(&ScanReport),
+    ) -> Result<ScanReport> {
+        self.scan_folder(root_id, Path::new(""), cancel, progress)
+    }
+    pub fn scan_folder(
+        &mut self,
+        root_id: i64,
+        folder: &Path,
         cancel: &AtomicBool,
         progress: impl FnMut(&ScanReport),
     ) -> Result<ScanReport> {
@@ -566,15 +578,27 @@ PRAGMA user_version=9; COMMIT;")?;
             .into_iter()
             .find(|root| root.id == root_id)
             .ok_or_else(|| anyhow::anyhow!("root not found"))?;
-        self.scan_roots(vec![root], cancel, progress)
+        ensure!(
+            folder.components().all(|p| matches!(p, std::path::Component::Normal(_))),
+            "Invalid catalog folder"
+        );
+        let folder: PathBuf = folder.components().collect();
+        self.scan_roots(vec![root], &folder, cancel, progress)
     }
     fn scan_roots(
         &mut self,
         roots: Vec<Root>,
+        folder: &Path,
         cancel: &AtomicBool,
         mut progress: impl FnMut(&ScanReport),
     ) -> Result<ScanReport> {
         let mut report = ScanReport::default();
+        let scoped = !folder.as_os_str().is_empty();
+        let prefix = if scoped {
+            format!("{}{}", folder.to_str().context("non-UTF8 folder")?, std::path::MAIN_SEPARATOR)
+        } else {
+            String::new()
+        };
         for root in roots {
             if cancel.load(Ordering::Relaxed) {
                 report.cancelled = true;
@@ -583,13 +607,23 @@ PRAGMA user_version=9; COMMIT;")?;
             // A derived photo can be published while WalkDir is enumerating this root.
             let last_id: i64 = self.conn.query_row("SELECT coalesce(max(id),0) FROM items", [], |r| r.get(0))?;
             let errors_before = report.errors.len();
-            let selected_only = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM photo_only_roots WHERE root_id=?)", [root.id], |r| r.get(0))?;
+            let selected_only: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM photo_only_roots WHERE root_id=?)", [root.id], |r| r.get(0))?;
+            let mut directory = PathBuf::from(&root.path);
+            if scoped {
+                directory.push(folder);
+                ensure!(
+                    !selected_only && directory.is_dir() && directory.canonicalize()? == directory
+                        && !directory.ancestors().any(excluded_directory),
+                    "フォルダーを開けません：{}", directory.display()
+                );
+            }
             let mut files = if selected_only {
                 self.selected_files(&root, last_id, cancel, &mut report, &mut progress)?
             } else {
                 let mut files = Vec::new();
-                for entry in WalkDir::new(&root.path)
+                for entry in WalkDir::new(directory)
                     .follow_links(false)
+                    .follow_root_links(!scoped)
                     .into_iter()
                     .filter_entry(is_original_entry)
                 {
@@ -638,8 +672,9 @@ PRAGMA user_version=9; COMMIT;")?;
                 "CREATE TEMP TABLE IF NOT EXISTS seen(id INTEGER PRIMARY KEY); DELETE FROM seen;",
             )?;
             // Resolve moves into vacant names before a replacement can claim the old row.
-            let occupied: HashSet<String> = tx.prepare("SELECT path FROM items WHERE root_id=?")?
-                .query_map([root.id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let occupied: HashSet<String> = tx.prepare(
+                "SELECT path FROM items WHERE root_id=?1 AND (?2='' OR substr(path,1,length(?2))=?2)"
+            )?.query_map(params![root.id, prefix], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
             files.sort_by_key(|file| occupied.contains(&file.path));
             let mut moved = HashSet::new();
             let mut changed = false;
@@ -672,7 +707,11 @@ PRAGMA user_version=9; COMMIT;")?;
                 break;
             }
             if complete {
-                let n=tx.execute("UPDATE items SET missing=1 WHERE root_id=? AND id<=? AND missing=0 AND id NOT IN(SELECT id FROM seen)",[root.id,last_id])?;
+                let n = tx.execute(
+                    "UPDATE items SET missing=1 WHERE root_id=?1 AND id<=?2 AND missing=0
+                     AND (?3='' OR substr(path,1,length(?3))=?3) AND id NOT IN(SELECT id FROM seen)",
+                    params![root.id, last_id, prefix],
+                )?;
                 report.missing += n;
                 changed |= n > 0;
             }
@@ -681,6 +720,10 @@ PRAGMA user_version=9; COMMIT;")?;
             }
             tx.commit()?;
             progress(&report);
+            if scoped {
+                report.ids = Some(self.conn.prepare("SELECT id FROM seen ORDER BY id")?
+                    .query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?);
+            }
         }
         Ok(report)
     }

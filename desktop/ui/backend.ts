@@ -72,8 +72,8 @@ export interface Commands {
   reveal_catalog: { args: undefined; result: void };
   save_catalog_copy: { args: undefined; result: string | null };
   choose_photos: { args: undefined; result: { roots: Root[]; ids: number[]; report: ScanProgress } | null };
-  choose_folder: { args: undefined; result: Root[] };
-  scan: { args: { rootId: number | null }; result: ScanProgress };
+  choose_folder: { args: undefined; result: (Root & { folder: string })[] };
+  scan: { args: { rootId: number | null; folder?: string }; result: ScanProgress & { ids?: number[] } };
   cancel_scan: { args: undefined; result: void };
   prepare_library_previews: { args: { avifSupported: boolean; pendingOnly: boolean; rootId: number | null; ids?: number[] }; result: PreviewProgress };
   set_preview_photo: { args: { id: number | null }; result: void };

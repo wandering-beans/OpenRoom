@@ -3262,6 +3262,15 @@ mod tests {
             1
         );
         assert_eq!(catalog.preview_items(None, 0).unwrap().len(), 3);
+
+        // Importing the parent changes catalog paths, not the originals or their cache.
+        let cached = snapshot();
+        let parent = catalog.add_root(dir.path()).unwrap();
+        let scan = catalog.scan_root(parent.id, &state.cancel, |_| {}).unwrap();
+        assert_eq!((scan.indexed, scan.unchanged, scan.missing), (0, 3, 0));
+        let previews = prepare_import(&state, Some(parent.id), |_| {}).unwrap();
+        assert_eq!((previews.generated, previews.failed), (0, 0));
+        assert_eq!(snapshot(), cached);
     }
 
     #[test]
