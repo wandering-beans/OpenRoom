@@ -1,10 +1,10 @@
 {
-  "version": "0.7.34",
-  "notes": "現像画面のスライダーを細くし、目盛りとグラデーションを付けました。三角形のつまみの先端が現在の値を示します。RAW写真を全体表示したときに、高画質のプレビューに切り替わると写真の位置がわずかにずれる問題も修正しました。\n\n左パネルでは、ナビゲーターとフォルダーの高さをライブラリと現像画面で別々に保存できます。境界線をダブルクリックすると、高さが自動調整に戻ります。現像画面でフォルダーを検索するときは、虫眼鏡をクリックしてください。\n\n写真の原本を一時的に開けないときは、ほかの写真の一覧画像を先に更新してから再試行します。それでも開けない場合は、写真の名前と対処方法を表示します。同じ編集に対する警告が写真を切り替えるたびに出る問題も修正しました。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
+  "version": "0.7.35",
+  "notes": "親フォルダーと子フォルダーを別々に読み込むと「overlapping roots are not allowed」と表示される問題を修正しました。登録済みの写真は重複して追加されず、編集内容や評価もそのまま残ります。\n\nApple Silicon搭載のMacでは、起動後にAIノイズ除去モデルの更新や削除で不要になったキャッシュを自動で整理します。使用中のキャッシュは残します。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
   "platforms": {
     "linux-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/ubuntu-v0.7.34/OpenRoom-0.7.34-linux-x86_64.AppImage",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSRzY2b01jYmFXWndXMG9lTkYxL3BnbVBSNERyZHdxYlVzaktOQmdFVXJnSXVWSURWQ0p4by9PRGV6UGY0dldYY2lPQmZYZk1BRTl6ZG5XcTZYbVU5YVAzeVNaWW0zcndNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MjYxNTY2CWZpbGU6T3BlblJvb20tMC43LjM0LWxpbnV4LXg4Nl82NC5BcHBJbWFnZQl2ZXJzaW9uOjAuNy4zNApZbVFkT1BBZWZiV09QRzgrSDZTeXBoOEZ3eEE0blh1ankyWEt1czdCb3lxaWZ3SVc4andLaDJlQzhGYytQOEFFZ0ZsUVBTSVVnbjQ1SmEwbCs0VDBEZz09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/ubuntu-v0.7.35/OpenRoom-0.7.35-linux-x86_64.AppImage",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVSRzY2b01jYmFXWjlUeXBheUtVNjFLZ2EzK0tPckJnelJGQVE5STVWeUxnclNxaUNBZ1VEeW1WLzd1Ylh1MVRkWTBXU2wySmQ5Q2Qvay9WdkF5ZVg0cndlUHk0bkNCcnc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzE3MTY1CWZpbGU6T3BlblJvb20tMC43LjM1LWxpbnV4LXg4Nl82NC5BcHBJbWFnZQl2ZXJzaW9uOjAuNy4zNQpuS3o2ZVUvaDZLd1JuNW5KQnBHaFB3eGxYRVN4VUhZeGZjVE5JdlNLdytiY3BRNERidWx3TVUrcUQvdzBkY1hKN0pzL2dDMm1ocmpWcTdxeHF5OVlBdz09Cg=="
     }
   }
 }
