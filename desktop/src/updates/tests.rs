@@ -20,6 +20,22 @@ fn macos_versions_compare_numerically_and_reject_invalid_metadata() {
 }
 
 #[test]
+fn windows_retries_only_the_interrupted_upgrade_manually() {
+    let profile = tempfile::tempdir().unwrap();
+    let data = profile.path();
+    assert!(!windows_retry_required(data, "0.7.19", "0.7.35"));
+    record_windows_attempt(data, "0.7.19", "0.7.35").unwrap();
+    assert!(windows_retry_required(data, "0.7.19", "0.7.35"));
+    assert!(!windows_retry_required(data, "0.7.19", "0.7.36"));
+    assert!(!windows_retry_required(data, "0.7.28", "0.7.35"));
+    assert!(!windows_retry_required(data, "0.7.35", "0.7.36"));
+    record_windows_attempt(data, "0.7.35", "0.7.36").unwrap();
+    assert!(windows_retry_required(data, "0.7.35", "0.7.36"));
+    assert!(!data.join("auto-update.json").exists());
+    assert!(record_windows_attempt(&data.join(WINDOWS_ATTEMPT), "0.7.35", "0.7.36").is_err());
+}
+
+#[test]
 fn windows_cleanup_only_reclaims_completed_openroom_installers() {
     let temp = tempfile::tempdir().unwrap();
     let mut context = tauri::test::mock_context::<tauri::test::MockRuntime, _>(tauri::test::noop_assets());

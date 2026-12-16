@@ -78,7 +78,8 @@ fn native(
     bound: u32,
     adjustments: &Adjustments,
 ) -> Result<Rendered> {
-    native_view(source, pixels, bound, adjustments, None, false)
+    // Calibration compares the original projection with the embedded JPEG.
+    native_view(source, pixels, bound, false, |session| session.render_view(adjustments, bound, None))
 }
 
 fn native_session(
@@ -131,13 +132,13 @@ fn native_session(
 }
 
 fn native_view(
-    source: &Path, pixels: Option<&image::Rgba32FImage>, bound: u32, adjustments: &Adjustments,
-    region: Option<[u32; 4]>, shared_draft: bool,
+    source: &Path, pixels: Option<&image::Rgba32FImage>, bound: u32, shared_draft: bool,
+    render: impl FnOnce(&mut Session) -> Result<Rendered>,
 ) -> Result<Rendered> {
     let mut session = native_session(source, pixels, bound, shared_draft)?;
     let cached = session.as_mut().unwrap();
     let _render = crate::timing::start("native-render");
-    let rendered = cached.session.render_view(adjustments, bound, region)?;
+    let rendered = render(&mut cached.session)?;
     if cached.key.3 >= rendered.source_width.max(rendered.source_height) {
         cached.key.3 = 0;
     }
@@ -319,8 +320,12 @@ impl RawPreviewStage {
             Some([left, top, (x + w + pad).min(cx + cw) - left, (y + h + pad).min(cy + ch) - top])
         } else { requested };
         let output_region = requested.zip(region).map(|(r, padded)| (r, crate::MaskSpace::from(settings), padded));
+        // Reprojecting the same RAW (including both strips of a pan) needs no file sample for grain.
+        let grain_seed = cached.as_ref()
+            .filter(|stage| stage.key == key && stage.info.native_source.as_deref() == Some(source))
+            .map(|stage| stage.info.grain_seed);
         let project = |rect| viewport::project(settings, source_size, rect, |sensor| {
-            prepare_raw_view(source, bound, &adjustments, gain, Some(sensor), shared_draft)
+            prepare_raw_view(source, bound, &adjustments, gain, Some(sensor), shared_draft, grain_seed)
         });
         static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let new_generation = || NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -435,7 +440,7 @@ impl RawPreviewStage {
             let (mut base, matched) = if let Some(rect) = region {
                 project(rect)?
             } else {
-                prepare_raw_view(source, bound, &adjustments, gain, None, shared_draft)?
+                prepare_raw_view(source, bound, &adjustments, gain, None, shared_draft, grain_seed)?
             };
             let info = base.info.clone();
             finish_raw_stage(&mut base, matched);
@@ -486,11 +491,11 @@ fn prepare_raw_adjusted(
     adjustments: &Adjustments,
     gain: Option<f32>,
 ) -> Result<(WorkingImage, bool)> {
-    prepare_raw_view(source, bound, adjustments, gain, None, false)
+    prepare_raw_view(source, bound, adjustments, gain, None, false, None)
 }
 
 fn prepare_raw_view(source: &Path, bound: u32, adjustments: &Adjustments, gain: Option<f32>,
-    region: Option<[u32; 4]>, shared_draft: bool) -> Result<(WorkingImage, bool)> {
+    region: Option<[u32; 4]>, shared_draft: bool, grain_seed: Option<u32>) -> Result<(WorkingImage, bool)> {
     let source = source.canonicalize()?;
     let (camera_saturation, reference) = match gain.filter(|v| (0.75..=1.8).contains(v)) {
         Some(gain) => (Some(gain), None),
@@ -500,10 +505,12 @@ fn prepare_raw_view(source: &Path, bound: u32, adjustments: &Adjustments, gain: 
         bound == 384 && region.is_none() && !shared_draft && *adjustments == Adjustments::default() && can_reuse_raw(&source)
     }) {
         Some(frame) => frame,
-        None => native_view(&source, None, bound, adjustments, region, shared_draft)?,
+        None => native_view(&source, None, bound, shared_draft, |session| {
+            session.render_preview(adjustments, bound, region)
+        })?,
     };
     let mut pixels = rendered.pixels;
-    if bound > 0 {
+    if bound > 0 && pixels.width().max(pixels.height()) > bound {
         pixels = crate::downsample(&pixels, bound, true)?.unwrap_or(pixels);
     }
     let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
@@ -532,7 +539,7 @@ fn prepare_raw_view(source: &Path, bound: u32, adjustments: &Adjustments, gain: 
     Ok((
         WorkingImage {
             info: BaseInfo {
-                grain_seed: crate::film::source_seed(&source)?,
+                grain_seed: grain_seed.map_or_else(|| crate::film::source_seed(&source), Ok)?,
                 lens_profiles: rendered.lens_profiles,
                 auto_ca_supported: Some(rendered.auto_ca_supported),
                 camera_saturation,
@@ -945,6 +952,35 @@ mod tests {
                 assert!(frame.image == expected.image, "changed pixels at {bound}px");
                 assert_eq!(frame.info.histogram, expected.info.histogram);
                 assert_eq!(info.camera_saturation, gain);
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_preview_matches_lanczos_at_edges_and_after_scale_changes() {
+        for (w, h, edge) in [
+            (103, 79, 99), (103, 79, 52), (389, 703, 352), (590, 522, 295),
+            (383, 255, 382), (731, 411, 591), (195, 95, 100),
+        ] {
+            let input = image::Rgba32FImage::from_fn(w, h, |x, y| {
+                let v = ((x * 43 + y * 97) % 1021) as f32 / 117.;
+                image::Rgba([v - 1.2, 2. / (v + 0.1), x as f32 * y as f32 / 1024., 1.])
+            });
+            let mut session = Session::open(Path::new(""), Some(&input), edge).unwrap();
+            let edit = Adjustments::default();
+            for bound in [edge, w.max(h) - 1, edge] {
+                let source = session.render_view(&edit, bound, None).unwrap().pixels;
+                let actual = session.render_preview(&edit, bound, None).unwrap().pixels;
+                let Some(expected) = crate::downsample(&source, bound, true).unwrap() else {
+                    assert!(actual == source);
+                    continue;
+                };
+                if expected.width() < source.width() && expected.height() < source.height() {
+                    assert!(actual == expected, "different pixels at {w}x{h} -> {bound}");
+                } else {
+                    assert!(actual == source);
+                    assert!(crate::downsample(&actual, bound, true).unwrap().unwrap() == expected);
+                }
             }
         }
     }

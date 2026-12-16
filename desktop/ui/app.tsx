@@ -20,6 +20,7 @@ import { workflow } from './backend';
 import { createPreferences } from "./components/Preferences";
 import { initSidebar } from "./sidebar";
 import { createReview } from "./review";
+import { LibraryZoom, librarySize } from './library-zoom';
 import { invoke as nativeInvoke, convertFileSrc, listen, PreviewSource, setWindowTitle } from './backend';
 function invoke<K extends keyof Commands>(name: K, ...args: Commands[K]['args'] extends undefined ? [] : [Commands[K]['args']]): Promise<Commands[K]['result']> {
   return nativeInvoke(name, ...args).catch(error => Promise.reject(errorText(error)));
@@ -44,6 +45,7 @@ let aiIds: number[] = [], developSelectionTask = Promise.resolve();
 const selectedPhotos = new Set<number>();
 const adjustedPhotos = new Set<number>();
 let libraryImageKey: string | null = null;
+const libraryZoom = new LibraryZoom();
 let viewMode: ViewMode = 'loupe', zoom = 0, currentPreview: Preview | null = null;
 let zoomAnchor: Anchor | null = null;
 let pendingPhotoAnchor: Anchor | null = null;
@@ -280,7 +282,15 @@ const develop = createDevelop({
     const key = item && itemKey(item);
     const image = $('full-image');
     image.onload = image.onerror = null;
-    if (key && key === libraryImageKey && !image.hidden) return;
+    if (key && key === libraryImageKey && !image.hidden) {
+      // A fitted Library placeholder uses source coordinates for zoom. Develop
+      // measures its first gesture against the actual preview until RAW is ready.
+      if (!zoom && currentPreview) {
+        image.width = currentPreview.render_width;
+        image.height = currentPreview.render_height;
+      }
+      return;
+    }
     visibleDevelopSource.clear();
     currentPreview = null;
     const preview = key && (largePreviews.get(`${key}:1600`) || readyThumbnails.get(key));
@@ -448,12 +458,11 @@ const review = createReview({
     updateSelection(); syncReview(); draw();
   },
   menu(id, event) { photoMenu(items.findIndex(item => item.id === id), event).catch(showError); },
-  next: id => navigate(1, id), zoomed: updateZoomControls,
+  next: id => navigate(1, id), zoomed: updateZoomControls, navigation: updateNavigation,
 });
-function syncReview() {
+function syncReview(replaceActive = false) {
   if (review.active) {
-    review.update(items.filter(item => selectedPhotos.has(item.id)), items[selected]?.id);
-    updateNavigation();
+    review.update(items.filter(item => selectedPhotos.has(item.id)), items[selected]?.id, replaceActive);
   }
 }
 
@@ -536,6 +545,7 @@ async function executeLibraryRemoval(selection: CatalogRemoval, plan?: TrashPlan
   document.body.dataset.catalogBusy = 'true';
   $('app-shell').inert = true;
   ++epoch; ++selectionEpoch; ++viewEpoch; ++qualityEpoch;
+  libraryZoom.clear();
   clearTimeout(searchTimer);
   thumbnailJobs.clear();
   let failure: unknown, status = '', problems = '';
@@ -608,6 +618,7 @@ async function setModule(name: Module, throwErrors = false) {
   $('sidebar').hidden = !sidebarVisible[name];
   updatePanelButton('sidebar');
   ++viewEpoch; ++qualityEpoch;
+  libraryZoom.clear();
   if (!isDevelop) { $('full-image').hidden = true; visibleDevelopSource.clear(); clearDevelopRegion(); }
   $('library-inspector').hidden = true;
   document.body.classList.toggle('develop-mode', isDevelop);
@@ -619,9 +630,11 @@ async function setModule(name: Module, throwErrors = false) {
   }
   document.title = 'OpenRoom — ' + (isDevelop ? t("現像") : t("ライブラリ"));
   void setWindowTitle(document.title).catch(showError);
-  $('high-quality').textContent = isDevelop ? t("原寸で読み込む") : t("現像で原本を表示");
-  $('high-quality').title = isDevelop ? t("表示倍率を保ったまま原寸で読み込む") : t("現像画面を開いて原本を読み込む");
-  if (isDevelop) review.show('', [], null);
+  $('high-quality').hidden = !isDevelop;
+  if (isDevelop) {
+    $('view-message').hidden = true;
+    review.show('', [], null);
+  }
   const activation = develop.activate(isDevelop, items[selected] || null);
   if (isDevelop) await setViewMode('loupe', true);
   await activation;
@@ -768,6 +781,7 @@ async function refresh(keepId: number | null = null, throwErrors = false, { rest
   const fallbackIndex = develop.active && items[selected]?.id === keepId ? selected : 0;
   const token = ++epoch;
   ++viewEpoch;
+  libraryZoom.clear();
   invoke('cancel_preview').catch(showError);
   items = [];
   adjustedPhotos.clear();
@@ -961,7 +975,7 @@ function photoTile(index: number, film: boolean, style: CSSProperties) {
   const tile = <PhotoTile key={key} photo={item} index={index} film={film} selected={selectedPhotos.has(item.id)} active={selected === index}
     adjusted={adjustedPhotos.has(item.id)} visible={() => index >= range.visibleStart && index < range.visibleEnd}
     style={film ? style : undefined} source={convertFileSrc} load={loadThumbnail} sizeLabel={bytes(item.size)}
-    select={event => selectPhoto(index, event)} menu={event => { photoMenu(index, event).catch(showError); }}
+    select={event => selectPhoto(index, event, film)} menu={event => { photoMenu(index, event).catch(showError); }}
     open={async preview => {
       if (items[index] !== item) return;
       if ((selected !== index || (!review.active && selectedPhotos.size > 1)) && !await selectPhoto(index)) return;
@@ -1217,7 +1231,7 @@ async function scan(targets: { id: number | null; folder?: string }[]) {
   }
 }
 
-async function selectPhoto(index: number, event: { reviewFocus?: boolean; metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean } = {}) {
+async function selectPhoto(index: number, event: { reviewFocus?: boolean; metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean } = {}, fromFilm = false) {
   if (!items[index]) return false;
   if (review.active) {
     if (event.reviewFocus && items[selected]?.id === items[index].id) return true;
@@ -1229,7 +1243,7 @@ async function selectPhoto(index: number, event: { reviewFocus?: boolean; metaKe
       selectedPhotos.add(id);
       selected = index;
     }
-    ensureFilmVisible(); updateSelection(); syncReview(); draw();
+    ensureFilmVisible(); updateSelection(); syncReview(fromFilm); draw();
     return true;
   }
   if (event.metaKey || event.ctrlKey) {
@@ -1444,9 +1458,11 @@ function updateNavigation() {
   const next = index + (items[index + 1]?.id === review.referenceId && review.comparing ? 2 : 1);
   $('film-previous').disabled = index < 0 || previous < 0;
   $('film-next').disabled = index < 0 || (next >= items.length && !hasMore);
+  if (review.comparing) $('compare-promote').disabled = index < 0 || (index + 1 >= items.length && !hasMore);
 }
 async function setViewMode(mode: ViewMode, changeAllowed = false, tilePreview: Preview | null = null) {
   if (develop.active && mode !== 'loupe') { await setModule('library'); if (develop.active) return; }
+  if (mode === 'compare' && review.comparing) return;
   if (!changeAllowed && !await allowChange()) return;
   if (mode === 'compare' || mode === 'survey') {
     if (selected >= 0) selectedPhotos.add(items[selected].id);
@@ -1457,6 +1473,15 @@ async function setViewMode(mode: ViewMode, changeAllowed = false, tilePreview: P
     }
   }
   if (viewMode === 'grid' && mode !== 'grid') gridView.render(null);
+  if (mode !== 'loupe' && viewMode === 'loupe') {
+    libraryZoom.clear();
+    zoom = 0;
+    $('full-image').onload = $('full-image').onerror = null;
+    $('full-image').removeAttribute('src');
+    $('full-image').hidden = true;
+    libraryImageKey = null;
+    currentPreview = null;
+  }
   viewMode = mode;
   $('viewport').hidden = mode !== 'grid';
   $('viewer').hidden = mode !== 'loupe';
@@ -1497,6 +1522,8 @@ async function displayPhoto(tilePreview: Preview | null = null) {
   if (!item || viewMode !== 'loupe') return;
   const token = ++viewEpoch;
   const image = $('full-image');
+  libraryZoom.clear();
+  image.onload = image.onerror = null;
   currentPreview = null;
   const warm = largePreviews.get(`${itemKey(item)}:1600`) ?? readyThumbnails.get(itemKey(item)) ?? tilePreview;
   if(warm) setPreviewImage(warm, itemKey(item));
@@ -1537,6 +1564,24 @@ async function showLarge(item: Photo, bound: number, token: number, viewVersion:
     }).catch(showError);
   };
   setPreviewImage(result, itemKey(item));
+  syncLibraryZoom();
+}
+function syncLibraryZoom() {
+  const item = items[selected], fit = currentPreview;
+  if (develop.active || viewMode !== 'loupe' || !item || !fit) return;
+  const token = viewEpoch;
+  const {width, height} = loupeViewport();
+  const [w, h] = librarySize(fit);
+  const enlarged = zoom > 0 && zoom > Math.min(width / w, height / h);
+  libraryZoom.update(item.id, fit, enlarged, frame => {
+    if (token !== viewEpoch) return;
+    $('view-message').hidden = true;
+    setPreviewImage(frame, itemKey(item));
+  }, message => {
+    if (token !== viewEpoch) return;
+    $('view-message').textContent = message;
+    $('view-message').hidden = false;
+  });
 }
 async function highQuality(whole = false) {
   if (develop.active) develop.highQuality(whole, sharpTile && tileCoversView());
@@ -1552,8 +1597,12 @@ function setPreviewImage(preview: Preview, libraryKey: string | null = null) {
   const anchor = sameBox ? null : pendingPhotoAnchor || capturePhotoAnchor(zoomAnchor);
   if (!sameBox) {
     pendingPhotoAnchor = null;
-    image.width = preview.render_width;
-    image.height = preview.render_height;
+    if (develop.active) {
+      image.width = preview.render_width;
+      image.height = preview.render_height;
+    } else {
+      [image.width, image.height] = librarySize(preview);
+    }
   }
   const src = preview.inline_image ?? convertFileSrc(preview.path);
   if (image.getAttribute('src') !== src || (image.complete && !image.naturalWidth)) image.src = src;
@@ -1657,10 +1706,10 @@ function chooseZoom(value: number) {
   else {
     // The navigator has no pointer on the photo. Center the first zoom and keep
     // the visible subject fixed when switching between magnifications.
-    const anchor = value && develop.active ? capturePhotoAnchor() : null;
+    const anchor = value ? capturePhotoAnchor() : null;
     zoom = value;
     applyZoom();
-    if (value && develop.active && !$('full-image').hidden) {
+    if (value && !$('full-image').hidden) {
       const area = $('image-area'), rect = area.getBoundingClientRect();
       positionZoomAnchor(anchor ?? {
         x: .5, y: .5,
@@ -1670,6 +1719,7 @@ function chooseZoom(value: number) {
       if (visibleTile) checkTileCoverage();
     }
     if (!zoom) develop.fitToView();
+    syncLibraryZoom();
   }
 }
 function capturePhotoAnchor(at: Anchor | null = null) {
@@ -1713,6 +1763,7 @@ function pinchZoom(factor: number, clientX: number, clientY: number) {
   zoom = next;
   applyZoom();
   positionZoomAnchor({ x, y, clientX, clientY });
+  syncLibraryZoom();
   if (develop.active && nativeCrop && !visibleTile && image.naturalWidth !== nativeCrop[2]) {
     clearTimeout(panTimer);
     panTimer = setTimeout(() => { if (develop.active && zoom && !visibleTile) develop.highQuality(); }, 100);
@@ -1880,7 +1931,7 @@ $('compare-view').onclick = () => setViewMode('compare');
 $('survey-view').onclick = () => setViewMode('survey');
 $('film-previous').onclick = () => navigate(-1);
 $('film-next').onclick = () => navigate(1);
-$('high-quality').onclick = () => develop.active ? highQuality(true) : setModule('develop');
+$('high-quality').onclick = () => highQuality(true);
 $('zoom-in').onclick = () => { if (review.comparing) review.zoomBy(1.5); else chooseZoom(Math.min(4, zoom ? zoom * 1.5 : 1)); highQuality(); };
 $('zoom-out').onclick = () => { if (review.comparing) review.zoomBy(1 / 1.5); else chooseZoom(zoom > .3 ? zoom / 1.5 : 0); };
 for (const [button, scale] of navigatorZoom) button.onclick = () => {
@@ -1935,6 +1986,7 @@ loupeImage.onclick = event => {
   const viewport = area.getBoundingClientRect();
   zoom = zoom ? 0 : 1;
   applyZoom();
+  syncLibraryZoom();
   if (!zoom) develop.fitToView();
   if (!zoom || !image.width || !image.height) return;
   positionZoomAnchor({
@@ -1974,7 +2026,10 @@ filmstrip.addEventListener('wheel', event => {
   if (filmstrip.scrollLeft !== previous) event.preventDefault();
 }, { passive: false });
 new ResizeObserver(scheduleDraw).observe($('workspace'));
-new ResizeObserver(applyZoom).observe($('image-area'));
+new ResizeObserver(() => {
+  applyZoom();
+  if (zoom) syncLibraryZoom();
+}).observe($('image-area'));
 const navigatorObserver = new ResizeObserver(updateNavigatorViewport);
 for (const id of ['full-image', 'navigator-image', 'image-area']) navigatorObserver.observe($(id));
 $('image-area').addEventListener('scroll', () => { updateNavigatorViewport(); checkTileCoverage(); }, { passive: true });

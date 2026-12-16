@@ -72,7 +72,7 @@ fn load_runtime() -> Result<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         use windows::{Win32::System::LibraryLoader::SetDllDirectoryW, core::HSTRING};
-        // Only this worker needs the app-local VC runtime and delay-loaded DirectML.
+        // Only this worker needs the AI directory for delay-loaded DirectML.
         let directory = library.parent().context("Missing runtime directory")?;
         unsafe { SetDllDirectoryW(&HSTRING::from(directory.as_os_str())) }?;
     }

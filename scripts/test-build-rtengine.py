@@ -110,6 +110,20 @@ class BuildTests(unittest.TestCase):
                 build.apply_engine_patches(root, [first, second])
                 self.assertEqual(source.read_bytes(), latest.encode())
                 self.assertEqual(lens.read_bytes(), final_lens)
+            # A later edit to the already-replaced insertion must not bring
+            # back the first patch's copy of the same function.
+            subprocess.run([*git, "add", "lens"], check=True)
+            updated_lens = final_lens.replace(b"rgb", b"cached rgb")
+            lens.write_bytes(updated_lens)
+            third = root / "third.patch"
+            third.write_bytes(subprocess.check_output([*git, "diff", "--", "lens"]))
+            lens.write_bytes(final_lens)
+            source.write_bytes(original.encode())
+            for _ in range(2):
+                build.apply_engine_patches(root, [first, second, third])
+                self.assertEqual(lens.read_bytes(), updated_lens)
+                self.assertEqual(source.read_bytes(), latest.encode())
+            lens.write_bytes(final_lens)
             conflict = latest.replace("early fix", "local edit")
             source.write_bytes(conflict.encode())
             with self.assertRaisesRegex(RuntimeError, "outside the recorded patches"):

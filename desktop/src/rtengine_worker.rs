@@ -8,7 +8,7 @@ use std::{
     borrow::Cow,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::{Mutex, atomic::{AtomicBool, Ordering}, mpsc},
     time::{Duration, Instant},
 };
@@ -25,6 +25,8 @@ use pipe::WorkerInput;
 struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     library: Option<bool>,
+    #[serde(default)]
+    retain_wb: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     camera_saturation: Option<f32>,
     #[serde(default)]
@@ -70,9 +72,15 @@ struct Worker {
     output: mpsc::Receiver<Frame>,
     reader: Option<std::thread::JoinHandle<()>>,
     loaded: Option<(PathBuf, u32, u64, std::time::SystemTime)>,
+    draft_only: bool,
     source_id: Option<String>,
 }
 const KEEP_WARM: Duration = Duration::from_secs(180);
+
+fn can_handoff(source: &Path) -> bool {
+    engine::is_native_raw(source)
+        && !source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("srf"))
+}
 
 #[derive(Default)]
 struct Workers {
@@ -101,8 +109,7 @@ impl Workers {
         });
         if sleeper.is_err() { *self = Self::default(); }
     }
-    fn select(&mut self, source: &Path, bound: u32) {
-        if bound != 384 { return; }
+    fn select_draft(&mut self, source: &Path) {
         if !engine::is_native_raw(source) || !crate::preview_queue::raw_cache_headroom() {
             self.previous = None;
             return;
@@ -116,6 +123,22 @@ impl Workers {
             std::mem::swap(&mut self.current, &mut self.previous);
         } else if self.previous.as_ref().is_some_and(loaded) {
             self.current = self.previous.take();
+        }
+    }
+
+    // Only called with FULL locked. Never wait for a draft or displace a live
+    // decoder for the same photo. The worker owns the RAW, so no pixels move.
+    fn take_selected(&mut self, source: &Path) {
+        if self.current.as_ref().and_then(|w| w.loaded.as_ref()).is_some_and(|key| key.0 == source)
+            || !can_handoff(source)
+        {
+            return;
+        }
+        let Ok(mut draft) = INTERACTIVE.try_lock() else { return };
+        if draft.current.as_ref().is_some_and(|w| w.source_id.is_some()) && source_ready(&draft, source) {
+            let selected = draft.current.take();
+            drop(draft);
+            self.current = selected;
         }
     }
 }
@@ -191,6 +214,20 @@ fn read_base(reader: &mut impl Read, info: BaseInfo, bytes: usize) -> Result<Wor
         .context("Invalid resident image")?;
     Ok(WorkingImage { pixels, info })
 }
+
+fn frame_pipe() -> (Option<ChildStdout>, Stdio) {
+    // Darwin's small pipe buffers cause frequent context switches for multi-MB
+    // frames. Keep the regular pipe if the OS refuses either buffer size.
+    #[cfg(target_os = "macos")]
+    if let Ok((reader, writer)) = WorkerInput::pair()
+        && socket2::SockRef::from(&reader).set_recv_buffer_size(512 * 1024).is_ok()
+        && socket2::SockRef::from(&writer).set_send_buffer_size(512 * 1024).is_ok()
+    {
+        return (Some(OwnedFd::from(reader).into()), OwnedFd::from(writer).into());
+    }
+    (None, Stdio::piped())
+}
+
 impl Worker {
     fn start(import: bool) -> Result<Self> {
         let _start = engine::timing::start("worker-start");
@@ -202,6 +239,7 @@ impl Worker {
         };
         #[cfg(target_os = "windows")]
         let child_input = Stdio::piped();
+        let (reader, child_output) = frame_pipe();
         let mut child = Command::new(crate::media::worker_executable()?)
             .arg(if import {
                 "--rtengine-import"
@@ -212,8 +250,9 @@ impl Worker {
             .env("OMP_NUM_THREADS", if import { "4" } else { "8" })
             .env("OMP_MAX_ACTIVE_LEVELS", "1")
             .env("OPENROOM_OVERVIEW_INTERRUPT", "1")
+            .envs((!import).then_some(("OPENROOM_CACHE_WB", "1")))
             .stdin(child_input)
-            .stdout(Stdio::piped())
+            .stdout(child_output)
             .stderr(Stdio::inherit())
             .spawn()?;
         #[cfg(target_os = "windows")]
@@ -224,9 +263,7 @@ impl Worker {
                 .context("Missing rtengine worker stdin")?,
         );
         let mut stdout = BufReader::new(
-            child
-                .stdout
-                .take()
+            reader.or_else(|| child.stdout.take())
                 .context("Missing rtengine worker stdout")?,
         );
         let (send, output) = mpsc::sync_channel(1);
@@ -245,6 +282,7 @@ impl Worker {
             output,
             reader: Some(reader),
             loaded: None,
+            draft_only: false,
             source_id: None,
         })
     }
@@ -325,6 +363,7 @@ impl Worker {
                 Ok(result) => {
                     if result.is_ok() {
                         self.loaded = Some(key);
+                        self.draft_only = request.bound == 384 && !request.shared_draft;
                     }
                     return result;
                 }
@@ -363,6 +402,7 @@ pub fn render(
     match request(
         &mut Request {
             library: Some(false),
+            retain_wb: false,
             camera_saturation: working.info.camera_saturation,
             region: None,
             display_file: None,
@@ -396,6 +436,7 @@ pub fn prepare(
     match request(
         &mut Request {
             library: Some(false),
+            retain_wb: false,
             camera_saturation,
             region: None,
             display_file: None,
@@ -434,7 +475,11 @@ fn request(
         &FULL
     };
     let mut worker = lock_workers(slot, cancelled)?;
-    worker.select(&request.source, request.bound);
+    if request.bound == 384 {
+        worker.select_draft(&request.source);
+    } else if !request.prepare && working.is_none() {
+        worker.take_selected(&request.source);
+    }
     let result = exchange(&mut worker.current, false, request, working, interrupt);
     worker.used(slot);
     ensure!(!cancelled(), "現像対象が変更されました。");
@@ -503,18 +548,14 @@ pub(super) fn warm_interactive(
     let source = source.canonicalize()?;
     if working.is_none() {
         // The selected RAW already has an active or ready display decoder.
-        if FULL.try_lock().map_or(true, |slot| full_source_ready(&slot, &source)) { return Ok(()); }
+        if FULL.try_lock().map_or(true, |slot| source_ready(&slot, &source)) { return Ok(()); }
     }
     let Ok(mut worker) = INTERACTIVE.try_lock() else {
         return Ok(());
     };
-    let metadata = std::fs::metadata(&source)?;
-    let key = (source.clone(), 384, metadata.len(), metadata.modified()?);
-    worker.select(&source, 384);
-    if worker.current.as_ref().is_some_and(|worker|
-        worker.loaded.as_ref() == Some(&key)
-            && worker.source_id == crate::library_previews::file_id(&source)
-    ) {
+    worker.select_draft(&source);
+    // A selected library preview may already have the high-quality projection.
+    if source_ready(&worker, &source) {
         return Ok(());
     }
     let mut warmup = raw_request(source, 384, camera_saturation(), settings);
@@ -526,6 +567,7 @@ pub(super) fn warm_interactive(
 fn raw_request(source: PathBuf, bound: u32, camera_saturation: Option<f32>, settings: &Settings) -> Request {
     Request {
         library: Some(false),
+        retain_wb: false,
         region: None,
         display_file: None,
         shared_draft: false,
@@ -554,13 +596,17 @@ pub(super) fn display_ready(source: &Path, cancelled: &(dyn Fn() -> bool + Sync)
 }
 
 fn full_source_ready(slot: &Workers, source: &Path) -> bool {
+    slot.current.as_ref().is_some_and(|worker| !worker.draft_only) && source_ready(slot, source)
+}
+
+fn source_ready(slot: &Workers, source: &Path) -> bool {
+    let Some(worker) = &slot.current else { return false };
+    let Some((path, _, len, time)) = &worker.loaded else { return false };
+    if path != source { return false; }
     let Ok(metadata) = source.metadata() else { return false };
     let Ok(modified) = metadata.modified() else { return false };
-    slot.current.as_ref().is_some_and(|worker| {
-        worker.loaded.as_ref().is_some_and(|(path, _, len, time)|
-            path == source && *len == metadata.len() && *time == modified)
-            && worker.source_id == crate::library_previews::file_id(source)
-    })
+    *len == metadata.len() && *time == modified
+        && worker.source_id == crate::library_previews::file_id(source)
 }
 
 #[cfg(test)]
@@ -583,14 +629,21 @@ pub(super) fn raw_view(source: &Path, bound: u32, camera_saturation: Option<f32>
     if interactive && bound == 384 {
         // An interrupted display edit can still be draining. Don't decode the same
         // sensor from scratch when the only warm worker is briefly busy.
-        let display = match FULL.try_lock() {
+        let mut display = match FULL.try_lock() {
             Ok(worker) => Some(worker),
-            Err(_) if INTERACTIVE.try_lock().is_ok_and(|s| full_source_ready(&s, &input.source)) => None,
+            Err(_) if INTERACTIVE.try_lock().is_ok_and(|s| source_ready(&s, &input.source)) => None,
             Err(_) => Some(lock_workers(&FULL, cancelled)?),
         };
-        if let Some(mut workers) = display.filter(|s| full_source_ready(s, &input.source)) {
-            input.shared_draft = true;
-            ensure!(!cancelled(), "現像対象が変更されました。");
+        ensure!(!cancelled(), "現像対象が変更されました。");
+        if let Some(workers) = display.as_mut() {
+            workers.take_selected(&input.source);
+        }
+        // After idle eviction, start with a fast demosaic in the display process.
+        // Release can then reuse the sensor even if it arrives during the first drag.
+        if let Some(mut workers) = display.filter(|s| source_ready(s, &input.source)
+            || (s.current.is_none() && INTERACTIVE.try_lock().is_ok_and(|draft|
+                draft.current.is_none() && draft.previous.is_none()))) {
+            input.shared_draft = workers.current.as_ref().is_some_and(|worker| !worker.draft_only);
             let frame = exchange(&mut workers.current, false, &mut input, None, interrupt)?;
             workers.used(&FULL);
             ensure!(!cancelled(), "現像対象が変更されました。");
@@ -633,6 +686,7 @@ pub(super) fn try_prefetch_selected(
 ) -> Result<Option<(RenderedImage, BaseInfo)>> {
     let Ok(mut workers) = FULL.try_lock() else { return Ok(None) };
     let mut input = raw_request(source.canonicalize()?, 1600, gain, settings);
+    workers.take_selected(&input.source);
     let response = exchange(&mut workers.current, false, &mut input, None, cancelled)?;
     workers.used(&FULL);
     raw_result(response, &input.source).map(Some)
@@ -669,6 +723,7 @@ pub fn library(
         ensure!(!cancelled(), "Library preview cancelled");
         let mut request = raw_request(source.to_owned(), 1600, gain, settings);
         request.library = Some(true);
+        request.retain_wb = selected() && can_handoff(source);
         let reply = exchange(slot, true, &mut request, None, cancelled).or_else(|error| {
             // Decoder errors arrive as a complete error frame. Retry only a broken transport.
             use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
@@ -701,11 +756,11 @@ pub fn library(
             render_height: frame.info.height as usize,
         };
         // Pass the decoded RAW to the selected photo's editor while the library encodes its pixels.
-        if selected() && engine::is_native_raw(source) && slot.as_ref().is_some_and(|w| w.source_id.is_some())
-            && !source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("srf"))
+        if selected() && can_handoff(source) && slot.as_ref().is_some_and(|w| w.source_id.is_some())
+            && !FULL.try_lock().is_ok_and(|display| full_source_ready(&display, source))
             && let Ok(mut editor) = INTERACTIVE.try_lock()
         {
-            editor.select(source, 384);
+            editor.select_draft(source);
             let ready = editor.current.as_ref().is_some_and(|w|
                 w.loaded.as_ref().is_some_and(|k| k.0 == source && k.1 == 384)
                 && w.source_id == crate::library_previews::file_id(source));
@@ -725,7 +780,7 @@ pub fn library(
     Some(if batch { IMPORT.with_borrow_mut(render) } else { render(&mut None) })
 }
 
-pub fn run(import: bool) -> Result<()> {
+fn render_pool(import: bool) -> Result<rayon::ThreadPool> {
     let threads = if import {
         4
     } else {
@@ -733,9 +788,13 @@ pub fn run(import: bool) -> Result<()> {
             .map_or(4, usize::from)
             .min(8)
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()?;
+    Ok(rayon::ThreadPoolBuilder::new().num_threads(threads).build()?)
+}
+
+pub fn run(import: bool) -> Result<()> {
+    let mut background = import;
+    let mut retaining_wb = !import;
+    let mut pool = render_pool(background)?;
     let mut input = BufReader::new(std::io::stdin().lock());
     // The native engine redirects stdout during each call. A long-lived Windows
     // StdoutLock can keep writing to the handle from the previous frame.
@@ -778,6 +837,16 @@ pub fn run(import: bool) -> Result<()> {
             None
         };
         let import = request.library.unwrap_or(import);
+        // A selected photo can keep its WB grid without raising the batch's
+        // thread limit. Switch both pools only on a permanent editor handoff.
+        if background && (!import || retaining_wb != request.retain_wb) {
+            if !import {
+                pool = render_pool(false)?;
+                background = false;
+            }
+            retaining_wb = !import || request.retain_wb;
+            engine::set_preview_limits(pool.current_num_threads(), retaining_wb)?;
+        }
         // A wakeup sent immediately after the JSON may already be in the
         // buffered reader, where the native pipe poll cannot see it.
         let interrupted = request.shared_draft && request.bound == 384 && request.region.is_none()
@@ -914,6 +983,16 @@ pub fn run(import: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Simulate idle eviction without touching the reaper timers.
+    fn clear_workers() {
+        for slot in [&FULL, &INTERACTIVE] {
+            let mut workers = slot.lock().unwrap();
+            workers.current = None;
+            workers.previous = None;
+        }
+    }
+
     #[test]
     #[ignore = "requires AE_TEST_EXECUTABLE pointing to the shipped rtengine worker"]
     fn resident_worker_recovers_after_exit_and_cancellation() {
@@ -999,6 +1078,33 @@ mod tests {
         });
         assert_eq!(FULL.lock().unwrap().current.as_ref().unwrap().child.id(), pid);
         assert!(first == tile(&settings));
+    }
+
+    #[test]
+    #[ignore = "requires AE_TEST_EXECUTABLE and AE_PREVIEW_PHOTO pointing to a RAW"]
+    fn cold_drag_keeps_fast_drafts_and_reuses_the_sensor_on_release() {
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
+        let settings = Settings { exposure: 0.5, ..Default::default() };
+        let draft = || raw_view(&source, 384, Some(1.1), &settings, None, true, &|| false, &|| false).unwrap().0.image;
+        let display = || raw_preview(&source, 1600, Some(1.1), &settings, &|| false).unwrap().0.image;
+        let pid = || FULL.lock().unwrap().current.as_ref().unwrap().child.id();
+        clear_workers();
+        let started = Instant::now();
+        let first = draft();
+        let original = pid();
+        assert!(!display_ready(&source, &|| false).unwrap());
+        assert!(draft() == first);
+        let dragged = started.elapsed();
+        let settled = display();
+        println!("Cold drafts: {dragged:?}, through release: {:?}", started.elapsed());
+        assert!(display_loaded(&source));
+        assert_eq!(pid(), original);
+        assert!(INTERACTIVE.lock().unwrap().current.is_none());
+        FULL.lock().unwrap().current = None;
+        assert!(display() == settled);
+        FULL.lock().unwrap().current = None;
+        assert!(raw_preview(&source, 384, Some(1.1), &settings, &|| false).unwrap().0.image == first);
+        INTERACTIVE.lock().unwrap().current = None;
     }
 
     #[test]
@@ -1172,12 +1278,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires AE_TEST_EXECUTABLE and AE_PREVIEW_PHOTO pointing to a RAW"]
+    fn idle_draft_is_reused_on_release_without_waiting_for_a_busy_slot() {
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap()).canonicalize().unwrap();
+        clear_workers();
+        let gain = Some(1.1);
+        let settings = Settings::default();
+        warm_interactive(&source, &settings, None, || gain, &|| false).unwrap();
+        let pid = {
+            let mut display = FULL.lock().unwrap();
+            let draft = INTERACTIVE.lock().unwrap();
+            display.take_selected(&source);
+            assert!(display.current.is_none());
+            draft.current.as_ref().unwrap().child.id()
+        };
+        let (frame, _) = raw_preview(&source, 1600, gain, &settings, &|| false).unwrap();
+        assert!(INTERACTIVE.lock().unwrap().current.is_none());
+        assert_eq!(FULL.lock().unwrap().current.take().unwrap().child.id(), pid);
+        let (fresh, _) = raw_preview(&source, 1600, gain, &settings, &|| false).unwrap();
+        assert!(frame.image == fresh.image);
+        FULL.lock().unwrap().current = None;
+    }
+
+    #[test]
+    #[ignore = "requires AE_TEST_EXECUTABLE and AE_PREVIEW_PHOTO pointing to a RAW"]
+    fn selected_import_keeps_the_display_sensor_and_matches_a_fresh_edit() {
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap()).canonicalize().unwrap();
+        clear_workers();
+        let settings = Settings::default();
+        let gain = Some(1.1);
+        begin_batch();
+        let (rgb, _, _) = library(&source, &settings, gain, &|| false, &|| true).unwrap().unwrap();
+        warm_interactive(&source, &settings, None, || panic!("already decoded"), &|| false).unwrap();
+        let pid = INTERACTIVE.lock().unwrap().current.as_ref().unwrap().child.id();
+        // Even an otherwise identical file must not be reused after replacement.
+        {
+            let mut full = FULL.lock().unwrap();
+            let id = INTERACTIVE.lock().unwrap().current.as_mut().unwrap().source_id.replace("stale".into());
+            full.take_selected(&source);
+            assert!(full.current.is_none());
+            INTERACTIVE.lock().unwrap().current.as_mut().unwrap().source_id = id;
+        }
+        let started = Instant::now();
+        let (display, _) = try_prefetch_selected(&source, gain, &settings, &|| false).unwrap().unwrap();
+        println!("Display after selected import: {:?}", started.elapsed());
+        assert!(INTERACTIVE.lock().unwrap().current.is_none());
+        assert_eq!(FULL.lock().unwrap().current.as_ref().unwrap().child.id(), pid);
+        assert!(openroom_media::into_preview_rgb(display.image).unwrap() == rgb);
+        let edit = Settings { raw_temperature: Some(5100.), exposure: 0.5, ..settings };
+        let (actual, _) = raw_preview(&source, 2560, gain, &edit, &|| false).unwrap();
+        assert_eq!(FULL.lock().unwrap().current.take().unwrap().child.id(), pid);
+        let (expected, _) = raw_preview(&source, 2560, gain, &edit, &|| false).unwrap();
+        assert!(actual.image == expected.image);
+        FULL.lock().unwrap().current = None;
+    }
+
+    #[test]
     #[ignore = "requires the shipped worker and two RAW fixtures"]
     fn selected_import_and_return_preserve_interactive_pixels() {
         let photo = |var| PathBuf::from(std::env::var_os(var).unwrap()).canonicalize().unwrap();
         let a = photo("AE_PREVIEW_PHOTO");
         let b = photo("AE_SECOND_PREVIEW_PHOTO");
         let edit = Settings { exposure: 0.5, ..Default::default() };
+        clear_workers();
         begin_batch();
         let (_, _, gain) = library(&a, &Settings::default(), None, &|| false, &|| true).unwrap().unwrap();
         let active_pid = || INTERACTIVE.lock().unwrap().current.as_ref().unwrap().child.id();

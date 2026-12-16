@@ -34,6 +34,8 @@ class WindowsUpdates(unittest.TestCase):
         self.assertTrue(config['plugins']['updater']['requireSignedVersion'])
         self.assertNotEqual(windows['plugins']['updater']['pubkey'], config['plugins']['updater']['pubkey'])
         self.assertEqual(windows['bundle']['targets'], ['nsis'])
+        # NSIS uses the publisher and product to find the installation of pre-rename versions.
+        self.assertEqual((windows['bundle']['publisher'], config['productName']), ('advanced-explorer', 'OpenRoom'))
         self.assertEqual(windows['bundle']['windows']['nsis']['installMode'], 'currentUser')
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)

@@ -1,5 +1,6 @@
 {
   "bundle": {
+    "publisher": "advanced-explorer",
     "targets": [
       "nsis"
     ],

@@ -307,7 +307,7 @@ async function run() {
               window.failImageOnce = false; window.failedPreview = preview; rejectedPreviews.add(preview);
             }
             if (rejectedPreviews.has(preview)) return '/missing-preview.png';
-            const match = /^preview-(\d+)-(\d+)/.exec(preview);
+            const match = /^preview-(\d+)-(\d+)/.exec(preview.replace(/^original-(\d+)$/, 'preview-$1-6000'));
             const portrait = !match || Number(match[1]) % 2 === 1;
             const bound = match ? Number(match[2]) : 720;
             const width = portrait ? Math.round(bound * 2 / 3) : bound;
@@ -561,6 +561,12 @@ async function run() {
               return { 'カメラ': `Camera ${args.id}`, 'ISO': '400', '絞り': 'f/2.8', ...(args.id === 1 ? {'焦点距離':'24 mm', 'シャッター速度':'1/250 秒'} : {}) };
             }
             if (command === 'preview') {
+              if (args.large && args.bound === 0) {
+                if (window.holdLibraryOriginal === args.id) await new Promise(resolve => { window.releaseLibraryOriginal = resolve; });
+                if (window.failLibraryOriginal === args.id) throw Error('Original unavailable');
+                const size = previewSize(args.id, 6000);
+                return {path:`original-${args.id}`, ...size, render_width:size.width, render_height:size.height};
+              }
               if (!args.large && window.thumbnailGate) await window.thumbnailGate;
               if (location.search.includes('cameraThumbnail') && !args.large
                   && args.id === Number(new URLSearchParams(location.search).get('cameraThumbnail') || 1)) {
@@ -632,6 +638,7 @@ async function run() {
               return {path, inline_image:window.__TAURI__.core.convertFileSrc(path)};
             }
             if (command === 'develop_preview') {
+              if (window.previewFailures?.length) throw window.previewFailures.shift();
               if (window.failDevelopPreview) throw Error('Injected preview failure');
               if (window.holdFitUpgrade && (args.bound > 1600 || args.bound === 0)) await window.holdFitUpgrade;
               if (window.holdDevelopPreview) await new Promise(resolve => {
@@ -732,6 +739,7 @@ async function run() {
     }
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.locator('#full-image:not([hidden])').waitFor();
+    if (process.argv.includes('--review')) { await require('./test-review-ui.cjs')(page); assert.deepEqual(failures, []); return; }
     if (process.argv.includes('--mcp-settings')) {
       await page.evaluate(() => window.listeners['open-preferences']({payload:null}));
       await page.click('#preferences-ai');
@@ -1265,20 +1273,23 @@ async function run() {
         y: (viewport.top+area.clientTop+area.clientHeight/2-image.top)/image.height,
       };
     });
-    const previewCallsBeforeZoom = await page.evaluate(() => calls.filter(call => call.command === 'preview').length);
+    const originalCalls = () => page.evaluate(() => calls.filter(call => call.command === 'preview' && call.args.bound === 0).length);
+    const beforeZoom = await originalCalls();
     const fittedPhoto = await page.locator('#full-image').boundingBox();
     await page.mouse.click(fittedPhoto.x+fittedPhoto.width*.65, fittedPhoto.y+fittedPhoto.height*.35);
     assert.equal(await page.textContent('#zoom-level'), '100%', 'one photo click must zoom to 100%');
     const clickFocus = await centeredPhotoPoint();
     assert.ok(Math.abs(clickFocus.x-.65)<.002 && Math.abs(clickFocus.y-.35)<.002,
       `library zoom must center the clicked point in both axes: ${JSON.stringify(clickFocus)}`);
-    await page.waitForTimeout(80);
-    assert.equal(await page.evaluate(() => calls.filter(call => call.command === 'preview').length), previewCallsBeforeZoom,
-      'library zoom must keep the stored preview without requesting an original/high-resolution render');
-    assert.ok(await page.evaluate(() => !calls.some(call => call.command === 'preview' && call.args.bound === 4096)));
-    console.log('Library zoom keeps the stored preview and centers the clicked point.');
+    await page.waitForFunction(() => document.querySelector('#full-image').src.includes('original-1') && document.querySelector('#full-image').complete);
+    assert.equal(await originalCalls(), beforeZoom + 1);
+    const fullFocus = await centeredPhotoPoint();
+    assert.ok(Math.abs(fullFocus.x-.65)<.002 && Math.abs(fullFocus.y-.35)<.002, 'the full image retains the clicked point');
+    if (!process.env.AE_UI_PHOTO) assert.deepEqual(await page.locator('#full-image').evaluate(img => [img.naturalWidth,img.naturalHeight,img.offsetWidth,img.offsetHeight]), [4000,6000,4000,6000]);
+    console.log('Library zoom displays original pixels and centers the clicked point.');
     await page.click('#full-image');
     assert.equal(await page.textContent('#zoom-level'), '全体', 'the next photo click must restore fit');
+    await page.waitForFunction(() => document.querySelector('#full-image').src.includes('preview-1-1600'));
     const restoredFit = await fittedBounds();
     assert.ok(Math.abs(restoredFit.width-restoredFit.expectedWidth)<1 && Math.abs(restoredFit.height-restoredFit.expectedHeight)<1,
       'returning from 100% must fit the photo to the stage');
@@ -1662,7 +1673,8 @@ async function run() {
         draggable:[...document.images].some(image => image.draggable)};
     });
     assert.deepEqual(interactions, {panel:false,input:true,selection:'none',metadata:'text',draggable:false});
-    await page.click('#high-quality');
+    assert.equal(await page.locator('#high-quality').isVisible(), false);
+    await page.click('#module-develop');
     await page.waitForFunction(() => window.releaseOriginalLoad);
     assert.equal(await page.locator('#full-image').isVisible(),true,'keep the current library image while development loads');
     assert.equal(await page.locator('#develop-exposure').isEnabled(), true, 'exposure is usable when settings arrive');
@@ -2522,6 +2534,7 @@ async function run() {
     await page.waitForFunction(() => !document.querySelector('#full-image').hidden && document.querySelector('#view-message').hidden);
     assert.equal(await page.locator('#photo-flags button').count(), 2);
     await page.click('#full-image');
+    await page.waitForFunction(() => document.querySelector('#full-image').src.includes('original-') && document.querySelector('#full-image').complete);
     await page.evaluate(() => {
       window.flagUiBefore = {
         tiles:[...document.querySelectorAll('.film-tile')],

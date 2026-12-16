@@ -125,21 +125,35 @@ def apply_engine_patches(source, patches):
     git = ["git", "-C", str(source)]
     with tempfile.TemporaryDirectory() as directory:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
-        subprocess.run([*git, "read-tree", "HEAD"], env=env, check=True)
-        for patch in patches:
+        def stage(patch):
             subprocess.run([*git, "apply", "--cached", "-"], env=env, check=True,
                            input=patch.read_bytes().replace(b'\r\n', b'\n'))
-        def matches():
-            return subprocess.run([*git, "diff", "--quiet", "--"], env=env).returncode == 0
-        if not matches():
-            # Later patches can replace earlier insertions. Replaying those insertions
-            # on files already at their final contents duplicates code in a warm cache.
-            changed = subprocess.check_output([*git, "diff", "--name-only", "-z", "--"], env=env)
-            include = changed.decode().split("\0")[:-1]
-            for patch in patches:
+        def changed(*paths):
+            names = subprocess.check_output([*git, "diff", "--name-only", "-z", "--", *paths], env=env)
+            return set(os.fsdecode(names).split("\0")[:-1])
+
+        subprocess.run([*git, "read-tree", "HEAD"], env=env, check=True)
+        for patch in patches:
+            stage(patch)
+        pending = changed()
+        if not pending:
+            return
+        # Replaying a replaced insertion can duplicate it when a third patch
+        # updates the same file. Resume each file from its last exact match.
+        # Only compare intermediate states when upgrading an existing cache.
+        resume = {}
+        if subprocess.run([*git, "diff", "--quiet", "HEAD", "--", *pending], env=env).returncode:
+            subprocess.run([*git, "read-tree", "HEAD"], env=env, check=True)
+            for index, patch in enumerate(patches, 1):
+                stage(patch)
+                for path in pending - changed(*pending):
+                    resume[path] = index
+        for index, patch in enumerate(patches):
+            include = [path for path in pending if resume.get(path, 0) <= index]
+            if include:
                 apply_patch(source, patch, verify_combined=True, include=include)
-            if not matches():
-                raise RuntimeError("rtengine source has changes outside the recorded patches")
+        if changed():
+            raise RuntimeError("rtengine source has changes outside the recorded patches")
 
 
 def build_engine(root, bridge, pin, cache, source, build):
@@ -158,7 +172,8 @@ def build_engine(root, bridge, pin, cache, source, build):
                          ("float-preview.patch", "metadata-time.patch", "lens-candidates.patch",
                           "preview-region.patch", "lens-map.patch", "lens-batch.patch", "denoise-region.patch",
                           "decoded-thumbnail.patch", "mosaic-prepare.patch", "amaze-tiles.patch",
-                          "lens-rgb.patch", "portrait-preview.patch", "nikon-he.patch")])
+                          "lens-rgb.patch", "portrait-preview.patch", "nikon-he.patch",
+                          "linear-preview.patch", "fit-preview.patch")])
     common = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DOPENROOM_ENGINE_ONLY=ON", f"-DOPENROOM_BRIDGE_DIR={bridge.as_posix()}",
         "-DWITH_SYSTEM_FMT=ON", "-DWITH_SYSTEM_LIBRAW=ON", "-DWITH_JXL=OFF",

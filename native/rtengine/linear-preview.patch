@@ -1,0 +1,711 @@
+diff --git a/rtengine/FTblockDN.cc b/rtengine/FTblockDN.cc
+--- a/rtengine/FTblockDN.cc
++++ b/rtengine/FTblockDN.cc
+@@ -1310,7 +1310,9 @@
+ 
+                             // calculation for detail recovery blocks
+                             const int numblox_W = ceil((static_cast<float>(width)) / (offset)) + 2 * blkrad;
+-                            const int numblox_H = ceil((static_cast<float>(height)) / (offset)) + 2 * blkrad;
++                            // The first blocks start above the image. Blocks starting at or below
++                            // its bottom edge contribute neither samples nor normalization weights.
++                            const int numblox_H = ceil((static_cast<float>(height)) / (offset)) + blkrad;
+ 
+ 
+ 
+@@ -1419,13 +1421,11 @@
+                                         }
+ 
+                                         //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+-                                        // now process the vblk row of blocks for noise reduction
+-
+-
+-                                        for (int hblk = 0; hblk < numblox_W; ++hblk) {
++                                        // Keep the full padded transform and its edge weights. Only
++                                        // filter the blocks that RGBoutput_tile_row actually reads.
++                                        for (int hblk = 0; hblk < numblox_W - 2 * blkrad; ++hblk) {
+                                             RGBtile_denoise(fLblox, hblk, noisevar_Ldetail);
+-                 //  RGBtile_denoise(fLblox, hblk, noisevar_Ldetail, nbrwt, blurbuffer);
+-                                        }//end of horizontal block loop
++                                        }
+ 
+                                         //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ 
+diff --git a/rtengine/CMakeLists.txt b/rtengine/CMakeLists.txt
+--- a/rtengine/CMakeLists.txt
++++ b/rtengine/CMakeLists.txt
+@@ -120,6 +120,15 @@
+     ${PROCPARAM_SRCS}
+ )
+ 
++if(OPENROOM_ENGINE_ONLY)
++    set_source_files_properties(rtthumbnail.cc PROPERTIES COMPILE_DEFINITIONS OPENROOM_ENGINE_ONLY)
++    # OpenRoom owns scheduling, viewports, presets, and export.
++    list(REMOVE_ITEM RTENGINESOURCEFILES
++        dcrop.cc dynamicprofile.cc improccoordinator.cc ipresize.cc
++        ipsharpenedges.cc previewimage.cc processingjob.cc profilestore.cc
++        refreshmap.cc simpleprocess.cc spot.cc svgrender.cc)
++endif()
++
+ if(LENSFUN_HAS_LOAD_DIRECTORY)
+     set_source_files_properties(
+         rtlensfun.cc PROPERTIES
+diff --git a/rtengine/amaze_demosaic_RT.cc b/rtengine/amaze_demosaic_RT.cc
+--- a/rtengine/amaze_demosaic_RT.cc
++++ b/rtengine/amaze_demosaic_RT.cc
+@@ -454,6 +454,9 @@
+                 for (int rr = 4; rr < rr1 - 4; rr++) {
+                     bool fcswitch = fc(cfarray, rr, 4) & 1;
+ 
++#if defined(__clang__) && defined(__aarch64__)
++#pragma clang loop vectorize_width(4)
++#endif
+                     for (int cc = 4, indx = rr * ts + cc; cc < cc1 - 4; cc++, indx++) {
+ 
+                         //colour ratios in each cardinal direction
+@@ -602,7 +605,48 @@
+ #else
+ 
+                 for (int rr = 4; rr < rr1 - 4; rr++) {
+-                    for (int cc = 4, indx = rr * ts + cc, c = fc(cfarray, rr, cc) & 1; cc < cc1 - 4; cc++, indx++) {
++                    int cc = 4;
++#if defined(__clang__) && defined(__aarch64__)
++                    // Each variance reads the updated sample two positions back. Process
++                    // two neighbours in both directions together, keeping that ordering.
++                    using Quad = float __attribute__((vector_size(16)));
++                    const auto pair = [](const float *h, const float *v) {
++                        return Quad{h[0], h[1], v[0], v[1]};
++                    };
++                    const auto variance = [](Quad a, Quad b, Quad c) {
++                        const Quad sum = a + b + c;
++                        return 3.f * (SQR(a) + SQR(b) + SQR(c)) - SQR(sum);
++                    };
++                    const int greenSite = fc(cfarray, rr, cc) & 1;
++                    const float s = greenSite ? -1.f : 1.f;
++                    const Quad sign{s, -s, s, -s};
++                    for (; cc + 1 < cc1 - 4; cc += 2) {
++                        const int i = rr * ts + cc;
++                        const Quad d = pair(hcd + i, vcd + i);
++                        const Quad alt = pair(hcdalt + i, vcdalt + i);
++                        const Quad var = variance(pair(hcd + i - 2, vcd + i - v2), d, pair(hcd + i + 2, vcd + i + v2));
++                        const Quad avar = variance(pair(hcdalt + i - 2, vcdalt + i - v2), alt, pair(hcdalt + i + 2, vcdalt + i + v2));
++                        const Quad best = avar < var ? alt : d;
++                        const Quad center = pair(cfa + i, cfa + i);
++                        const Quad a = pair(cfa + i - 1, cfa + i - v1);
++                        const Quad b = pair(cfa + i + 1, cfa + i + v1);
++                        const Quad g = center + best * sign;
++                        const Quad lo = a < b ? a : b;
++                        const Quad hi = a > b ? a : b;
++                        const Quad mid = sign * ((g < lo ? lo : (g > hi ? hi : g)) - center);
++                        const Quad t = 3.f * best * sign;
++                        const Quad w = 1.f + t / (eps + g + center);
++                        const Quad blend = w * best + (1.f - w) * mid;
++                        const Quad limited = t < -(g + center) ? mid : blend;
++                        const Quad out = g > clip_pt ? mid : (t < 0.f ? limited : best);
++                        hcd[i] = out[0];
++                        hcd[i + 1] = out[1];
++                        vcd[i] = out[2];
++                        vcd[i + 1] = out[3];
++                        cddiffsq[i + greenSite] = SQR(out[2 + greenSite] - out[greenSite]);
++                    }
++#endif
++                    for (int indx = rr * ts + cc, c = fc(cfarray, rr, cc) & 1; cc < cc1 - 4; cc++, indx++) {
+                         float hcdvar = 3.f * (SQR(hcd[indx - 2]) + SQR(hcd[indx]) + SQR(hcd[indx + 2])) - SQR(hcd[indx - 2] + hcd[indx] + hcd[indx + 2]);
+                         float hcdaltvar = 3.f * (SQR(hcdalt[indx - 2]) + SQR(hcdalt[indx]) + SQR(hcdalt[indx + 2])) - SQR(hcdalt[indx - 2] + hcdalt[indx] + hcdalt[indx + 2]);
+                         float vcdvar = 3.f * (SQR(vcd[indx - v2]) + SQR(vcd[indx]) + SQR(vcd[indx + v2])) - SQR(vcd[indx - v2] + vcd[indx] + vcd[indx + v2]);
+@@ -744,7 +788,11 @@
+ #else
+ 
+                 for (int rr = 6; rr < rr1 - 6; rr++) {
+-                    for (int cc = 6 + (fc(cfarray, rr, 2) & 1), indx = rr * ts + cc; cc < cc1 - 6; cc += 2, indx += 2) {
++#if defined(__clang__) && defined(__aarch64__) && defined(_OPENMP)
++#pragma omp simd simdlen(4)
++#endif
++                    for (int cc = 6 + (fc(cfarray, rr, 2) & 1); cc < cc1 - 6; cc += 2) {
++                        const int indx = rr * ts + cc;
+ 
+                         //compute colour difference variances in cardinal directions
+ 
+@@ -807,9 +855,9 @@
+                 // precompute nyquist
+                 for (int rr = 6; rr < rr1 - 6; rr++) {
+                     int cc = 6 + (fc(cfarray, rr, 2) & 1);
++
++#if defined(__SSE2__) || defined(RT_SIMDE)
+                     int indx = rr * ts + cc;
+-
+-#if defined(__SSE2__) || defined(RT_SIMDE)
+ 
+                     for (; cc < cc1 - 7; cc += 8, indx += 8) {
+                         vfloat valv = (gausso0 * LC2VFU(cddiffsq[indx]) +
+@@ -838,7 +886,11 @@
+ 
+ #endif
+ 
+-                    for (; cc < cc1 - 6; cc += 2, indx += 2) {
++#if defined(__clang__) && defined(__aarch64__) && defined(_OPENMP)
++#pragma omp simd simdlen(4)
++#endif
++                    for (int col = cc; col < cc1 - 6; col += 2) {
++                        const int indx = rr * ts + col;
+                         nyqutest[indx >> 1] = (gaussodd[0] * cddiffsq[indx] +
+                                                gaussodd[1] * (cddiffsq[(indx - m1)] + cddiffsq[(indx + p1)] +
+                                                               cddiffsq[(indx - p1)] + cddiffsq[(indx + m1)]) +
+@@ -1141,7 +1193,12 @@
+ 
+ #else
+ 
+-                    for (int cc = 8 + (fc(cfarray, rr, 2) & 1), indx = rr * ts + cc, indx1 = indx >> 1; cc < cc1 - 8; cc += 2, indx += 2, indx1++) {
++#if defined(__clang__) && defined(__aarch64__) && defined(_OPENMP)
++#pragma omp simd simdlen(4)
++#endif
++                    for (int cc = 8 + (fc(cfarray, rr, 2) & 1); cc < cc1 - 8; cc += 2) {
++                        const int indx = rr * ts + cc;
++                        const int indx1 = indx >> 1;
+ 
+                         //diagonal colour ratios
+                         float crse = xmul2f(cfa[indx + m1]) / (eps + cfa[indx] + (cfa[indx + m2]));
+@@ -1243,7 +1300,12 @@
+ 
+ #else
+ 
+-                    for (int cc = 10 + (fc(cfarray, rr, 2) & 1), indx = rr * ts + cc, indx1 = indx >> 1; cc < cc1 - 10; cc += 2, indx += 2, indx1++) {
++#if defined(__clang__) && defined(__aarch64__) && defined(_OPENMP)
++#pragma omp simd simdlen(4)
++#endif
++                    for (int cc = 10 + (fc(cfarray, rr, 2) & 1); cc < cc1 - 10; cc += 2) {
++                        const int indx = rr * ts + cc;
++                        const int indx1 = indx >> 1;
+ 
+                         //first ask if one gets more directional discrimination from nearby B/R sites
+                         float pmwtalt = xdivf(pmwt[(indx - m1) >> 1] + pmwt[(indx + p1) >> 1] + pmwt[(indx - p1) >> 1] + pmwt[(indx + m1) >> 1], 2);
+@@ -1428,7 +1490,12 @@
+ 
+ #else
+ 
+-                    for (int cc = 14 + (fc(cfarray, rr, 2) & 1), indx = rr * ts + cc, c = 1 - fc(cfarray, rr, cc) / 2; cc < cc1 - 14; cc += 2, indx += 2) {
++#if defined(__clang__) && defined(__aarch64__) && defined(_OPENMP)
++#pragma omp simd simdlen(4)
++#endif
++                    for (int cc = 14 + (fc(cfarray, rr, 2) & 1); cc < cc1 - 14; cc += 2) {
++                        const int indx = rr * ts + cc;
++                        const int c = 1 - fc(cfarray, rr, cc) / 2;
+                         float wtnw = 1.f / (eps + fabsf(Dgrb[c][(indx - m1) >> 1] - Dgrb[c][(indx + m1) >> 1]) + fabsf(Dgrb[c][(indx - m1) >> 1] - Dgrb[c][(indx - m3) >> 1]) + fabsf(Dgrb[c][(indx + m1) >> 1] - Dgrb[c][(indx - m3) >> 1]));
+                         float wtne = 1.f / (eps + fabsf(Dgrb[c][(indx + p1) >> 1] - Dgrb[c][(indx - p1) >> 1]) + fabsf(Dgrb[c][(indx + p1) >> 1] - Dgrb[c][(indx + p3) >> 1]) + fabsf(Dgrb[c][(indx - p1) >> 1] - Dgrb[c][(indx + p3) >> 1]));
+                         float wtsw = 1.f / (eps + fabsf(Dgrb[c][(indx - p1) >> 1] - Dgrb[c][(indx + p1) >> 1]) + fabsf(Dgrb[c][(indx - p1) >> 1] - Dgrb[c][(indx + m3) >> 1]) + fabsf(Dgrb[c][(indx + p1) >> 1] - Dgrb[c][(indx - p3) >> 1]));
+diff --git a/rtengine/array2D.h b/rtengine/array2D.h
+--- a/rtengine/array2D.h
++++ b/rtengine/array2D.h
+@@ -181,6 +181,14 @@
+         width = 0;
+     }
+ 
++    // Unlike free(), discard the backing allocation as well as the rows.
++    void release()
++    {
++        width = 0;
++        std::vector<T*>().swap(rows);
++        std::vector<T>().swap(buffer);
++    }
++
+     // use with indices
+     T * operator[](int index)
+     {
+diff --git a/rtengine/dcp.cc b/rtengine/dcp.cc
+--- a/rtengine/dcp.cc
++++ b/rtengine/dcp.cc
+@@ -2010,6 +2010,10 @@
+     return res;
+ }
+ 
++// Expose the fixed profile tables to the per-pixel color conversion loop.
++#if defined(__clang__) || defined(__GNUC__)
++__attribute__((always_inline))
++#endif
+ inline void DCPProfile::hsdApply(const HsdTableInfo& table_info, const std::vector<HsbModify>& table_base, float& h, float& s, float& v) const
+ {
+     // Apply the HueSatMap. Ported from Adobes reference implementation.
+diff --git a/rtengine/fast_demo.cc b/rtengine/fast_demo.cc
+--- a/rtengine/fast_demo.cc
++++ b/rtengine/fast_demo.cc
+@@ -338,22 +338,24 @@
+ 
+ #else
+ 
+-                    for (int j = left, cc = 0; j < right; j++, cc++) {
+-                        if (fc(cfarray, i, j) == 1) {
+-                            greentile[rr * TS + cc] = rawData[i][j];
+-                        } else {
+-                            //compute directional weights using image gradients
+-                            wtu = INVGRAD((abs(rawData[i + 1][j] - rawData[i - 1][j]) + abs(rawData[i][j] - rawData[i - 2][j]) + abs(rawData[i - 1][j] - rawData[i - 3][j])));
+-                            wtd = INVGRAD((abs(rawData[i - 1][j] - rawData[i + 1][j]) + abs(rawData[i][j] - rawData[i + 2][j]) + abs(rawData[i + 1][j] - rawData[i + 3][j])));
+-                            wtl = INVGRAD((abs(rawData[i][j + 1] - rawData[i][j - 1]) + abs(rawData[i][j] - rawData[i][j - 2]) + abs(rawData[i][j - 1] - rawData[i][j - 3])));
+-                            wtr = INVGRAD((abs(rawData[i][j - 1] - rawData[i][j + 1]) + abs(rawData[i][j] - rawData[i][j + 2]) + abs(rawData[i][j + 1] - rawData[i][j + 3])));
+-
+-                            //store in rgb array the interpolated G value at R/B grid points using directional weighted average
+-                            greentile[rr * TS + cc] = (wtu * rawData[i - 1][j] + wtd * rawData[i + 1][j] + wtl * rawData[i][j - 1] + wtr * rawData[i][j + 1]) / (wtu + wtd + wtl + wtr);
+-                        }
+-
+-                        redtile[rr * TS + cc] = rawData[i][j];
+-                        bluetile[rr * TS + cc] = rawData[i][j];
++                    // Only non-green sites need interpolation. Keep the raw values
++                    // for the other two planes and every second green sample.
++                    const float* input = rawData[i] + left;
++                    std::copy_n(input, right - left, redtile + rr * TS);
++                    std::copy_n(input, right - left, bluetile + rr * TS);
++                    std::copy_n(input, right - left, greentile + rr * TS);
++#if defined(__clang__) && defined(__aarch64__) && defined(_OPENMP)
++#pragma omp simd simdlen(4) private(wtu, wtd, wtl, wtr)
++#endif
++                    for (int j = left + (fc(cfarray, i, left) & 1); j < right; j += 2) {
++                        const int cc = j - left;
++                        //compute directional weights using image gradients
++                        wtu = INVGRAD((abs(rawData[i + 1][j] - rawData[i - 1][j]) + abs(rawData[i][j] - rawData[i - 2][j]) + abs(rawData[i - 1][j] - rawData[i - 3][j])));
++                        wtd = INVGRAD((abs(rawData[i - 1][j] - rawData[i + 1][j]) + abs(rawData[i][j] - rawData[i + 2][j]) + abs(rawData[i + 1][j] - rawData[i + 3][j])));
++                        wtl = INVGRAD((abs(rawData[i][j + 1] - rawData[i][j - 1]) + abs(rawData[i][j] - rawData[i][j - 2]) + abs(rawData[i][j - 1] - rawData[i][j - 3])));
++                        wtr = INVGRAD((abs(rawData[i][j - 1] - rawData[i][j + 1]) + abs(rawData[i][j] - rawData[i][j + 2]) + abs(rawData[i][j + 1] - rawData[i][j + 3])));
++                        //store in rgb array the interpolated G value at R/B grid points using directional weighted average
++                        greentile[rr * TS + cc] = (wtu * rawData[i - 1][j] + wtd * rawData[i + 1][j] + wtl * rawData[i][j - 1] + wtr * rawData[i][j + 1]) / (wtu + wtd + wtl + wtr);
+                     }
+ 
+ #endif
+diff --git a/rtengine/init.cc b/rtengine/init.cc
+--- a/rtengine/init.cc
++++ b/rtengine/init.cc
+@@ -27,11 +27,9 @@
+ #include "curves.h"
+ #include "rawimagesource.h"
+ #include "improcfun.h"
+-#include "improccoordinator.h"
+ #include "dfmanager.h"
+ #include "ffmanager.h"
+ #include "rtthumbnail.h"
+-#include "profilestore.h"
+ #include "rtgui/threadutils.h"
+ #include "rtlensfun.h"
+ #include "metadata.h"
+@@ -76,12 +74,6 @@
+             LFDatabase::init(Glib::build_filename(baseDir, s->lensfunDbBundleDirectory));
+         }
+     }
+-}
+-#ifdef _OPENMP
+-#pragma omp section
+-#endif
+-{
+-    ProfileStore::getInstance()->init(loadAll);
+ }
+ #ifdef _OPENMP
+ #pragma omp section
+@@ -141,20 +133,6 @@
+ 
+ }
+ 
+-StagedImageProcessor* StagedImageProcessor::create (InitialImage* initialImage)
+-{
+-
+-    ImProcCoordinator* ipc = new ImProcCoordinator ();
+-    ipc->assign (initialImage->getImageSource ());
+-    return ipc;
+-}
+-
+-void StagedImageProcessor::destroy (StagedImageProcessor* sip)
+-{
+-
+-    delete sip;
+-}
+-
+ Settings* Settings::create  ()
+ {
+ 
+diff --git a/rtengine/iptransform.cc b/rtengine/iptransform.cc
+--- a/rtengine/iptransform.cc
++++ b/rtengine/iptransform.cc
+@@ -397,10 +397,15 @@
+ 
+     bool locate(const float* xy, int stride, double dx, double dy, int sx, int sy, int width, int height)
+     {
++        // Reject unmapped coordinates and route edges through the full footprint checks.
++        bool valid = true;
+         for (int i = 0; i < 4; ++i) {
+             const double u = xy[stride*i] + dx, v = xy[stride*i+1] + dy;
+-            // Reject unmapped coordinates and defer edge and tile retries to the normal path.
+-            if (!(u >= sx + 1 && u < sx + width - 2 && v >= sy + 1 && v < sy + height - 2)) return false;
++            valid &= u >= sx + 1 && u < sx + width - 2 && v >= sy + 1 && v < sy + height - 2;
++        }
++        if (!valid) return false;
++        for (int i = 0; i < 4; ++i) {
++            const double u = xy[stride*i] + dx, v = xy[stride*i+1] + dy;
+             fx[i] = u - int(u);
+             fy[i] = v - int(v);
+             xs[i] = int(u) - sx - 1;
+@@ -1264,7 +1269,12 @@
+             p_projection_rotate, p_projection_shift_horiz,
+             p_projection_shift_vert, p_projection_scale);
+ 
+-    const double ascale = params->commonTrans.autofill && params->perspective.render ? getTransformAutoFill(oW, oH, pLCPMap) : 1.0 / params->commonTrans.getScale();
++    // The bridge resets this map when lens, manual CA or viewport changes.
++    const int flags = int(enableLCPDist) + 2 * int(enableLCPCA);
++    const bool fixedLens = openroomMap && flags && !openroomCancelled;
++    const double ascale = fixedLens && openroomMap->xy && openroomMap->flags == flags
++        ? openroomMap->scale
++        : params->commonTrans.autofill && params->perspective.render ? getTransformAutoFill(oW, oH, pLCPMap) : 1.0 / params->commonTrans.getScale();
+     const double hscale = ascale / params->commonTrans.getScaleHorizontally();
+     const double vscale = ascale / params->commonTrans.getScaleVertically();
+ 
+@@ -1292,7 +1302,6 @@
+ 
+     // The bridge keeps crop, profile and manual geometry fixed for this map.
+     // Store Lensfun's original floats before subtracting the integer optical center.
+-    const int flags = int(enableLCPDist) + 2 * int(enableLCPCA);
+     const size_t stride = enableLCPCA ? 6 : 2;
+     // Bound the working set to 96 MiB. A viewport slightly larger than that
+     // can still reuse the rows that fit, without reducing its field of view.
+@@ -1301,7 +1310,7 @@
+     const size_t count = rows * rowSize;
+     float* map = nullptr;
+     bool reuse = false;
+-    if (openroomMap && flags && rows) {
++    if (fixedLens && rows) {
+         auto& cache = *openroomMap;
+         reuse = cache.xy && cache.flags == flags && cache.scale == ascale && cache.count == count;
+         if (!reuse) {
+diff --git a/rtengine/rawimage.cc b/rtengine/rawimage.cc
+--- a/rtengine/rawimage.cc
++++ b/rtengine/rawimage.cc
+@@ -581,7 +581,7 @@
+     }
+ }
+ 
+-int RawImage::loadRaw(bool loadData, unsigned int imageNum, bool closeFile, ProgressListener *plistener, double progressRange)
++int RawImage::loadRaw(bool loadData, unsigned int imageNum, bool closeFile, ProgressListener *plistener, double progressRange, bool mosaicOnly)
+ {
+     ifname = filename.c_str();
+     image = nullptr;
+@@ -885,6 +885,7 @@
+ 
+     if (loadData) {
+         std::unique_ptr<ushort[]> nefMosaic;
++        const unsigned short* mosaic = nullptr;
+ 
+         use_camera_wb = 1;
+         shrink = 0;
+@@ -1005,11 +1006,37 @@
+                 MyMutex::MyLock lock(*librawMutex);
+ #endif
+                 float_raw_image = nullptr;
+-                err = libraw->raw2image();
+-                if (err) {
+-                    return err;
+-                }
+-                image = libraw->imgdata.image;
++                // For ordinary single-frame mosaics raw2image only scatters each
++                // sample into four channels that compress_image immediately discards.
++                // Leave special corrections, shifted layouts and unknown decoders to LibRaw.
++                const auto& size = rd.sizes;
++                const auto decoderName = libraw->unpack_function_name();
++                const bool regular = filters == 0xb4b4b4b4 || filters == 0xe1e1e1e1 ||
++                    filters == 0x1e1e1e1e || filters == 0x4b4b4b4b || isXtrans();
++                if (mosaicOnly && regular && raw_image && getFrameCount() == 1 && colors == 3 &&
++                    !fuji_width && !rd.ioparams.fuji_width && !merged_pixelshift.is_merged_pixelshift &&
++                    rd.iparams.filters == filters && size.width == width && size.height == height &&
++                    size.raw_width == raw_width && size.raw_height == raw_height &&
++                    size.top_margin == top_margin && size.left_margin == left_margin &&
++                    size.raw_pitch == 2u * raw_width && width + left_margin <= raw_width &&
++                    height + top_margin <= raw_height && decoderName &&
++                    (!strcmp(decoderName, "unpacked_load_raw()") || !strcmp(decoderName, "lossless_jpeg_load_raw()") ||
++                     !strcmp(decoderName, "fuji_compressed_load_raw()") || !strcmp(decoderName, "nikon_load_raw()") ||
++                     !strcmp(decoderName, "packed_dng_load_raw()") || !strcmp(decoderName, "lossless_dng_load_raw()") ||
++                     !strcmp(decoderName, "crxLoadRaw()") || !strcmp(decoderName, "panasonic_load_raw()"))) {
++                    libraw->raw2image_start();
++                    bool same = libraw->imgdata.sizes.iwidth == width && libraw->imgdata.sizes.iheight == height;
++                    const int period = isXtrans() ? 6 : 2;
++                    for (int y = 0; y < period; ++y)
++                        for (int x = 0; x < period; ++x)
++                            same &= unsigned(libraw->fcol(y, x)) == (isXtrans() ? XTRANSFC(y, x) : FC(y, x));
++                    if (same) mosaic = raw_image + size_t(top_margin) * raw_width + left_margin;
++                }
++                if (!mosaic) {
++                    err = libraw->raw2image();
++                    if (err) return err;
++                    image = libraw->imgdata.image;
++                }
+             }
+ 
+             // get our custom camera matrices, but don't mess with black/white levels yet
+@@ -1292,6 +1319,17 @@
+             top_margin = raw_top_margin;
+             left_margin = raw_left_margin;
+         }
++        if (mosaic) {
++            // Camera constants may further crop the active area, in whole CFA periods.
++            if (width + left_margin <= iwidth && height + top_margin <= iheight) {
++                compress_image(0, true, mosaic);
++            } else {
++                // Leave non-standard crop layouts to the padded LibRaw image.
++                const int err = libraw->raw2image();
++                if (err) return err;
++                image = libraw->imgdata.image;
++            }
++        }
+     }
+ 
+     if (closeFile) {
+@@ -1311,9 +1349,9 @@
+     return image ? image : image_from_float.get();
+ }
+ 
+-float** RawImage::compress_image(unsigned int frameNum, bool freeImage)
+-{
+-    if (!image && !image_from_float) {
++float** RawImage::compress_image(unsigned int frameNum, bool freeImage, const unsigned short* mosaic)
++{
++    if (!mosaic && !image && !image_from_float) {
+         return nullptr;
+     }
+ 
+@@ -1349,7 +1387,15 @@
+     }
+ 
+     // copy pixel raw data: the compressed format earns space
+-    if (float_raw_image && filters) {
++    if (mosaic) {
++#ifdef _OPENMP
++        #pragma omp parallel for schedule(static)
++#endif
++        for (int row = 0; row < height; ++row) {
++            const auto* input = mosaic + size_t(row + top_margin) * raw_width + left_margin;
++            std::copy_n(input, width, data[row]);
++        }
++    } else if (float_raw_image && filters) {
+ #ifdef _OPENMP
+         #pragma omp parallel for
+ #endif
+diff --git a/rtengine/rawimage.h b/rtengine/rawimage.h
+--- a/rtengine/rawimage.h
++++ b/rtengine/rawimage.h
+@@ -45,7 +45,7 @@
+     explicit RawImage(const Glib::ustring &name);
+     ~RawImage();
+ 
+-    int loadRaw(bool loadData, unsigned int imageNum = 0, bool closeFile = true, ProgressListener *plistener = nullptr, double progressRange = 1.0);
++    int loadRaw(bool loadData, unsigned int imageNum = 0, bool closeFile = true, ProgressListener *plistener = nullptr, double progressRange = 1.0, bool mosaicOnly = false);
+     void get_colorsCoeff(float* pre_mul_, float* scale_mul_, float* cblack_, bool forceAutoWB);
+     void set_prefilters()
+     {
+@@ -55,7 +55,7 @@
+         }
+     }
+     dcrawImage_t get_image();
+-    float** compress_image(unsigned int frameNum, bool freeImage = true); // revert to compressed pixels format and release image data
++    float** compress_image(unsigned int frameNum, bool freeImage = true, const unsigned short* mosaic = nullptr); // revert to compressed pixels format and release image data
+     float** data;             // holds pixel values, data[i][j] corresponds to the ith row and jth column
+     // Histogram matching needs the original four-channel calibration even
+     // after set_prefilters() has merged the two green channels.
+diff --git a/rtengine/rawimagesource.cc b/rtengine/rawimagesource.cc
+--- a/rtengine/rawimagesource.cc
++++ b/rtengine/rawimagesource.cc
+@@ -758,7 +758,10 @@
+ 
+ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const ToneCurveParams &hrp, const RAWParams &raw, bool cacheWbSums)
+ {
+-    assert(checkRawDataDimensions(rawData, *ri, W, H));
++    // Single-frame previews can discard the corrected mosaic once the RGB
++    // planes are ready. Only the interleaved sensor path reads rawData here.
++    assert(checkRawDataDimensions(rawData, *ri, W, H) ||
++           (!rawData && (ri->getSensorType() == ST_BAYER || ri->getSensorType() == ST_FUJI_XTRANS)));
+ 
+     MyMutex::MyLock lock(getImageMutex);
+ 
+@@ -957,18 +960,29 @@
+                     line_blue[j] = (0.f + b[j]) * bm;
+                 }
+             } else if (planar) {
+-                for (int j = 0, jx = sx1; j < imwidth; j++, jx += skip) {
+-                    jx = std::min(jx, maxx - skip); // avoid trouble
+-
+-                    float rtot = 0.f, gtot = 0.f, btot = 0.f;
+-
+-                    for (int m = 0; m < skip; m++)
+-                        for (int n = 0; n < skip; n++) {
+-                            rtot += red[i + m][jx + n];
+-                            gtot += green[i + m][jx + n];
+-                            btot += blue[i + m][jx + n];
++                // Stream each sensor row once, in the original addition order per pixel.
++                std::fill_n(line_red, imwidth, 0.f);
++                std::fill_n(line_grn, imwidth, 0.f);
++                std::fill_n(line_blue, imwidth, 0.f);
++                for (int m = 0; m < skip; ++m) {
++                    const float* r = red[i + m];
++                    const float* g = green[i + m];
++                    const float* b = blue[i + m];
++                    for (int j = 0; j < imwidth; ++j) {
++                        const int x = std::min(sx1 + skip * j, maxx - skip);
++                        float sr = line_red[j], sg = line_grn[j], sb = line_blue[j];
++                        for (int n = x; n < x + skip; ++n) {
++                            sr += r[n];
++                            sg += g[n];
++                            sb += b[n];
+                         }
+-
++                        line_red[j] = sr;
++                        line_grn[j] = sg;
++                        line_blue[j] = sb;
++                    }
++                }
++                for (int j = 0; j < imwidth; ++j) {
++                    float rtot = line_red[j], gtot = line_grn[j], btot = line_blue[j];
+                     if (sums) {
+                         sums[j] = {{rtot, gtot, btot}};
+                     }
+@@ -1070,6 +1084,8 @@
+ #endif
+ 
+     if (interrupted) {
++        // An incomplete grid must never be reused on a retry.
++        if (cache && !reuseSums) samples.sums.reset();
+         openroomInterrupted = true;
+         return;
+     }
+@@ -1355,7 +1371,7 @@
+     } else {
+         riFrames.clear();
+         riFrames.emplace_back(ri);
+-        errCode = riFrames.back()->loadRaw(true, 0, true, plistener, 0.8);
++        errCode = riFrames.back()->loadRaw(true, 0, true, plistener, 0.8, true);
+     }
+     rawDataFrames.resize(riFrames.size());
+     rawDataBuffer.clear();
+@@ -1374,7 +1390,7 @@
+                 frame.get_colors() == 3 && !frame.get_FujiWidth() &&
+                 (bayer || frame.isXtrans()) && frame.get_topmargin() % period == 0 &&
+                 frame.get_leftmargin() % period == 0;
+-            frame.compress_image(i);
++            if (!frame.data) frame.compress_image(i);
+         }
+     } else {
+         return errCode;
+diff --git a/rtengine/rawimagesource.h b/rtengine/rawimagesource.h
+--- a/rtengine/rawimagesource.h
++++ b/rtengine/rawimagesource.h
+@@ -155,6 +155,7 @@
+     void        getWBMults  (const ColorTemp &ctemp, const procparams::RAWParams &raw, std::array<float, 4>& scale_mul, float &autoGainComp, float &rm, float &gm, float &bm) const override;
+     void        getImage    (const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const procparams::ToneCurveParams &hrp, const procparams::RAWParams &raw, bool cacheWbSums = false) override;
+     eSensorType getSensorType () const override;
++    void releasePreviewMosaic() { rawData.release(); }
+     bool supportsPreviewRegion() const { return !fuji && !d1x; }
+     bool        isMono () const override;
+     ColorTemp   getWB () const override
+diff --git a/rtengine/rtthumbnail.cc b/rtengine/rtthumbnail.cc
+--- a/rtengine/rtthumbnail.cc
++++ b/rtengine/rtthumbnail.cc
+@@ -1163,11 +1163,13 @@
+ IImage8* Thumbnail::processImage (const procparams::ProcParams& params, eSensorType sensorType, int rheight, TypeInterpolation interp, const FramesMetaData *metadata, double& myscale, bool forMonitor, bool forHistogramMatching)
+ {
+     const std::string camName = metadata->getCamera();
++#ifndef OPENROOM_ENGINE_ONLY
+     const float shutter = metadata->getShutterSpeed();
+     const float fnumber = metadata->getFNumber();
+     const float iso = metadata->getISOSpeed();
+     const float fcomp = metadata->getExpComp();
+ 
++#endif
+     // check if the WB's equalizer, temperature bias, or observer value has changed
+     if (wbEqual < (params.wb.equal - 5e-4) || wbEqual > (params.wb.equal + 5e-4) || wbTempBias < (params.wb.tempBias - 5e-4) || wbTempBias > (params.wb.tempBias + 5e-4) || wbObserver != params.wb.observer) {
+         wbEqual = params.wb.equal;
+@@ -1253,6 +1255,7 @@
+     Imagefloat* baseImg = resizeTo<Imagefloat> (rwidth, rheight, interp, thumbImg);
+ 
+     // Film negative legacy mode, for backwards compatibility RT v5.8
++#ifndef OPENROOM_ENGINE_ONLY
+     if (params.filmNegative.enabled) {
+         if (params.filmNegative.backCompat == FilmNegativeParams::BackCompat::V1) {
+             processFilmNegative(params, baseImg, rwidth, rheight);
+@@ -1261,6 +1264,7 @@
+         }
+     }
+ 
++#endif
+     if (params.coarse.rotate) {
+         baseImg->rotate (params.coarse.rotate);
+         rwidth = baseImg->getWidth();
+@@ -1306,6 +1310,7 @@
+ 
+     ImProcFunctions ipf (&params, forHistogramMatching); // enable multithreading when forHistogramMatching is true
+     ipf.setScale (sqrt (double (fw * fw + fh * fh)) / sqrt (double (thumbImg->getWidth() * thumbImg->getWidth() + thumbImg->getHeight() * thumbImg->getHeight()))*scale);
++#ifndef OPENROOM_ENGINE_ONLY
+     ipf.updateColorProfiles (ICCStore::getInstance()->getDefaultMonitorProfileName(), RenderingIntent(settings->monitorIntent), false, false);
+ 
+     // Process film negative BEFORE colorspace conversion, if needed
+@@ -1313,6 +1318,7 @@
+         ipf.filmNegativeProcess(baseImg, baseImg, params.filmNegative);
+     }
+ 
++#endif
+     // perform color space transformation
+ 
+     if (isRaw) {
+@@ -1322,6 +1328,7 @@
+         StdImageSource::colorSpaceConversion (baseImg, params.icm, embProfile, thumbImg->getSampleFormat());
+     }
+ 
++#ifndef OPENROOM_ENGINE_ONLY
+     // Process film negative AFTER colorspace conversion, if needed
+     if (params.filmNegative.enabled && params.filmNegative.backCompat == FilmNegativeParams::BackCompat::CURRENT && params.filmNegative.colorSpace != FilmNegativeParams::ColorSpace::INPUT) {
+         ipf.filmNegativeProcess(baseImg, baseImg, params.filmNegative);
+@@ -1349,6 +1356,12 @@
+     }
+ 
+     // RGB processing
++#endif
++#ifdef OPENROOM_ENGINE_ONLY
++    // Only the neutral camera-match reference uses this path. Its contrast
++    // is zero, so complexCurve never reads a luminance histogram.
++    LUTu hist16;
++#endif
+     double  expcomp = params.toneCurve.expcomp;
+     int     bright = params.toneCurve.brightness;
+     int     contr = params.toneCurve.contrast;
+@@ -1373,10 +1386,12 @@
+     LUTf curve2 (65536);
+     LUTf curve (65536);
+ 
++#ifndef OPENROOM_ENGINE_ONLY
+     LUTf satcurve (65536);
+     LUTf lhskcurve (65536);
+     LUTf lumacurve (32770, 0); // lumacurve[32768] and lumacurve[32769] will be set to 32768 and 32769 later to allow linear interpolation
+     LUTf clcurve (65536);
++#endif
+     LUTf clToningcurve;
+     LUTf cl2Toningcurve;
+     LUTu dummy;
+@@ -1385,12 +1400,14 @@
+     ColorGradientCurve ctColorCurve;
+     OpacityCurve ctOpacityCurve;
+ 
++#ifndef OPENROOM_ENGINE_ONLY
+     ColorAppearance customColCurve1;
+     ColorAppearance customColCurvered;
+     ColorAppearance customColCurvegreen;
+     ColorAppearance customColCurveblue;
+     ColorAppearance customColCurve2;
+     ColorAppearance customColCurve3;
++#endif
+     ToneCurve customToneCurvebw1;
+     ToneCurve customToneCurvebw2;
+     CurveFactory::complexCurve (expcomp, black / 65535.0, hlcompr, hlcomprthresh,
+@@ -1471,6 +1488,7 @@
+     LUTu histToneCurve;
+     ipf.rgbProc (baseImg, labView, nullptr, curve1, curve2, curve, params.toneCurve.saturation, rCurve, gCurve, bCurve, satLimit, satLimitOpacity, ctColorCurve, ctOpacityCurve, opautili, clToningcurve, cl2Toningcurve, customToneCurve1, customToneCurve2, customToneCurvebw1, customToneCurvebw2, rrm, ggm, bbm, autor, autog, autob, expcomp, hlcompr, hlcomprthresh, dcpProf, as, histToneCurve);
+ 
++#ifndef OPENROOM_ENGINE_ONLY
+     // freeing up some memory
+     customToneCurve1.Reset();
+     customToneCurve2.Reset();
+@@ -1766,6 +1784,7 @@
+     // color processing
+     //ipf.colorCurve (labView, labView);
+ 
++#endif
+     // obtain final image
+     Image8* readyImg = nullptr;
+     if (forMonitor) {

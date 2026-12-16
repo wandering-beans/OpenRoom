@@ -185,6 +185,8 @@ pub fn is_native_raw(source: &Path) -> bool {
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
 pub use rtengine::{RawPreviewStage, release_raw_source, render_raw_display};
+#[cfg(all(desktop_rtengine, feature = "rtengine"))]
+pub use openroom_rtengine::set_preview_limits;
 
 /// Decode only once per source/preview size. RAW always uses sensor data.
 pub fn prepare(source: &Path, bound: u32) -> Result<WorkingImage> {

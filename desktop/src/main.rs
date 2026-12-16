@@ -414,6 +414,11 @@ async fn preview(
     view_version: Option<usize>,
 ) -> Reply<serde_json::Value> {
     let size = if large { bound.unwrap_or(1600) } else { 384 };
+    if size == 0 {
+        let develop = app.state::<develop::DevelopState>();
+        let frame = develop::library_original(&state, &develop, id, view_version).await?;
+        return serde_json::to_value(frame).map_err(|error| error.to_string());
+    }
     if ![384, 1600].contains(&size) {
         return Err("Invalid preview size".into());
     }

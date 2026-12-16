@@ -589,6 +589,7 @@ enum PreviewTarget {
     Display(u32),
     Viewport(u32, [u32; 4]),
     RecipePreview(u32),
+    LibraryOriginal(usize),
 }
 
 impl PreviewTarget {
@@ -615,16 +616,23 @@ async fn render_preview(
     let binary = encoding != PreviewEncoding::Legacy;
     let _foreground = state.library.updates.foreground();
     // Releasing a slider can start the final frame while its last draft is still rendering.
-    let bound = match target { PreviewTarget::Display(bound) | PreviewTarget::RecipePreview(bound) => bound, PreviewTarget::Viewport(bound, _) => bound };
+    let bound = match target {
+        PreviewTarget::Display(bound) | PreviewTarget::RecipePreview(bound) | PreviewTarget::Viewport(bound, _) => bound,
+        PreviewTarget::LibraryOriginal(_) => 0,
+    };
+    let library_original = matches!(target, PreviewTarget::LibraryOriginal(_));
     let selection = develop.selection_generation.clone();
     let selected_version = selection.load(Ordering::SeqCst);
     let generation = match target {
+        PreviewTarget::LibraryOriginal(_) => &state.preview_version,
         PreviewTarget::RecipePreview(1600) => &develop.reference_generation,
         _ if bound == 384 => &develop.draft_generation,
         _ => &develop.generation,
     }.clone();
     // A thumbnail yields to the next slider draft without superseding one already in flight.
     let version = match target {
+        // The two linked Compare panes share a view. Neither supersedes the other.
+        PreviewTarget::LibraryOriginal(version) => version,
         PreviewTarget::RecipePreview(384) => generation.load(Ordering::SeqCst),
         _ => generation.fetch_add(1, Ordering::SeqCst) + 1,
     };
@@ -688,6 +696,7 @@ async fn render_preview(
         }
     }
     if let Some(hit) = hit {
+        if library_original { return Ok(hit); }
         // A cached display still needs a resident linear base for the first slider gesture.
         if let Ok(permit) = develop.jobs.clone().try_acquire_owned() {
             let resident = develop.resident.clone();
@@ -831,7 +840,7 @@ async fn render_preview(
                     .tempdir_in(&copied.cache)?;
                 let staged_base = job.path().join("base.tif");
                 let from_base = || -> Result<_> {
-                    let base = load_base_into(&request, &staged_base, bound, &resident, true, &cancelled)?;
+                    let base = load_base_into(&request, &staged_base, bound, &resident, !library_original, &cancelled)?;
                     Ok((render_frame(&base, &settings, bound, &cancelled)?, base.info.clone()))
                 };
                 let png = job.path().join("preview.png");
@@ -878,7 +887,7 @@ async fn render_preview(
                 check_source()?;
                 copied.library.publish_work(&copied, Some([&request.image, &request.base]), || {
                     ensure!(!cancelled(), "現像対象が変更されました。");
-                    if staged_base.exists() {
+                    if !library_original && staged_base.exists() {
                         std::fs::rename(staged_base.with_extension("json"), &request.base_info)?;
                         std::fs::rename(&staged_base, &request.base)?;
                     }
@@ -891,6 +900,27 @@ async fn render_preview(
     })
     .await
 }
+pub(super) async fn library_original(
+    state: &AppState, develop: &DevelopState, id: i64, view_version: Option<usize>,
+) -> Reply<Preview> {
+    let current = || state.preview_version.load(Ordering::SeqCst);
+    let version = view_version.unwrap_or_else(current);
+    let settings = state.catalog_work(move |catalog| {
+        let (recipe, _) = catalog.develop_recipe(id)?;
+        Settings::for_edit(recipe.as_deref().unwrap_or("{}"))
+    }).await?;
+    if current() != version { return Err("表示対象が変更されました。".into()); }
+    let frame = render_preview(state, develop, id, settings,
+        PreviewTarget::LibraryOriginal(version), PreviewEncoding::Png).await?;
+    Ok(Preview {
+        path: frame.path,
+        width: frame.base.source_width as usize,
+        height: frame.base.source_height as usize,
+        render_width: frame.info.width as usize,
+        render_height: frame.info.height as usize,
+    })
+}
+
 #[tauri::command]
 pub async fn stored_develop_preview(state: State<'_, AppState>, id: i64, revision: i64, navigation: Option<bool>) -> Reply<Option<Preview>> {
     let library = state.library.clone();
@@ -1643,6 +1673,34 @@ mod tests {
     }
 
     #[test]
+    fn library_original_uses_saved_crop_and_full_pixels_without_warming_develop() -> Result<()> {
+        let (dir, state, id) = fixture();
+        let source = dir.path().join("photos/photo.png");
+        image::RgbaImage::from_pixel(2400, 480, image::Rgba([80, 120, 160, 255])).save(&source)?;
+        let settings = Settings { exposure: 0.5, crop: [0.125, 0., 0.75, 1.], ..Default::default() };
+        let mut catalog = Catalog::open(&state.db)?;
+        catalog.save_develop_recipe(id, &settings.catalog_recipe()?, 0)?;
+        let request = request(&state, id, &settings, 0)?;
+        let base = engine::prepare(&source, 0)?;
+        engine::write_base(&request.base, &base)?;
+        std::fs::write(&request.base_info, serde_json::to_vec(&base.info)?)?;
+
+        let develop = DevelopState::new()?;
+        let read = || tauri::async_runtime::block_on(library_original(&state, &develop, id, Some(0)));
+        let frame = read().unwrap();
+        assert_eq!((frame.width, frame.height), (2400, 480));
+        assert_eq!((frame.render_width, frame.render_height), (1800, 480));
+        assert_eq!(image::image_dimensions(&frame.path)?, (1800, 480));
+        assert_eq!(Path::new(&frame.path), request.image);
+        assert_eq!(read().unwrap().path, frame.path);
+        assert!(develop.resident.lock().unwrap().is_none());
+        assert_eq!(develop.generation.load(Ordering::SeqCst), 0);
+        state.preview_version.fetch_add(1, Ordering::SeqCst);
+        assert!(read().is_err(), "a stale view must not get even a cached frame");
+        Ok(())
+    }
+
+    #[test]
     fn repeated_preview_requests_revalidate_replaced_and_missing_originals() -> Result<()> {
         let (_root, state, id) = fixture();
         let make_request = || request(&state, id, &Settings::default(), 1600);
@@ -1694,10 +1752,7 @@ mod tests {
         assert_eq!(library_pixels(&state, &original, &settings, &|| false).unwrap().0, expected);
     }
 
-    #[test]
-    #[ignore = "requires AE_PREVIEW_PHOTO and packaged AE_TEST_EXECUTABLE"]
-    fn raw_library_pixels_match_editor() {
-        let (_directory, state, _) = fixture();
+    fn import_preview_photo(state: &AppState) -> (Catalog, PathBuf, i64) {
         let original = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
         let source = state
             .db
@@ -1720,6 +1775,35 @@ mod tests {
             .unwrap()
             .items[0]
             .id;
+        (catalog, source, id)
+    }
+
+    #[test]
+    #[ignore = "requires AE_PREVIEW_PHOTO and packaged AE_TEST_EXECUTABLE"]
+    fn library_original_loads_full_photo_on_demand() {
+        let (_directory, state, _) = fixture();
+        let (catalog, _, id) = import_preview_photo(&state);
+        let request = catalog_request(&state, &catalog, id, &Settings::default(), 0).unwrap();
+        state.library.generate_explicit(&state, id).unwrap();
+        let fit = state.library.lookup(&catalog, id, 1600).unwrap().unwrap();
+        assert!(fit.render_width.max(fit.render_height) <= 1600);
+        assert!(!request.image.exists());
+        let develop = DevelopState::new().unwrap();
+        let original = tauri::async_runtime::block_on(library_original(&state, &develop, id, None)).unwrap();
+        let (w, h) = image::image_dimensions(&original.path).unwrap();
+        assert_eq!((w as usize, h as usize), (original.render_width, original.render_height));
+        assert!(w.max(h) > 1600);
+        assert!(!request.base.exists() && develop.resident.lock().unwrap().is_none());
+        assert_eq!(state.library.lookup(&catalog, id, 1600).unwrap().unwrap().path, fit.path);
+        assert_eq!(catalog.develop_recipe(id).unwrap(), (None, 0));
+        eprintln!("library fit {}x{} -> original {w}x{h}", fit.render_width, fit.render_height);
+    }
+
+    #[test]
+    #[ignore = "requires AE_PREVIEW_PHOTO and packaged AE_TEST_EXECUTABLE"]
+    fn raw_library_pixels_match_editor() {
+        let (_directory, state, _) = fixture();
+        let (catalog, source, id) = import_preview_photo(&state);
         let settings = Settings::default();
         let request = catalog_request(&state, &catalog, id, &settings, 1600).unwrap();
         let (library, _, gain) = library_pixels(&state, &request, &settings, &|| false).unwrap();

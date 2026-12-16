@@ -15,9 +15,20 @@ target_include_directories(openroom_rtengine PRIVATE
     "${PROJECT_SOURCE_DIR}/rtgui" "${CMAKE_BINARY_DIR}/rtgui")
 target_link_libraries(openroom_rtengine PRIVATE rtengine)
 if(APPLE)
-    target_link_options(openroom_rtengine PRIVATE "-Wl,-dead_strip_dylibs")
-elseif(WIN32)
-    set_target_properties(openroom_rtengine PROPERTIES PREFIX "")
+    target_link_options(openroom_rtengine PRIVATE "-Wl,-dead_strip_dylibs,-dead_strip,-exported_symbol,_openroom_rt_*")
+else()
+    # The shared library exports only the C bridge. Remove unreachable upstream
+    # tools even when their object files also contain a required image operation.
+    foreach(target rtengine openroom_rtengine)
+        target_compile_options(${target} PRIVATE -ffunction-sections -fdata-sections)
+    endforeach()
+    target_link_options(openroom_rtengine PRIVATE "-Wl,--gc-sections")
+    if(WIN32)
+        set_target_properties(openroom_rtengine PROPERTIES PREFIX "")
+    else()
+        file(WRITE "${CMAKE_BINARY_DIR}/openroom.exports" "{ global: openroom_rt_*; local: *; };\n")
+        target_link_options(openroom_rtengine PRIVATE "-Wl,--version-script,${CMAKE_BINARY_DIR}/openroom.exports")
+    endif()
 endif()
 target_compile_definitions(openroom_rtengine PRIVATE CLIVERSION)
 set_target_properties(openroom_rtengine PROPERTIES

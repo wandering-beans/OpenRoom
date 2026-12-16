@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { command, listen, type AvailableUpdate, type Unlisten } from '../backend';
 import { errorText, t } from '../i18n';
 
-export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate }: {
+export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate, warn }: {
   prepareUpdate(): Promise<void>;
   setUpdating(value: boolean): void;
   beginAutoUpdate(): boolean;
+  warn(message: string): void;
 }) {
   const [version, setVersion] = useState('…');
   const [available, setAvailable] = useState<AvailableUpdate | null>(null);
@@ -89,6 +90,12 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate }: 
     try {
       const update = await command('check_app_update');
       setAvailable(update);
+      if (update?.retry_required) {
+        const message = t('バージョン {0} への更新が完了しませんでした。環境設定の「アップデート」から再試行できます。', update.version);
+        setStatus(message);
+        if (startup && autoUpdateEnabled.current) warn(message);
+        return;
+      }
       setStatus(update ? t('バージョン {0} に更新できます。', update.version) : t('最新のバージョンです。'));
       if (startup && update && autoUpdateEnabled.current) setPendingAuto(true);
     } catch (failure) { setStatus(t('更新を確認できませんでした：{0}', errorText(failure))); }
@@ -122,7 +129,9 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate }: 
   return <section aria-labelledby="update-title">
     <h3 id="update-title">{t('バージョンと更新')}</h3>
     <p id="app-version">OpenRoom {version}</p>
-    <p className="panel-note">{t('更新を適用すると、編集を保存してアプリを再起動します。')}</p>
+    <p className="panel-note">{/^Win/.test(navigator.platform)
+      ? t('編集を保存してOpenRoomをいったん閉じます。更新が終わると自動で起動します。')
+      : t('更新を適用すると、編集を保存してアプリを再起動します。')}</p>
     <label className="mcp-enable"><input id="auto-update" type="checkbox" checked={autoUpdate}
       disabled={!preferenceReady || savingPreference || installed}
       onChange={event => { void savePreference(event.target.checked); }} />{t('起動時に自動更新')}</label>

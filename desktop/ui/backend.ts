@@ -1,7 +1,7 @@
 import type { Root, Folder, Query, Page, Cursor, Detail, Preview, PhotoMetadata, Settings, SettingsPatch, Recipe, DevelopedPreview, PreviewRegion, HistoryRow, ScanProgress, PreviewProgress, IndexProgress, Facet, WorkflowRequest, WorkflowResult, SavedRecipe, McpRequest, McpResult } from './models';
 export type Language = 'ja' | 'en';
 export interface TrashPlan { ids: number[]; generation: number }
-export interface AvailableUpdate { version: string; notes: string }
+export interface AvailableUpdate { version: string; notes: string; retry_required?: boolean }
 export type ExportFormat = 'jpeg' | 'png' | 'tiff' | 'raw';
 export type FolderSelection = { kind: 'folder'; root_id: number; path: string } | { kind: 'parent'; path: string; root_ids: number[] };
 export type CatalogRemoval = { kind: 'photos'; ids: number[] } | FolderSelection;

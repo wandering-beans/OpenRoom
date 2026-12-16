@@ -1,9 +1,7 @@
 #include "bridge.h"
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,7 +19,6 @@
 #else
 #include <poll.h>
 #endif
-#include <mutex>
 #include <stdexcept>
 #include <vector>
 #include <unistd.h>
@@ -29,7 +26,7 @@
 #include <exiv2/exiv2.hpp>
 #include "rtengine/rtengine.h"
 #include "rtengine/rtapp.h"
-#include "rtengine/improccoordinator.h"
+#include "rtengine/improcfun.h"
 #include "rtengine/imagefloat.h"
 #include "rtengine/labimage.h"
 #include "rtengine/curves.h"
@@ -44,10 +41,21 @@
 #include <omp.h>
 #endif
 
+#include "preview-resize.h"
+
 using namespace rtengine;
 using namespace rtengine::procparams;
 namespace {
 thread_local std::string last_error;
+bool cache_wb = false;
+#ifdef _OPENMP
+int preview_threads;
+struct PreviewThreads {
+    const int previous = omp_get_max_threads();
+    PreviewThreads() { omp_set_num_threads(preview_threads); }
+    ~PreviewThreads() { omp_set_num_threads(previous); }
+};
+#endif
 
 // Only the resident editor opts in. The parent sends a blank line to interrupt
 // an obsolete histogram. Leave it for the worker's normal request reader.
@@ -145,10 +153,21 @@ public:
     void convertColorSpace(Imagefloat*, const ColorManagementParams&, const ColorTemp&) override {}
 };
 
-class Session final : public PreviewImageListener {
+class Session final {
 public:
-    InitialImage* initial = nullptr;
-    ImProcCoordinator* processor = nullptr;
+    struct ReleaseImage {
+        void operator()(InitialImage* image) const { image->decreaseRef(); }
+    };
+    struct Decoded {
+        std::unique_ptr<InitialImage, ReleaseImage> image;
+        std::unique_ptr<LensProfParams> draft_lens;
+        uint64_t revision = 0;
+    };
+    std::shared_ptr<Decoded> decoded;
+    uint64_t revision = 0;
+    InitialImage* initial;
+    std::unique_ptr<Imagefloat> projection;
+    PreviewProps area{0, 0, 0, 0, 1};
     const Imagefloat* linear = nullptr;
     std::unique_ptr<Imagefloat> denoised;
     std::unique_ptr<PreviewSharpen> display_sharp, drag_sharp;
@@ -163,10 +182,6 @@ public:
     float gain = 1.f;
     float profile_gain = 1.f;
     AdobeToneCurve camera_curve;
-    std::mutex mutex;
-    std::condition_variable ready;
-    std::string error;
-    bool completed = false;
     bool first = true;
     bool raw;
     uint32_t original_bound;
@@ -178,9 +193,12 @@ public:
     struct Profile { std::string name; unsigned flags; };
     std::vector<Profile> lens_profiles;
     const Profile* detail_profile = nullptr;
-    ImProcFunctions::LensMap lens_map;
-    const Profile* map_profile = nullptr;
-    std::array<int, 6> map_area{};
+    struct ProjectionMap {
+        ImProcFunctions::LensMap coords;
+        const Profile* profile = nullptr;
+        std::array<int, 6> area{};
+        std::array<float, 2> ca{};
+    } display_map, draft_map;
     std::array<int, 2> lens_margin{};
     std::unique_ptr<Imagefloat> overview, pending_overview;
     std::unique_ptr<Imagefloat> fit_projection;
@@ -189,7 +207,13 @@ public:
     const Profile* overview_profile = nullptr;
     std::array<float, 12> overview_key{};
     LensProfParams profile_params;
-    ProcParams previous;
+    const LensProfParams no_profile;
+    ProcParams params;
+    std::unique_ptr<ProcParams> detail_settings;
+    ProcParams& detailParams() {
+        if (!detail_settings) detail_settings.reset(new ProcParams);
+        return *detail_settings;
+    }
 
     void find_profiles() {
         const auto* meta = initial->getMetaData();
@@ -235,7 +259,7 @@ public:
             if (name.size() >= sizeof(OpenRoomAdjustments::lens_model) || std::any_of(
                 lens_profiles.begin(), lens_profiles.end(), [&](const Profile &p) { return p.name == name; })) continue;
             profile_params.lfLens = name;
-            auto modifier = db->findModifier(profile_params, meta, source_width, source_height, previous.coarse, -1);
+            auto modifier = db->findModifier(profile_params, meta, source_width, source_height, params.coarse, -1);
             if (!modifier) continue;
             const unsigned flags = (modifier->hasDistortionCorrection() ? 1u : 0u) |
                 (modifier->hasCACorrection() ? 2u : 0u) | (modifier->hasVignettingCorrection() ? 4u : 0u);
@@ -252,21 +276,17 @@ public:
         }
     }
 
-    Session(const char* path, const float* rgba, uint32_t width, uint32_t height, uint32_t bound, const Session* shared = nullptr) : raw(!rgba), original_bound(bound) {
-        App::get().mut_options().prevdemo = bound == 384 ? PD_Fast : PD_Sidecar;
+    Session(const char* path, const float* rgba, uint32_t width, uint32_t height, uint32_t bound, const Session* shared = nullptr)
+        : decoded(shared ? shared->decoded : std::make_shared<Decoded>()), raw(!rgba), original_bound(bound) {
         int code = 0;
-        if (shared) {
-            initial = shared->initial;
-            initial->increaseRef();
-        } else {
-            initial = rgba ? static_cast<InitialImage*>(new LinearSource(rgba, width, height)) : InitialImage::load(path, true, &code);
+        if (!shared) {
+            decoded->image.reset(rgba ? static_cast<InitialImage*>(new LinearSource(rgba, width, height)) : InitialImage::load(path, true, &code));
         }
+        initial = decoded->image.get();
         if (!initial || code) throw std::runtime_error("rtengine cannot decode the photo (" + std::to_string(code) + ")");
         auto_ca_supported = raw && initial->getImageSource()->getSensorType() == ST_BAYER;
         initial->getImageSource()->getFullSize(source_width, source_height);
         if (source_width <= 0 || source_height <= 0 || uint64_t(source_width) * source_height > 120000000) {
-            initial->decreaseRef();
-            initial = nullptr;
             throw std::runtime_error("Development input exceeds 120 megapixels or is empty");
         }
         camera_wb = initial->getImageSource()->getWB();
@@ -277,27 +297,86 @@ public:
         } else {
             find_profiles();
         }
-        processor = static_cast<ImProcCoordinator*>(StagedImageProcessor::create(initial));
-        // create() transfers the initial reference; its destructor releases it.
-        processor->openroomLinearOnly = true;
-        processor->setPreviewImageListener(this);
-        int skip = bound ? std::max(1, std::max(source_width, source_height) / int(bound)) : 1;
-        processor->setPreviewScale(skip);
+        params.raw.ca_avoidcolourshift = true;
+        params.icm.workingProfile = "sRGB";
+        params.icm.outputProfile = "No ICM: sRGB output";
+        params.icm.inputProfile = raw ? "(cameraICC)" : "(none)";
+        params.icm.toneCurve = false;
+        params.icm.applyLookTable = false;
+        params.icm.applyHueSatMap = true;
+        params.icm.applyBaselineExposureOffset = true;
+        params.toneCurve.autoexp = false;
+        // Exposure is a linear gain after denoising; it needs no display-tone update.
+        params.toneCurve.expcomp = 0.;
+        // Reconstruct clipped sensor channels before the camera matrix amplifies their imbalance.
+        params.toneCurve.hrenabled = raw;
+        params.toneCurve.method = "Blend";
+        params.toneCurve.clampOOG = false;
+        params.wb.method = "Custom";
+        params.wb.observer = ColorTemp::DEFAULT_OBSERVER;
     }
-    ~Session() override {
-        if (processor) {
-            processor->stopProcessing();
-            StagedImageProcessor::destroy(processor);
+
+    // The worker serializes requests. Only a sensor correction changes the mosaic.
+    // No GUI coordinator, display buffers, listeners, or asynchronous settings copy.
+    void prepareSensor(ImageSource& source) {
+        auto* sensor = dynamic_cast<RawImageSource*>(&source);
+        const auto type = source.getSensorType();
+        const bool fast = original_bound == 384;
+        const bool eligible = sensor && (type == ST_BAYER || type == ST_FUJI_XTRANS)
+            && sensor->getFrameCount() == 1 && !params.raw.ca_autocorrect;
+        const bool prepared = eligible && !fast && decoded->draft_lens
+            && *decoded->draft_lens == params.lensProf;
+        decoded->draft_lens.reset();
+        // A reopened session shares the decoded RAW and its mutable RGB planes.
+        // Invalidate any earlier session before changing those planes.
+        revision = ++decoded->revision;
+
+        RAWParams rp = params.raw;
+        if (fast) {
+            rp.bayersensor.method = RAWParams::BayerSensor::getMethodString(RAWParams::BayerSensor::Method::FAST);
+            rp.xtranssensor.method = RAWParams::XTransSensor::getMethodString(RAWParams::XTransSensor::Method::FAST);
+            rp.bayersensor.ccSteps = rp.xtranssensor.ccSteps = 0;
         }
+        if (!prepared) {
+            source.setCurrentFrame(rp.bayersensor.imageNum);
+            float r = 0.f, g = 0.f, b = 0.f;
+            source.preprocess(rp, params.lensProf, params.coarse, r, g, b, false);
+        }
+        const bool bayer = type == ST_BAYER;
+        if (bayer) source.setBorder(rp.bayersensor.border);
+        else if (type == ST_FUJI_XTRANS) source.setBorder(rp.xtranssensor.border);
+        const bool automatic = bayer ? rp.bayersensor.dualDemosaicAutoContrast : rp.xtranssensor.dualDemosaicAutoContrast;
+        double contrast = bayer ? rp.bayersensor.dualDemosaicContrast : rp.xtranssensor.dualDemosaicContrast;
+        source.demosaic(rp, automatic, contrast);
+        // FAST leaves the single-frame mosaic intact for the final demosaic.
+        if (eligible && fast) decoded->draft_lens.reset(new LensProfParams(params.lensProf));
+        // A final Bayer or X-Trans projection reads the RGB planes only.
+        // A change of sensor corrections rebuilds rawData from the immutable RAW.
+        if (eligible && !fast) sensor->releasePreviewMosaic();
     }
-    void setImage(IImage8*, double, const CropParams&, const CropGuideParams&) override {}
-    void delImage(IImage8* image) override { delete image; }
-    void imageReady(const CropParams&, const CropGuideParams&) override {
-        std::lock_guard<std::mutex> lock(mutex);
-        try { linear = processor->openroomFloat(); }
-        catch (const std::exception& e) { error = e.what(); }
-        completed = true;
-        ready.notify_one();
+
+    void project(ImageSource& source, bool preprocess) {
+#ifdef _OPENMP
+        PreviewThreads threads;
+#endif
+        if (preprocess) prepareSensor(source);
+        const auto& wb = params.wb;
+        const ColorTemp balance = wb.enabled
+            ? ColorTemp(wb.temperature, wb.green, wb.equal, wb.method, wb.observer) : ColorTemp();
+        int w, h;
+        source.getFullSize(w, h);
+        const PreviewProps view = area.getWidth() ? area : PreviewProps(0, 0, w, h, area.getSkip());
+        source.getSize(view, w, h);
+        if (!projection || projection->getWidth() != w || projection->getHeight() != h) {
+            projection.reset();
+            projection.reset(new Imagefloat(w, h));
+        }
+        // The editor can keep the sums it just computed for Fit. Otherwise the
+        // first WB adjustment must reread every sensor pixel. A one-shot import
+        // and a separate FAST demosaic won't use that grid again.
+        const bool keep_sums = !preprocess || (cache_wb && original_bound >= 1600);
+        source.getImage(balance, TR_NONE, projection.get(), view, params.toneCurve, params.raw, keep_sums);
+        if (!source.openroomInterrupted) source.convertColorSpace(projection.get(), params.icm, balance);
     }
 
     std::array<float, 12> detailKey(const OpenRoomAdjustments& a, float scale) const {
@@ -369,10 +448,9 @@ public:
 #ifdef _OPENMP
         // Settled display edits can parallelize spatial filters without competing with another draft.
         const bool settled = !first && bound >= 1600;
-        const int threads = !bound || bound >= uint32_t(std::max(source_width, source_height)) || settled ? 8 : 4;
-        omp_set_num_threads(std::min(threads, omp_get_num_procs()));
+        const int threads = std::min(omp_get_num_procs(), !bound || bound >= uint32_t(std::max(source_width, source_height)) || settled ? 8 : 4);
+        omp_set_num_threads(threads);
 #endif
-        ProcParams params;
         const Profile* selected = nullptr;
         LensProfParams correction;
         unsigned lens_flags = 0;
@@ -386,37 +464,27 @@ public:
                     correction.useDist = lens_flags & 1;
                     correction.useCA = lens_flags & 2;
                     correction.useVign = lens_flags & 4;
-                    // Only vignetting changes the sensor stage. Geometry runs on the linear frame.
-                    if (correction.useVign) params.lensProf = correction;
                     break;
                 }
             }
         }
-        params.raw.ca_autocorrect = auto_ca_supported && a.ca_auto && !(lens_flags & 2);
-        params.raw.ca_avoidcolourshift = true;
-        params.icm.workingProfile = "sRGB";
-        params.icm.outputProfile = "No ICM: sRGB output";
-        params.icm.inputProfile = raw ? "(cameraICC)" : "(none)";
-        params.icm.toneCurve = false;
-        params.icm.applyLookTable = false;
-        params.icm.applyHueSatMap = true;
-        params.icm.applyBaselineExposureOffset = true;
-        params.toneCurve.autoexp = false;
-        // Exposure is a linear gain after denoising; it needs no display-tone update.
-        params.toneCurve.expcomp = 0.;
-        // Reconstruct clipped sensor channels before the camera matrix amplifies their imbalance.
-        params.toneCurve.hrenabled = raw;
-        params.toneCurve.method = "Blend";
-        params.toneCurve.clampOOG = false;
-        params.wb.method = "Custom";
+        const bool auto_ca = auto_ca_supported && a.ca_auto && !(lens_flags & 2);
+        const auto& sensor_profile = (lens_flags & 4) ? correction : no_profile;
+        const bool preprocess = first || revision != decoded->revision ||
+            auto_ca != params.raw.ca_autocorrect || sensor_profile != params.lensProf;
         const double base_temp = a.raw_temperature > 0 ? a.raw_temperature : camera_wb.getTemp();
         const double temp = base_temp > 0 ? base_temp : 6504.;
-        params.wb.temperature = std::round(std::max(1500., std::min(60000., temp * std::pow(2., a.raw_temperature > 0 ? 0. : a.temperature / 200.))));
-        params.wb.green = a.raw_temperature > 0 ? std::pow(2., -a.raw_tint / 150.)
+        const int temperature = std::round(std::max(1500., std::min(60000., temp * std::pow(2., a.raw_temperature > 0 ? 0. : a.temperature / 200.))));
+        double green = a.raw_temperature > 0 ? std::pow(2., -a.raw_tint / 150.)
             : camera_wb.getGreen() * std::pow(2., -a.tint / 150.);
-        params.wb.green = std::max(0.02, std::min(100., params.wb.green));
-        params.wb.observer = ColorTemp::DEFAULT_OBSERVER;
-        params.wb.enabled = raw || a.temperature != 0 || a.tint != 0;
+        green = std::max(0.02, std::min(100., green));
+        const bool wb_enabled = raw || a.temperature != 0 || a.tint != 0;
+        const bool same_params = !preprocess && params.wb.temperature == temperature &&
+            params.wb.green == green && params.wb.enabled == wb_enabled;
+        if (preprocess) {
+            params.raw.ca_autocorrect = auto_ca;
+            params.lensProf = sensor_profile;
+        }
         if (first && raw) {
             // Fit once to the embedded camera JPEG; slider updates reuse the same curve.
             try {
@@ -477,20 +545,19 @@ public:
         const bool restore_noise = !a.sharpen && display_sharp && display_sharp->noise_overview &&
             (region || bound == 384);
         if (display_sharp && output == display_sharp->noise_overview.get()) output = nullptr;
-        if (params != previous || detail_profile != selected || noise_key != denoise_key || (!a.sharpen && !restore_noise)) {
+        if (!same_params || detail_profile != selected || noise_key != denoise_key || (!a.sharpen && !restore_noise)) {
             display_sharp.reset();
             drag_sharp.reset();
         }
-        const auto& area = processor->openroomRegion;
         // The complete unsharpened image is already the input to sharpening.
         // Move it before a reduced drag replaces the projection. Never promote a tile.
         if (raw && a.sharpen > 0 && (noise || a.defringe) && !display_sharp && detailed &&
-            !area.getWidth() && linear && params == previous && detail_profile == selected &&
+            !area.getWidth() && linear && same_params && detail_profile == selected &&
             detail_rect == std::array<int, 4>{0, 0, linear->getWidth(), linear->getHeight()}) {
             auto input = a;
             input.sharpen = 0.f;
             if (detail_key == detailKey(input, float(std::max(detail_rect[2], detail_rect[3])) / source_edge)) {
-                const int scale = processor->getPreviewScale();
+                const int scale = area.getSkip();
                 const bool whole = scale == 1 && noise && !a.defringe && sensor && sensor->supportsPreviewRegion() &&
                     draft_source == detailed.get() && draft_rect == detail_rect;
                 // A draft of a tile may have rounded the short edge differently.
@@ -520,7 +587,7 @@ public:
         // the larger buffers in place so the settled frame can reuse them after the drag.
         // After releasing a zoom slider the UI requests a whole-photo histogram. Preserve
         // a small pre-exposure overview across that request instead of evicting the tile.
-        if ((overview || pending_overview) && (params != previous || selected != overview_profile || detailKey(a, 1.f) != overview_key)) {
+        if ((overview || pending_overview) && (!same_params || selected != overview_profile || detailKey(a, 1.f) != overview_key)) {
             if (output == overview.get()) output = nullptr;
             overview.reset();
             pending_overview.reset();
@@ -528,12 +595,12 @@ public:
         // The corrected Fit projection precedes sharpening, defringe and noise reduction.
         // These edits can share the zoom-return slot without retaining another image.
         const std::array<float, 2> ca{{a.ca_red, a.ca_blue}};
-        if (fit_projection && (params != previous || selected != detail_profile || ca != fit_ca)) {
+        if (fit_projection && (!same_params || selected != detail_profile || ca != fit_ca)) {
             if (output == fit_projection.get()) output = nullptr;
             fit_projection.reset();
         }
         const auto keep_fit = [&](std::unique_ptr<Imagefloat> image) {
-            fit_skip = processor->getPreviewScale();
+            fit_skip = area.getSkip();
             fit_ca = ca;
             fit_projection = std::move(image);
         };
@@ -551,7 +618,7 @@ public:
             source_width >= 32 && source_height >= 32;
         std::array<int, 4> requested{};
         if (region) requested = {int(region[0]), int(region[1]), int(region[2]), int(region[3])};
-        if (local_noise && !first && params == previous && processor->getPreviewScale() == 1 &&
+        if (local_noise && !first && same_params && area.getSkip() == 1 &&
             detailed && detail_profile == selected && detail_key == detailKey(a, 1.f)) {
             // A small pan often exposes only a strip of the tiles already processed.
             const int x = requested[0] - detail_rect[0], y = requested[1] - detail_rect[1];
@@ -582,7 +649,7 @@ public:
         // Recreate it only on demand, after the visible tile has been delivered.
         // Averaging a reduced denoise changes the 0/255 clipping indicators.
         if (!region && bound == 384 && original_bound != 384 && noise && !a.sharpen && !a.defringe &&
-            !first && params == previous && processor->getPreviewScale() == 1 && detailed &&
+            !first && same_params && area.getSkip() == 1 && detailed &&
             detail_profile == selected && detail_key == detailKey(a, 1.f) &&
             (detail_rect[2] != source_width || detail_rect[3] != source_height)) {
             if (display_sharp && display_sharp->noise_overview) {
@@ -603,17 +670,17 @@ public:
             use_projection(draft.get());
             return;
         }
-        const bool entering_zoom = region && !area.getWidth() && !overview && !pending_overview && processor->getPreviewScale() > 1;
-        if ((bound == 384 || entering_zoom) && original_bound != 384 && !first && params == previous && linear) {
+        const bool entering_zoom = region && !area.getWidth() && !overview && !pending_overview && area.getSkip() > 1;
+        if ((bound == 384 || entering_zoom) && original_bound != 384 && !first && same_params && linear) {
             const auto size = std::max(linear->getWidth(), linear->getHeight());
             const bool detail_ready = detailed && detail_profile == selected &&
                 detail_key == detailKey(a, float(size) / std::max(source_width, source_height));
             // The histogram after a drag is downsampled from this same projection.
             // Fill in the unrequested pixels only when an overview is actually used.
             if (detail_ready && drag_sharp && (!region || entering_zoom) && !area.getWidth() &&
-                drag_sharp->skip == processor->getPreviewScale() && size > 384 &&
+                drag_sharp->skip == area.getSkip() && size > 384 &&
                 (detailed->getWidth() != linear->getWidth() || detailed->getHeight() != linear->getHeight())) {
-                ProcParams detail_params;
+                auto& detail_params = detailParams();
                 detail_params.sharpening = sharpening(a, float(size) / source_edge);
                 ImProcFunctions functions(&detail_params, true);
                 functions.setScale(1.);
@@ -630,7 +697,7 @@ public:
             // reduced projection has been corrected. Preserve the small linear
             // input across release. Most drafts never need a whole-photo histogram.
             const bool partial_lens = geometry_only && detail_ready && !entire && !area.getWidth() &&
-                processor->getPreviewScale() > 1 && size > 384 && size <= 1600;
+                area.getSkip() > 1 && size > 384 && size <= 1600;
             if (entering_zoom && (entire || partial_lens) && size <= 6144) {
                 overview_profile = selected;
                 overview_key = detailKey(a, 1.f);
@@ -652,7 +719,7 @@ public:
                 const auto* input = partial_lens ? linear : pending_overview.get();
                 const int w = input->getWidth(), h = input->getHeight();
                 Imagefloat corrected(w, h);
-                ProcParams detail;
+                auto& detail = detailParams();
                 configure_lens(detail);
                 ImProcFunctions functions(&detail, true);
                 functions.setScale(1.);
@@ -671,7 +738,7 @@ public:
             // the requested sensor pixels and keep the full-quality projection for release.
             const int x = needs_detail ? detail_rect[0] : area.getX();
             const int y = needs_detail ? detail_rect[1] : area.getY();
-            const bool covers = draft_region && source && processor->getPreviewScale() == 1 &&
+            const bool covers = draft_region && source && area.getSkip() == 1 &&
                 int(region[0]) >= x && int(region[1]) >= y && int(region[0] + region[2]) <= x + source->getWidth()
                 && int(region[1] + region[3]) <= y + source->getHeight();
             const bool use_overview = !region && area.getWidth() && overview;
@@ -685,7 +752,7 @@ public:
                 return;
             }
         }
-        const bool full_ready = linear && params == previous && processor->getPreviewScale() == 1 && !area.getWidth();
+        const bool full_ready = linear && same_params && area.getSkip() == 1 && !area.getWidth();
         // Wavelet denoise has independent overlapping tiles. Keep the original grid
         // and include each contributor in full, even at an edge of the viewport.
         const bool tiled_noise = local_noise && !draft_region;
@@ -712,38 +779,39 @@ public:
             w = std::min(source_width, input[0] + input[2] + pad_x) - x;
             h = std::min(source_height, input[1] + input[3] + pad_y) - y;
         }
-        const bool view_changed = !reuse_sharp && ((!first && !linear) || processor->getPreviewScale() != skip || x != area.getX() || y != area.getY() ||
+        const bool view_changed = !reuse_sharp && ((!first && !linear) || area.getSkip() != skip || x != area.getX() || y != area.getY() ||
             w != area.getWidth() || h != area.getHeight());
         if (view_changed) {
-            processor->stopProcessing();
-            processor->openroomRegion.set(x, y, w, h, skip);
-            processor->setPreviewScale(skip);
+            area.set(x, y, w, h, skip);
             linear = output = nullptr;
         }
-        if (first || view_changed || params != previous) {
+        std::unique_ptr<Imagefloat> result;
+        if (view_changed || !same_params) {
             draft_source = nullptr;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                completed = false;
-                error.clear();
-            }
-            ProcParams* updated = processor->beginUpdateParams();
+            // A failed projection must not expose partially updated pixels or
+            // cause a retry of a failed sensor correction to skip preprocessing.
+            linear = output = nullptr;
+            first = preprocess;
             auto* source = initial->getImageSource();
             source->openroomCancelled = refining ? overviewInterrupted : nullptr;
             source->openroomInterrupted = false;
-            *updated = params;
-            processor->endUpdateParams(ProcEvent(first ? EvPhotoLoaded : (params.raw != previous.raw || params.lensProf != previous.lensProf) ? EvPreProcessAutoCA : (view_changed || params.wb != previous.wb) ? EvWBTemp : EvExpComp));
-            std::unique_lock<std::mutex> lock(mutex);
-            if (!ready.wait_for(lock, std::chrono::seconds(90), [this] { return completed; })) throw std::runtime_error("rtengine preview timed out");
-            if (!error.empty()) throw std::runtime_error(error);
+            params.wb.enabled = wb_enabled;
+            params.wb.temperature = temperature;
+            params.wb.green = green;
+            project(*source, preprocess);
             if (source->openroomInterrupted) {
-                // Force a fresh projection even when the retry has identical dimensions.
-                linear = output = nullptr;
                 throw std::runtime_error("Overview interrupted");
             }
-            previous = params;
+            linear = projection.get();
             first = false;
-            detailed.reset();
+            // A settled WB edit overwrites the entire lens-corrected Fit image.
+            // Reuse its storage, never its contents or the previous draft.
+            if (!view_changed && !region && bound >= 1600 && geometry_only && detailed &&
+                detailed->getWidth() == linear->getWidth() && detailed->getHeight() == linear->getHeight()) {
+                result = std::move(detailed);
+            } else {
+                detailed.reset();
+            }
             denoised.reset();
         }
         if (!linear) throw std::runtime_error("rtengine returned no floating-point image");
@@ -783,8 +851,7 @@ public:
             draft_source = nullptr;
             detailed.reset();
             output = nullptr;
-            std::unique_ptr<Imagefloat> result;
-            ProcParams detail_params;
+            auto& detail_params = detailParams();
             configure_lens(detail_params);
             detail_params.defringe.enabled = a.defringe;
             detail_params.defringe.radius = std::max(0.5f, a.defringe_radius * detail_scale);
@@ -803,7 +870,7 @@ public:
             functions.setScale(1.);
             const bool needs_denoise = detail_params.dirpyrDenoise.enabled && detail_area[2] >= 32 && detail_area[3] >= 32;
             if (!needs_denoise || tiled_noise || noise_key != denoise_key) denoised.reset();
-            if (!reuse_sharp) result.reset(new Imagefloat(detail_area[2], detail_area[3]));
+            if (!reuse_sharp && !result) result.reset(new Imagefloat(detail_area[2], detail_area[3]));
             if (!reuse_sharp && denoised) denoised->copyData(result.get());
             else if (!reuse_sharp) {
                 if (cache_fit && fit_projection && fit_skip == skip &&
@@ -815,15 +882,22 @@ public:
                     if (project_region) functions.openroomMissingSource = missing;
                     const int fw = project_region ? source_width : linear->getWidth(), fh = project_region ? source_height : linear->getHeight();
                     // A WB edit changes the samples, but the lens still maps the same pixels.
-                    // Do not pay to build a map on a first view, pan, tiny draft or export.
-                    if (lens_geometry && raw && (region || bound >= 1600) && bound != 384) {
+                    // A repeated draft can reuse up to 6 MiB without evicting the display map.
+                    const bool small_draft = bound == 384 && !region && size_t(fw) * fh <= 256 * 1024;
+                    if (lens_geometry && raw && (small_draft || (region && !bound) || bound >= 1600)) {
+                        auto& map = small_draft ? draft_map : display_map;
                         const std::array<int, 6> view{fw, fh, detail_area[0], detail_area[1], detail_area[2], detail_area[3]};
-                        if (map_profile == selected && map_area == view) {
-                            functions.openroomMap = &lens_map;
-                        } else {
-                            lens_map.xy.reset();
-                            map_profile = selected;
-                            map_area = view;
+                        const bool same_map = map.profile == selected && map.area == view && map.ca == ca;
+                        if (!same_map) {
+                            map.coords.xy.reset();
+                            map.profile = selected;
+                            map.area = view;
+                            map.ca = ca;
+                        }
+                        // Fit already calculates all of these coordinates on entry.
+                        // Tiles and one-shot imports only keep a map after a repeat.
+                        if (same_map || (cache_wb && !region && bound >= 1600)) {
+                            functions.openroomMap = &map.coords;
                         }
                     }
                     functions.transform(const_cast<Imagefloat*>(linear), result.get(), detail_area[0], detail_area[1], x, y,
@@ -952,68 +1026,80 @@ public:
     }
 #endif
 
-    void copy_output(float* pixels, size_t count) const {
-        const int width = copy_rect[2], height = copy_rect[3];
-        if (!output || !pixels || count != size_t(width) * height * 4) {
-            throw std::runtime_error("Invalid rtengine output buffer");
+    PreviewResize fit_resize, draft_resize;
+    void copy_row(int y, float* pixels) const {
+        const int width = copy_rect[2];
+        for (int x = 0; x < width; ++x) {
+            float* p = pixels + x * 4;
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9)
+            if (camera_curve && (x & 3) == 0 && x + 4 <= width) {
+                const int a = y + copy_rect[1], b = x + copy_rect[0];
+                if (map_four(p, &output->r(a, b), &output->g(a, b), &output->b(a, b))) {
+                    x += 3;
+                    continue;
+                }
+            }
+#endif
+            float r = output->r(y + copy_rect[1], x + copy_rect[0]) * gain;
+            float g = output->g(y + copy_rect[1], x + copy_rect[0]) * gain;
+            float b = output->b(y + copy_rect[1], x + copy_rect[0]) * gain;
+            if (camera_curve) {
+                r *= 65535.f;
+                g *= 65535.f;
+                b *= 65535.f;
+                const float low = std::min({r, g, b}), high = std::max({r, g, b});
+                if (low >= 0.f && high <= 65535.f) {
+                    // Keep AdobeToneCurve's channel tie-breaking and interpolation order.
+                    if (r == g || g == b || r == b) {
+                        camera_curve.Apply(r, g, b);
+                    } else {
+                        const auto& lut = camera_curve.lutToneCurve;
+                        const float mid = std::max(std::min(r, g), std::min(std::max(r, g), b));
+                        const float lo = lut[low], hi = lut[high];
+                        const float m = lo + (hi - lo) * (mid - low) / (high - low);
+                        r = r == low ? lo : r == high ? hi : m;
+                        g = g == low ? lo : g == high ? hi : m;
+                        b = b == low ? lo : b == high ? hi : m;
+                    }
+                } else {
+                    // Extend the film-like mapping without clipping RAW highlight headroom.
+                    const auto map = [this](float value) {
+                        return value < 0.f || value > 65535.f ? value : camera_curve.lutToneCurve[value];
+                    };
+                    const float mapped_low = map(low), mapped_high = map(high);
+                    const float slope = high > low ? (mapped_high - mapped_low) / (high - low) : 1.f;
+                    r = mapped_low + (r - low) * slope;
+                    g = mapped_low + (g - low) * slope;
+                    b = mapped_low + (b - low) * slope;
+                }
+                r /= 65535.f;
+                g /= 65535.f;
+                b /= 65535.f;
+            }
+            p[0] = r;
+            p[1] = g;
+            p[2] = b;
+            p[3] = 1.f;
         }
+    }
+
+    void copy_output(float* pixels, size_t count, uint32_t dw, uint32_t dh) {
+        const int width = copy_rect[2], height = copy_rect[3];
+        if (!output || !pixels || width <= 0 || height <= 0)
+            throw std::runtime_error("Invalid rtengine output buffer");
+        if (dw || dh) {
+            if (!dw || !dh || dw > 4096 || dh > 4096 || width <= int(dw) || height <= int(dh) ||
+                width > 2 * int(dw) || height > 2 * int(dh) || count != size_t(dw) * dh * 4)
+                throw std::runtime_error("Invalid rtengine resize");
+            auto& resize = std::max(dw, dh) <= 384 ? draft_resize : fit_resize;
+            resize.run(width, height, dw, dh, pixels, [this](int y, float* row) { copy_row(y, row); });
+            return;
+        }
+        if (count != size_t(width) * height * 4) throw std::runtime_error("Invalid rtengine output size");
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                float* p = pixels + (size_t(y) * width + x) * 4;
-#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 9)
-                if (camera_curve && (x & 3) == 0 && x + 4 <= width) {
-                    const int a = y + copy_rect[1], b = x + copy_rect[0];
-                    if (map_four(p, &output->r(a, b), &output->g(a, b), &output->b(a, b))) {
-                        x += 3;
-                        continue;
-                    }
-                }
-#endif
-                float r = output->r(y + copy_rect[1], x + copy_rect[0]) * gain;
-                float g = output->g(y + copy_rect[1], x + copy_rect[0]) * gain;
-                float b = output->b(y + copy_rect[1], x + copy_rect[0]) * gain;
-                if (camera_curve) {
-                    r *= 65535.f;
-                    g *= 65535.f;
-                    b *= 65535.f;
-                    const float low = std::min({r, g, b}), high = std::max({r, g, b});
-                    if (low >= 0.f && high <= 65535.f) {
-                        // Keep AdobeToneCurve's channel tie-breaking and interpolation order.
-                        if (r == g || g == b || r == b) {
-                            camera_curve.Apply(r, g, b);
-                        } else {
-                            const auto& lut = camera_curve.lutToneCurve;
-                            const float mid = std::max(std::min(r, g), std::min(std::max(r, g), b));
-                            const float lo = lut[low], hi = lut[high];
-                            const float m = lo + (hi - lo) * (mid - low) / (high - low);
-                            r = r == low ? lo : r == high ? hi : m;
-                            g = g == low ? lo : g == high ? hi : m;
-                            b = b == low ? lo : b == high ? hi : m;
-                        }
-                    } else {
-                        // Extend the film-like mapping without clipping RAW highlight headroom.
-                        const auto map = [this](float value) {
-                            return value < 0.f || value > 65535.f ? value : camera_curve.lutToneCurve[value];
-                        };
-                        const float mapped_low = map(low), mapped_high = map(high);
-                        const float slope = high > low ? (mapped_high - mapped_low) / (high - low) : 1.f;
-                        r = mapped_low + (r - low) * slope;
-                        g = mapped_low + (g - low) * slope;
-                        b = mapped_low + (b - low) * slope;
-                    }
-                    r /= 65535.f;
-                    g /= 65535.f;
-                    b /= 65535.f;
-                }
-                p[0] = r;
-                p[1] = g;
-                p[2] = b;
-                p[3] = 1.f;
-            }
-        }
+        for (int y = 0; y < height; ++y) copy_row(y, pixels + size_t(y) * width * 4);
     }
 };
 }
@@ -1030,7 +1116,9 @@ extern "C" int openroom_rt_init(const char* data, const char* cache) {
     try {
         Diagnostics diagnostics;
         Gio::init();
+        cache_wb = std::getenv("OPENROOM_CACHE_WB") != nullptr;
 #ifdef _OPENMP
+        preview_threads = std::min({8, omp_get_num_procs(), omp_get_max_threads()});
         omp_set_num_threads(4);
         omp_set_max_active_levels(1);
 #endif
@@ -1047,6 +1135,14 @@ extern "C" int openroom_rt_init(const char* data, const char* cache) {
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
+// A selected import keeps the first WB grid at background concurrency.
+// The worker can later become the editor without reopening its sensor.
+extern "C" void openroom_rt_set_preview_limits(int threads, int keep_wb) {
+    cache_wb = keep_wb != 0;
+#ifdef _OPENMP
+    preview_threads = std::max(1, std::min({8, omp_get_num_procs(), threads}));
+#endif
+}
 extern "C" void* openroom_rt_open(const char* path, const float* rgba, uint32_t width, uint32_t height, uint32_t bound) {
     try {
         Diagnostics diagnostics;
@@ -1058,7 +1154,6 @@ extern "C" void* openroom_rt_reopen(void* session, uint32_t bound) {
         Diagnostics diagnostics;
         auto* previous = static_cast<Session*>(session);
         if (!previous || !previous->raw) throw std::runtime_error("Expected a decoded RAW");
-        previous->processor->stopProcessing();
         return new Session(nullptr, nullptr, 0, 0, bound, previous);
     } catch (const std::exception& e) { last_error = e.what(); return nullptr; }
 }
@@ -1080,9 +1175,12 @@ extern "C" int openroom_rt_render_view(void* session, const OpenRoomAdjustments*
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }
 extern "C" int openroom_rt_copy(void* session, float* pixels, size_t count) {
+    return openroom_rt_copy_view(session, pixels, count, 0, 0);
+}
+extern "C" int openroom_rt_copy_view(void* session, float* pixels, size_t count, uint32_t width, uint32_t height) {
     try {
         if (!session) throw std::runtime_error("Invalid rtengine session");
-        static_cast<Session*>(session)->copy_output(pixels, count);
+        static_cast<Session*>(session)->copy_output(pixels, count, width, height);
         return 0;
     } catch (const std::exception& e) { last_error = e.what(); return -1; }
 }

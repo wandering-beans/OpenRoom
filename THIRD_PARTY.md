@@ -70,15 +70,42 @@ The C ABI and Rust FFI crate are part of this GPL-covered integration.
 `native/rtengine/source.json` pins the upstream revision.
 `native/rtengine/float-preview.patch` records the engine-only CMake target,
 scene-linear float access without unused display stages or buffers, explicit preview scale,
-extended-color retention, OpenMP limits inside the preview worker,
-initialized X-Trans homogeneity-map halos, and ordered accumulation of overlapping
-denoise tiles with serial per-tile reductions. The bridge uses tiled denoising to bound scratch memory, with at most four simultaneous noise-reduction tiles. Full-size filters and settled color edits use up to eight threads. Interactive drafts use up to four.
-Reduced RAW previews reuse sensor-channel sums across white balance edits.
-`native/rtengine/preview-region.patch` also joins the preceding preview thread
-before the next parameter update so completed edits do not retain thread resources.
+extended-color retention, initialized X-Trans homogeneity-map halos, and ordered
+accumulation of overlapping denoise tiles with serial per-tile reductions.
+The bridge processes up to four noise-reduction tiles at a time to bound scratch memory.
+Linear projection uses up to eight threads in the editor and four per import worker.
+When an idle import worker for the selected RAW moves to the editor it adopts
+the editor's thread and cache limits without reopening the sensor.
+Full-size filters and settled color edits use up to eight threads. Reduced draft
+filters use up to four.
+The editor can reuse sensor-channel sums from the first high-quality projection
+for white balance edits. It retains at most 48 MiB for the display and 3 MiB
+for a draft. One-shot imports skip this allocation.
+`native/rtengine/fit-preview.patch` caches whole rows up to that same limit for
+larger previews. It fits more distortion coordinates in the 96 MiB lens map by
+storing exact differences between neighboring float coordinates. Unrepresentable
+runs are recomputed with Lensfun. The patch also specializes common sampling
+strides, vectorizes the logarithmic lens input on ARM64 and shortens AMaZE's
+interpolation dependency chain without changing the order of the pixel sums.
+`native/rtengine/preview-region.patch` limits projections to the requested viewport.
+`native/rtengine/linear-preview.patch` excludes upstream scheduling, display,
+profile management and export jobs from the engine target. For compatible
+single-frame mosaics it reads LibRaw samples directly, avoiding the four-channel
+intermediate image. Special decoder corrections still use LibRaw's normal path.
+Single-frame Bayer and X-Trans previews can reuse a prepared mosaic when
+switching from a fast draft to the final demosaic. With automatic sensor CA
+disabled, the final demosaic releases that temporary plane. The original
+samples remain available if a sensor correction changes.
+The patch also batches independent Bayer interpolation steps on ARM64 with Clang,
+inlines DCP profile interpolation and sums reduced samples in scanline order.
+The luminance denoiser skips blocks outside the output while retaining the
+edge weights and padded transforms used to reconstruct visible samples.
 The Lensfun integration uses all three channel positions from each correction lookup.
 `native/rtengine/lens-map.patch` reuses losslessly representable coordinates for
 repeated projections and measures the extra source pixels required for interpolation.
+The editor retains up to 96 MiB of coordinates starting with the first fitted
+view and up to 6 MiB for repeated whole-photo drafts. Panning to a new region
+or changing the lens profile or chromatic aberration settings invalidates the map.
 `native/rtengine/lens-batch.patch` processes adjacent Lensfun samples together.
 Its four-lane exponential follows the scalar routine in RawTherapee's `sleef.h`
 (Naoki Shibata and contributors, Boost Software License 1.0).
@@ -98,11 +125,19 @@ turns and lets a pending viewport interrupt a background RAW projection.
 `native/rtengine/preview-sharpen.h` adapts the standard unsharp mask from
 `rtengine/ipsharpen.cc` (Gabor Horvath, GPL-3.0-or-later) to reuse the Lab
 projection and the blur and contrast planes across viewport edits.
-`native/rtengine/bridge.cc` provides native sessions, manual detail processing,
-and an initial RAW tone fitted to the embedded camera JPEG using the upstream
-auto-matched curve. The bridge keeps the fitted curve monotonic and preserves
+`native/rtengine/bridge.cc` calls the image source synchronously on the worker,
+allocates the requested view, and reuses eligible sensor preprocessing from
+the draft for the final demosaic. It tracks changes to shared sensor data
+across sessions. The bridge runs manual detail processing and fits the initial
+RAW tone to the embedded camera JPEG using the upstream auto-matched curve.
+It keeps the fitted curve monotonic and preserves
 extended highlight values when applying it. Missing reference curves fall back
 to the existing default RAW tone.
+`native/rtengine/preview-resize.h` combines the output copy and Lanczos3
+reduction for opaque RAW previews up to a factor of two. It retains double
+precision weights and float rounding between passes, using at most twelve
+filtered rows per thread. Calibration and full-resolution export keep the
+original projection.
 Camera constants and upstream ICC/DCP data are copied from the same pinned source.
 No Adobe installation profiles are copied into the package.
 

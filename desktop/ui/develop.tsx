@@ -576,6 +576,10 @@ export function createDevelop({
     const common = red.map((value, i) => point(Math.min(value, green[i], blue[i]), i)).join(' ');
     $('develop-hist-common').setAttribute('points', `0,90 ${common} 255,90`);
   }
+  function previewCancelled(failure: unknown) {
+    const message = String(failure).replace(/^Error: /, '');
+    return message === 'Preview cancelled' || message === t('現像対象が変更されました。');
+  }
   function schedule(continuous = false) {
     pending = true;
     if (!continuous) { ++renderToken; clearRegion(); }
@@ -640,6 +644,15 @@ export function createDevelop({
       return true;
     }
     async function preview(recipe: Settings, size: number, main = false) {
+      try {
+        return await previewOnce(recipe, size, main);
+      } catch (failure) {
+        // A draft can yield to the display worker. Only retry a still-needed settled frame.
+        if (gestureRender || !current() || pending || !previewCancelled(failure)) throw failure;
+        return previewOnce(recipe, size, main);
+      }
+    }
+    async function previewOnce(recipe: Settings, size: number, main: boolean) {
       const args = {id, settings: recipe, bound: size};
       let region = main && (size === 0 || gestureRender) && !whole && rawInfo && !recipe.constrain_crop
         && !showingBefore && !tools.comparison() && (!gestureRender || tools.matchesDisplayedGeometry(recipe))
@@ -744,7 +757,12 @@ export function createDevelop({
         if (!saveFailed) status(before ? t("変更前を表示中") : interacting || dirty() ? t("編集中") : t("保存済み"));
       }
     } catch (failure) {
-      if (current() && !pending) { refiningGesture = false; if (!saveFailed) status(t("現像プレビューを生成できません")); error(failure); }
+      if (!current() || pending) return;
+      const cancelled = previewCancelled(failure);
+      if (cancelled && gestureRender) return;
+      refiningGesture = false;
+      if (!saveFailed) status(t("現像プレビューを生成できません"));
+      if (!cancelled) error(failure);
     } finally {
       if (running === flight) {
         running = false;

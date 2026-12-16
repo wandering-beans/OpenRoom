@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check DCP exposure ownership and RAW detail scale through the shipped C ABI."""
+from contextlib import contextmanager
 import ctypes as c
 from importlib import import_module
 import json
@@ -51,8 +52,10 @@ def load_engine(library):
     signatures = {
         'init': ([c.c_char_p, c.c_char_p], c.c_int),
         'open': ([c.c_char_p, c.POINTER(c.c_float), c.c_uint32, c.c_uint32, c.c_uint32], c.c_void_p),
+        'reopen': ([c.c_void_p, c.c_uint32], c.c_void_p),
         'render': ([c.c_void_p, c.POINTER(Adjustments), c.POINTER(Frame)], c.c_int),
         'copy': ([c.c_void_p, c.POINTER(c.c_float), c.c_size_t], c.c_int),
+        'copy_view': ([c.c_void_p, c.POINTER(c.c_float), c.c_size_t, c.c_uint32, c.c_uint32], c.c_int),
         'close': ([c.c_void_p], None),
         'camera': ([c.c_void_p], c.c_char_p),
         'lens_candidate': ([c.c_void_p, c.c_size_t, c.POINTER(c.c_uint32)], c.c_char_p),
@@ -102,6 +105,19 @@ def measure(library, offset):
                 assert all(map(math.isfinite, result)), 'the Rust buffer requires every sample to be initialized'
                 return result
             original = render()
+            frame = Frame()
+            assert engine.openroom_rt_render(session, c.byref(settings), c.byref(frame)) == 0
+            w, h = (frame.width + 1) // 2, (frame.height + 1) // 2
+            count = w * h * 4
+            resized = (c.c_float * (frame.width * h * 4 + 1))()
+            c.memset(resized, 0xff, c.sizeof(resized))
+            for dw, dh, size in [(w, h, count - 1), (0, h, 0), (w, 0, 0), (1, 1, 4),
+                                 (frame.width, h, frame.width * h * 4)]:
+                assert engine.openroom_rt_copy_view(session, resized, size, dw, dh) != 0
+                assert math.isnan(resized[0]), 'invalid resize wrote to the destination'
+            assert engine.openroom_rt_copy_view(session, resized, count, w, h) == 0
+            assert math.isnan(resized[count]) and all(map(math.isfinite, resized[:count]))
+            assert all(a == 1. for a in resized[3:count:4])
             assert original == render(), 'Repeated rendering applied the profile twice'
             assert engine.openroom_rt_auto_ca_supported(session) == 1
             settings.ca_auto = 1
@@ -109,26 +125,47 @@ def measure(library, offset):
             assert corrected == render(), 'Automatic CA correction must not accumulate'
             settings.ca_auto = 0
             assert original == render(), 'Disabling automatic CA must restore the original RAW'
+            @contextmanager
+            def preview(bound, parent=None):
+                handle = (engine.openroom_rt_open(str(source).encode('utf-8'), None, 0, 0, bound)
+                          if parent is None else engine.openroom_rt_reopen(parent, bound))
+                assert handle, engine.openroom_rt_error()
+                try:
+                    yield handle
+                finally:
+                    engine.openroom_rt_close(handle)
+
+            # Opening a draft must not switch a pending full-quality session to FAST.
+            with preview(128) as pending, preview(384) as draft:
+                assert render(pending) == original, 'Another session changed the demosaic quality'
+                for draft_ca, display_ca in [(0, 0), (1, 0), (0, 1)]:
+                    settings.ca_auto = draft_ca
+                    render(draft)
+                    with preview(128, draft) as display:
+                        settings.ca_auto = display_ca
+                        assert render(display) == (corrected if display_ca else original), 'Stale draft mosaic'
+                        # Reopening shares the decoded sensor, not the current
+                        # demosaic. Switching back must restore FAST and CA.
+                        settings.ca_auto = draft_ca
+                        settings.raw_temperature = 4600
+                        with preview(384) as fresh:
+                            assert render(draft) == render(fresh), 'Display replaced draft sensor data'
+                        settings.raw_temperature = 0
+                        settings.ca_auto = display_ca
+                        assert render(display) == (corrected if display_ca else original)
+            settings.ca_auto = 0
             # Several sensor pixels per preview pixel, including clipped highlights.
             bound = 64
-            small = engine.openroom_rt_open(str(source).encode('utf-8'), None, 0, 0, bound)
-            assert small, engine.openroom_rt_error()
-            try:
+            with preview(bound) as small:
                 as_shot = render(small)
                 for temperature, tint, ca in [(4300, 0, 0), (6800, 0, 0), (6800, 20, 0),
                                              (5200, 20, 1), (4200, -15, 1), (5900, 12, 1)]:
                     settings.raw_temperature, settings.raw_tint, settings.ca_auto = temperature, tint, ca
                     edited = render(small)
-                    fresh = engine.openroom_rt_open(str(source).encode('utf-8'), None, 0, 0, bound)
-                    assert fresh, engine.openroom_rt_error()
-                    try:
+                    with preview(bound) as fresh:
                         assert edited != as_shot and edited == render(fresh), ('stale RAW preview', temperature, tint, ca)
-                    finally:
-                        engine.openroom_rt_close(fresh)
                 settings.raw_temperature, settings.raw_tint, settings.ca_auto = 0, 0, 0
                 assert render(small) == as_shot, 'Resetting WB and sensor corrections must restore the original pixels'
-            finally:
-                engine.openroom_rt_close(small)
             settings.exposure = -1
             exposed = render()
             assert all(abs(exposed[i] * 2 - original[i]) < 1e-5 for i in range(len(original)) if i % 4 != 3)

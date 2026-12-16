@@ -30,7 +30,7 @@ fn read(data: &Path) -> Language {
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
-fn save(data: &Path, filename: &str, value: &impl Serialize) -> anyhow::Result<()> {
+pub(crate) fn save(data: &Path, filename: &str, value: &impl Serialize) -> anyhow::Result<()> {
     std::fs::create_dir_all(data)?;
     let mut file = tempfile::NamedTempFile::new_in(data)?;
     file.write_all(&serde_json::to_vec(value)?)?;

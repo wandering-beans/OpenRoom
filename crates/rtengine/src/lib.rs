@@ -83,6 +83,7 @@ unsafe extern "C" {
         decoder: unsafe extern "C" fn(*const c_char, usize, *mut u16, u32, u32) -> i32,
     );
     fn openroom_rt_init(data: *const c_char, cache: *const c_char) -> i32;
+    fn openroom_rt_set_preview_limits(threads: i32, keep_wb: i32);
     fn openroom_rt_open(
         source: *const c_char,
         rgba: *const f32,
@@ -96,7 +97,7 @@ unsafe extern "C" {
         session: *mut c_void, adjustments: *const Adjustments, bound: u32,
         region: *const u32, frame: *mut Frame,
     ) -> i32;
-    fn openroom_rt_copy(session: *mut c_void, pixels: *mut f32, count: usize) -> i32;
+    fn openroom_rt_copy_view(session: *mut c_void, pixels: *mut f32, count: usize, width: u32, height: u32) -> i32;
     fn openroom_rt_close(session: *mut c_void);
     fn openroom_rt_camera(session: *mut c_void) -> *const c_char;
     fn openroom_rt_camera_matched(session: *mut c_void) -> i32;
@@ -120,6 +121,16 @@ pub fn init() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("{error}"))
         .copied()
 }
+
+/// Update a worker's preview limits between import and editor requests.
+pub fn set_preview_limits(threads: usize, keep_wb: bool) -> Result<()> {
+    init()?;
+    let _guard = ENGINE.lock().map_err(|_| anyhow::anyhow!("rtengine session failed"))?;
+    // SAFETY: This only changes process-wide preview limits, between native calls.
+    unsafe { openroom_rt_set_preview_limits(threads.try_into()?, keep_wb.into()) };
+    Ok(())
+}
+
 pub fn raster_temperature(source: &Path) -> Result<Option<f32>> {
     ensure!(
         std::fs::metadata(source)?.len() <= 1024 * 1024 * 1024,
@@ -220,8 +231,8 @@ pub struct Session {
     bound: u32,
     source_size: (u32, u32),
 }
-// Native sessions have no thread affinity. The caller serializes all engine calls,
-// including destruction, and the bridge waits for its asynchronous update to finish.
+// Native sessions have no thread affinity. All engine calls, including
+// destruction, are serialized and finish their image work before returning.
 unsafe impl Send for Session {}
 pub struct Rendered {
     pub pixels: Rgba32FImage,
@@ -278,7 +289,7 @@ impl Session {
     pub fn source_size(&self) -> (u32, u32) {
         self.source_size
     }
-    /// Start an independent preview processor over this session's decoded RAW (0 is full size).
+    /// Start another view over the shared decoded RAW (0 is full size).
     pub fn at_preview_size(&mut self, bound: u32) -> Result<Self> {
         ensure!(bound <= 4096, "Invalid preview size");
         let _guard = ENGINE
@@ -295,6 +306,16 @@ impl Session {
 
     /// Reproject the current demosaic. Regions are in full-size, oriented sensor coordinates.
     pub fn render_view(&mut self, adjustments: &Adjustments, bound: u32, region: Option<[u32; 4]>) -> Result<Rendered> {
+        self.render_frame(adjustments, bound, region, false)
+    }
+
+    /// Fit while copying when both axes permit a streaming Lanczos reduction.
+    /// Other shapes retain the original grid for the caller's general resizer.
+    pub fn render_preview(&mut self, adjustments: &Adjustments, bound: u32, region: Option<[u32; 4]>) -> Result<Rendered> {
+        self.render_frame(adjustments, bound, region, true)
+    }
+
+    fn render_frame(&mut self, adjustments: &Adjustments, bound: u32, region: Option<[u32; 4]>, fit: bool) -> Result<Rendered> {
         ensure!(bound <= 4096 && (region.is_none() || matches!(bound, 0 | 384)), "Invalid RAW preview view");
         let _guard = ENGINE
             .lock()
@@ -346,6 +367,18 @@ impl Session {
                 && u64::from(frame.width) * u64::from(frame.height) <= MAX_PIXELS,
             "Invalid rtengine output dimensions"
         );
+        let mut resize = (0, 0);
+        let edge = frame.width.max(frame.height);
+        if fit && bound != 0 && edge > bound {
+            let ratio = bound as f64 / edge as f64;
+            let w = (frame.width as f64 * ratio).round().max(1.) as u32;
+            let h = (frame.height as f64 * ratio).round().max(1.) as u32;
+            if w < frame.width && h < frame.height && frame.width <= w * 2 && frame.height <= h * 2 {
+                resize = (w, h);
+                frame.width = w;
+                frame.height = h;
+            }
+        }
         // Avoid zeroing up to 1.92 GB immediately before the engine overwrites it.
         let count = frame.width as usize * frame.height as usize * 4;
         let mut samples = Vec::<f32>::new();
@@ -353,11 +386,11 @@ impl Session {
         // The image length and copy count still exclude all padding.
         let capacity = if cfg!(target_os = "macos") { count.next_multiple_of(4096) } else { count };
         samples.try_reserve_exact(capacity).context("Cannot allocate rtengine image")?;
-        // SAFETY: The engine mutex keeps the validated frame alive. openroom_rt_copy
+        // SAFETY: The engine mutex keeps the validated frame alive. openroom_rt_copy_view
         // checks the count and writes all four channels of every pixel on success.
         // On failure the vector still has length zero.
         unsafe {
-            ensure!(openroom_rt_copy(self.handle.as_ptr(), samples.as_mut_ptr(), count) == 0, "{}", error());
+            ensure!(openroom_rt_copy_view(self.handle.as_ptr(), samples.as_mut_ptr(), count, resize.0, resize.1) == 0, "{}", error());
             samples.set_len(count);
         }
         ensure!(
@@ -648,6 +681,17 @@ mod tests {
         let mut reference_off = Session::open(&source, None, 384).unwrap();
         assert!(small.render(&off).unwrap().pixels == reference_off.render(&off).unwrap().pixels);
         assert!(small.render(&detail).unwrap().pixels == corrected_detail);
+        drop(reference_off);
+        drop(fresh);
+
+        // The draft's vignette correction belongs to the mosaic. Keep it exactly
+        // once when the lens matches and discard it when the lens changes.
+        let mut display = small.at_preview_size(1600).unwrap();
+        assert!(display.render(&automatic).unwrap().pixels == corrected);
+        let mut draft = display.at_preview_size(384).unwrap();
+        draft.render(&automatic).unwrap();
+        let mut uncorrected = draft.at_preview_size(1600).unwrap();
+        assert!(uncorrected.render(&Adjustments::default()).unwrap().pixels == original.pixels);
     }
 
     #[test]
@@ -723,6 +767,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a large AE_RAW_PHOTO with a Lensfun distortion profile"]
+    fn high_resolution_wb_across_fit_grids_matches_uncached_pixels() {
+        let source = std::path::PathBuf::from(std::env::var_os("AE_RAW_PHOTO").unwrap());
+        let mut session = Session::open(&source, None, 1600).unwrap();
+        let auto = Adjustments { lens_profile: 1, ..Default::default() };
+        let frame = session.render(&auto).unwrap();
+        assert!(frame.lens_profiles.iter().any(|(_, flags)| flags & 1 != 0));
+        // On a GFX100 II these switch between 4, 3 and 2 sensor pixels per axis.
+        for bound in [2560, 3840, 4096, 3840] {
+            let warm = Adjustments { raw_temperature: 4400., ..auto };
+            let edit = Adjustments { raw_temperature: 5300., raw_tint: 7., ..auto };
+            session.render_preview(&warm, bound, None).unwrap();
+            session.render_preview(&edit, 384, None).unwrap();
+            let actual = session.render_preview(&edit, bound, None).unwrap();
+            let mut fresh = Session::open(&source, None, bound).unwrap();
+            let expected = fresh.render_preview(&edit, bound, None).unwrap();
+            check_pixels(&actual.pixels, &expected.pixels, bound, &edit);
+        }
+    }
+
+    #[test]
     #[ignore = "requires AE_RAW_PHOTO with a matching Lensfun distortion or CA profile"]
     fn cached_lens_coordinates_match_fresh_fit_and_moved_tiles() {
         let source = std::path::PathBuf::from(std::env::var_os("AE_RAW_PHOTO").unwrap());
@@ -740,6 +805,14 @@ mod tests {
                 reference.render_view(&edit, 0, Some([0, 0, 32, 32])).unwrap();
                 let expected = reference.render_view(&edit, bound, region).unwrap();
                 check_pixels(&actual.pixels, &expected.pixels, bound, &edit);
+                if region.is_none() {
+                    // Alternate fit and WB drafts. A new display session has neither map.
+                    let draft = Adjustments { raw_temperature: temperature + 100., ..auto };
+                    let actual = session.render_view(&draft, 384, None).unwrap();
+                    let mut fresh = Session::open(&source, None, 1600).unwrap();
+                    let expected = fresh.render_view(&draft, 384, None).unwrap();
+                    check_pixels(&actual.pixels, &expected.pixels, 384, &draft);
+                }
             }
         }
     }

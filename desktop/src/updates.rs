@@ -50,6 +50,26 @@ pub fn take_startup_update_check(app: tauri::AppHandle, state: State<'_, UpdateS
 pub struct AvailableUpdate {
     version: String,
     notes: String,
+    #[cfg(windows)]
+    retry_required: bool,
+}
+
+// The Windows updater exits as soon as it launches NSIS, before setup reports success.
+#[cfg(any(windows, test))]
+const WINDOWS_ATTEMPT: &str = "windows-update-attempt.json";
+
+#[cfg(any(windows, test))]
+fn record_windows_attempt(data: &Path, current: &str, target: &str) -> Reply<()> {
+    crate::preferences::save(data, WINDOWS_ATTEMPT, &[current, target])
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn windows_retry_required(data: &Path, current: &str, target: &str) -> bool {
+    std::fs::read(data.join(WINDOWS_ATTEMPT))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<[String; 2]>(&bytes).ok())
+        .is_some_and(|attempt| attempt == [current, target])
 }
 
 #[derive(Clone, Serialize)]
@@ -252,6 +272,12 @@ pub async fn check_app_update(
     let info = AvailableUpdate {
         version: update.version.clone(),
         notes: update.body.clone().unwrap_or_default(),
+        #[cfg(windows)]
+        retry_required: windows_retry_required(
+            &crate::preferences::directory(&app).map_err(|error| error.to_string())?,
+            &update.current_version,
+            &update.version,
+        ),
     };
     *pending = Some(update);
     Ok(Some(info))
@@ -301,8 +327,12 @@ pub async fn install_app_update(app: tauri::AppHandle, state: State<'_, UpdateSt
         .map_err(|error| error.to_string())?;
     validate_verified_package(update, target, &bytes)?;
     ensure_idle(&app)?;
-    #[cfg(target_os = "windows")]
-    crate::mcp::stop_for_exit(&app).await?;
+    #[cfg(windows)]
+    {
+        let data = crate::preferences::directory(&app).map_err(|error| error.to_string())?;
+        record_windows_attempt(&data, &update.current_version, &update.version)?;
+        crate::mcp::stop_for_exit(&app).await?;
+    }
     let update = update.clone();
     tauri::async_runtime::spawn_blocking(move || update.install(bytes))
         .await

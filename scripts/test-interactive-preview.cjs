@@ -60,6 +60,38 @@ module.exports = async function testInteractivePreview(page) {
   await page.evaluate(() => window.releaseDevelopPreview());
   assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview')
     .map(c => [c.args.bound,c.args.settings.exposure]), dragStart.start), [[384,.15],[384,.35],[1600,.35]]);
+  // The RAW worker may yield a draft to a display request, even for the current edit.
+  const interrupted = await page.evaluate(async () => {
+    const start = calls.length;
+    window.previewFailures = ['Preview cancelled', new Error('Preview cancelled')];
+    const slider = document.getElementById('develop-exposure');
+    slider.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true,pointerId:10}));
+    slider.value = '0.4';
+    slider.dispatchEvent(new Event('input', {bubbles:true}));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const warning = document.querySelector('#error [role=alert]').textContent;
+    window.dispatchEvent(new PointerEvent('pointerup', {pointerId:10}));
+    return {start, warning};
+  });
+  assert.equal(interrupted.warning, '', 'a cancelled drag frame should not raise a warning');
+  await page.waitForFunction(() => document.getElementById('full-image').src.includes('-0.4-1600'), null, {timeout:3000});
+  assert.deepEqual(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview')
+    .map(c => c.args.bound), interrupted.start), [384,1600,1600], 'only the latest settled frame should retry');
+  assert.equal(await page.isVisible('#error'), false);
+  const settle = value => page.evaluate(value => {
+    const slider = document.getElementById('develop-exposure');
+    slider.value = value;
+    slider.dispatchEvent(new Event('input', {bubbles:true}));
+    slider.dispatchEvent(new Event('change', {bubbles:true}));
+  }, value);
+  await page.evaluate(() => { window.previewFailures = ['現像対象が変更されました。', 'Preview cancelled', 'Injected decode failure']; });
+  await settle('0.45');
+  await page.waitForFunction(() => document.getElementById('develop-status').textContent === '現像プレビューを生成できません');
+  assert.equal(await page.evaluate(() => window.previewFailures.length), 1, 'repeated cancellation must stop after one retry');
+  assert.equal(await page.isVisible('#error'), false);
+  await settle('0.35');
+  await page.getByRole('alert').filter({hasText:'Injected decode failure'}).waitFor();
+  await page.click('#error button');
   for (const bound of [1600, 0]) {
     if (bound === 0) await page.click('#zoom-in');
     await page.waitForFunction(bound => document.getElementById('full-image').src.endsWith(`-${bound}`) && document.getElementById('full-image').complete, bound);

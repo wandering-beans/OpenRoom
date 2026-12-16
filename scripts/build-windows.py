@@ -11,7 +11,7 @@ import tempfile
 
 
 def vc_runtime():
-    # ONNX Runtime imports the release MSVC CRT, including msvcp140_1.dll.
+    # The desktop app, CLI and ONNX Runtime share the release MSVC runtime.
     if os.environ.get('VCToolsRedistDir'):
         root = Path(os.environ['VCToolsRedistDir'])
     else:
@@ -46,9 +46,10 @@ def main():
         assets.mkdir(parents=True)
         for name in ['model_bayer.onnx', 'onnxruntime.dll', 'DirectML.dll']:
             shutil.copy2(root / '.tools/ai-denoise' / name, assets / name)
+        # Windows resolves the desktop executable's imports before the AI worker runs.
         crt = vc_runtime()
         for name in ['msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']:
-            shutil.copy2(crt / name, assets / name)
+            shutil.copy2(crt / name, staging / name)
         shutil.copy2(Path(metadata['target_directory']) / 'release/openroomctl.exe', staging)
         for dll in [native['library'], *native['runtime']]:
             shutil.copy2(dll, staging / Path(dll).name)
@@ -60,7 +61,8 @@ def main():
         for name in ['source.json', 'float-preview.patch', 'metadata-time.patch', 'lens-candidates.patch',
                      'preview-region.patch', 'lens-map.patch', 'lens-batch.patch', 'denoise-region.patch',
                      'decoded-thumbnail.patch', 'mosaic-prepare.patch', 'amaze-tiles.patch',
-                     'lens-rgb.patch', 'portrait-preview.patch', 'COPYING.GPL-3.0']:
+                     'lens-rgb.patch', 'portrait-preview.patch', 'nikon-he.patch', 'linear-preview.patch',
+                     'fit-preview.patch', 'COPYING.GPL-3.0']:
             shutil.copy2(root / 'native/rtengine' / name, notices / name)
         prefix = Path(os.environ['OPENROOM_MSYS2_PREFIX'])
         shutil.copytree(prefix / 'share/licenses', notices / 'msys2')

@@ -156,7 +156,7 @@ function Preferences({ changeLanguage, saveCatalogCopy, prepareUpdate, canAutoUp
               }}>{t('カタログのコピーを保存')}</button>}
           </section>
           <div id="settings-updates" hidden={page !== 'updates'}>
-            <UpdateSettings prepareUpdate={prepareUpdate} setUpdating={setUpdating} beginAutoUpdate={() => {
+            <UpdateSettings prepareUpdate={prepareUpdate} setUpdating={setUpdating} warn={error} beginAutoUpdate={() => {
               if (!canAutoUpdate() || document.querySelector('dialog[open]:not(#preferences-dialog)')) return false;
               setPage('updates');
               if (!dialog.current?.open) dialog.current?.showModal();

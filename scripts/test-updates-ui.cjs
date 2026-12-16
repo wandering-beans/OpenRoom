@@ -89,6 +89,11 @@ module.exports = async function testUpdates(page, url) {
     const mode = new URL(location.href).searchParams.get('auto');
     if (mode === 'network') window.failUpdateCheck = true;
     if (mode === 'held') { window.holdUpdateCheck = true; window.holdUpdate = true; }
+    if (mode === 'interrupted') {
+      Object.defineProperty(navigator, 'platform', {value:'Win32'});
+      window.holdUpdateCheck = true;
+      window.availableUpdate = {version:'0.7.35', notes:'Windows update', retry_required:true};
+    }
     if (mode === 'signature') window.failUpdateInstall = true;
   });
   const newStartup = async mode => {
@@ -98,6 +103,23 @@ module.exports = async function testUpdates(page, url) {
   await newStartup('?auto=network'); await ready(); await status('Injected network failure');
   assert.equal(await page.locator('#preferences-dialog').isVisible(), false, 'offline startup does not interrupt the library');
   assert.equal(await count('install_app_update'), 0);
+
+  await newStartup('?auto=interrupted'); await ready();
+  await page.waitForFunction(() => window.releaseUpdateCheck);
+  await page.evaluate(() => window.releaseUpdateCheck());
+  await status('再試行できます');
+  assert.match(await page.locator('#error').innerText(), /0\.7\.35/);
+  assert.equal(await page.locator('#preferences-dialog').isVisible(), false);
+  assert.equal(await page.locator('#app-shell').evaluate(el => el.inert), false);
+  assert.equal(await page.locator('#auto-update-waiting').count(), 0);
+  assert.equal(await count('install_app_update'), 0, 'an interrupted upgrade must not close the app again');
+  await preferences();
+  assert.equal(await page.locator('#auto-update').isChecked(), true);
+  assert.match(await page.locator('#settings-updates').innerText(), /更新が終わると自動で起動します/);
+  await page.click('#install-update');
+  await page.waitForFunction(() => calls.some(c => c.command === 'restart_catalog'));
+  assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'install_app_update').map(c => c.args)),
+    [{expectedVersion:'0.7.35'}], 'manual retry still uses the checked version');
 
   await page.evaluate(() => localStorage.setItem('test-startup-update',JSON.stringify({version:'0.8.0',notes:'Startup update'})));
   await newStartup('?auto=held'); await ready();

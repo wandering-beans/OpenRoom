@@ -70,33 +70,56 @@ jobs:
           set -euo pipefail
           for dll in .tools/windows-bundle/*.dll; do
             name=$(basename "$dll")
-            [[ "$name" == openroom_rtengine.dll ]] && continue
+            case "$name" in
+              openroom_rtengine.dll|msvcp140.dll|msvcp140_1.dll|vcruntime140.dll|vcruntime140_1.dll) continue ;;
+            esac
             cmp "$dll" "/ucrt64/bin/$name"
             pacman -Qoq "/ucrt64/bin/$name"
           done | sort -u | xargs -r pacman -Q > dist/MSYS2-RUNTIME.txt
           test -s dist/MSYS2-RUNTIME.txt
           git rev-parse HEAD > dist/SOURCE-COMMIT.txt
-      - name: Install and launch the packaged application
+      - name: Verify in-place update and automatic restart of the installed application
         run: |
           $installer = @(Get-ChildItem 'dist/*-windows-x64-setup.exe')
           if ($installer.Count -ne 1) { throw 'Expected one NSIS installer' }
-          $dir = Join-Path $env:RUNNER_TEMP 'OpenRoomSmoke'
+          $dir = Join-Path $env:RUNNER_TEMP 'OpenRoom Smoke'
           $setup = Start-Process $installer[0].FullName -ArgumentList '/S', "/D=$dir" -PassThru -Wait
           if ($setup.ExitCode -ne 0) { throw "NSIS exited with $($setup.ExitCode)" }
           $exe = Join-Path $dir 'openroom-desktop.exe'
-          if (-not (Test-Path (Join-Path $dir 'openroom-install-target'))) { throw 'Missing installer marker' }
+          $marker = Join-Path $dir 'openroom-install-target'
+          $expected = (Get-Content desktop/tauri.conf.json -Raw | ConvertFrom-Json).identifier + '/windows-x86_64/nsis'
+          if ((Get-Content $marker -Raw).Trim() -ne $expected) { throw 'Wrong installer marker' }
+          # Updates have no /D argument. They must find the original non-default directory.
+          if ((Get-Item 'HKCU:\Software\advanced-explorer\OpenRoom').GetValue('') -ne $dir) { throw 'Lost legacy NSIS install path' }
+          Set-Content $marker 'local.advanced-explorer.desktop/windows-x86_64/nsis'
+          $env:AE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'openroom-smoke-catalog'
+          New-Item -Type Directory -Force $env:AE_DATA_DIR | Out-Null
+          Set-Content (Join-Path $env:AE_DATA_DIR 'auto-update.json') 'false' -Encoding ascii
+          $update = Start-Process $installer[0].FullName -ArgumentList '/P', '/UPDATE', '/R', '/ARGS' -PassThru
+          if (-not $update.WaitForExit(120000) -or $update.ExitCode -ne 0) { throw 'NSIS update failed' }
+          if ((Get-Content $marker -Raw).Trim() -ne $expected) { throw 'NSIS did not update the original directory' }
+          # The installer must start the GUI. Starting it ourselves would hide restart failures.
+          $deadline = (Get-Date).AddSeconds(30)
+          do {
+            Start-Sleep -Milliseconds 500
+            $app = Get-Process -Name openroom-desktop -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -eq $exe -and $_.MainWindowHandle -ne [IntPtr]::Zero } |
+              Select-Object -First 1
+          } until ($app -or (Get-Date) -gt $deadline)
+          if (-not $app) { throw 'NSIS did not reopen the installed app window' }
+          try {
+            if ($app.WaitForExit(10000)) { throw "Restarted app exited early: $($app.ExitCode)" }
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -InputObject $app }
+          }
+          # A development machine's system-wide VC runtime can mask an incomplete installer.
+          foreach ($dll in 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+            if (-not (Test-Path (Join-Path $dir $dll) -PathType Leaf)) { throw "Missing $dll beside the executable" }
+          }
           & (Join-Path $dir 'openroomctl.exe') --version
           if ($LASTEXITCODE -ne 0) { throw 'Packaged CLI failed to start' }
           python scripts/test-ai-denoise-worker.py "$exe"
           if ($LASTEXITCODE -ne 0) { throw 'Packaged AI denoise failed' }
-          $env:AE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'openroom-smoke-catalog'
-          $app = Start-Process $exe -PassThru
-          try {
-            Start-Sleep 10
-            if ($app.HasExited) { throw 'Installed application exited early' }
-          } finally {
-            if (-not $app.HasExited) { Stop-Process $app.Id }
-          }
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
         with:
