@@ -119,7 +119,7 @@ module.exports = async function testUpdates(page, url) {
   await page.click('#install-update');
   await page.waitForFunction(() => calls.some(c => c.command === 'restart_catalog'));
   assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'install_app_update').map(c => c.args)),
-    [{expectedVersion:'0.7.35'}], 'manual retry still uses the checked version');
+    [{expectedVersion:'0.7.35', automatic:false}], 'manual retry still uses the checked version');
 
   await page.evaluate(() => localStorage.setItem('test-startup-update',JSON.stringify({version:'0.8.0',notes:'Startup update'})));
   await newStartup('?auto=held'); await ready();
@@ -132,6 +132,16 @@ module.exports = async function testUpdates(page, url) {
   assert.equal(await page.locator('#auto-update-waiting').count(), 0);
   await page.check('#auto-update');
   await page.waitForFunction(() => localStorage.getItem('test-auto-update') === 'true');
+
+  await newStartup('?auto=held'); await ready();
+  await page.waitForFunction(() => window.releaseUpdateCheck);
+  await preferences(); await page.uncheck('#auto-update');
+  await page.waitForFunction(() => localStorage.getItem('test-auto-update') === 'false');
+  await page.check('#auto-update');
+  await page.waitForFunction(() => localStorage.getItem('test-auto-update') === 'true');
+  await page.evaluate(() => window.releaseUpdateCheck()); await status('0.8.0');
+  assert.equal(await count('install_app_update'), 0, 're-enabling must not resume a cancelled startup check');
+  assert.equal(await page.locator('#auto-update-waiting').count(), 0);
 
   await newStartup('?auto=held'); await ready();
   await page.waitForFunction(() => window.releaseUpdateCheck);
@@ -160,6 +170,8 @@ module.exports = async function testUpdates(page, url) {
   await page.evaluate(() => window.releaseUpdate());
   await page.waitForFunction(() => calls.some(c => c.command === 'restart_catalog'));
   assert.equal(await count('install_app_update'), 1);
+  assert.deepEqual(await page.evaluate(() => calls.find(c => c.command === 'install_app_update').args),
+    {expectedVersion:'0.8.0', automatic:true}, 'startup installs must use the automatic retry guard');
   await page.reload(); await ready();
   await page.waitForFunction(() => calls.some(c => c.command === 'take_startup_update_check'));
   assert.equal(await count('check_app_update'), 0, 'UI reload in the same process must not repeat startup updating');

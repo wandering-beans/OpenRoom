@@ -200,7 +200,10 @@ pub async fn restart_catalog(
     guard: State<'_, CloseGuard>,
     selection: State<'_, CatalogSelection>,
 ) -> Reply<()> {
-    crate::mcp::stop_for_exit(&app).await?;
+    crate::mcp::with_server_stopped(&app, async { restart(&app, &guard, &selection) }).await
+}
+
+fn restart(app: &tauri::AppHandle, guard: &CloseGuard, selection: &CatalogSelection) -> Reply<()> {
     #[cfg(target_os = "macos")]
     {
         let executable = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -220,6 +223,21 @@ pub async fn restart_catalog(
             if !status.success() {
                 return Err("アプリを再起動できませんでした。".into());
             }
+            guard.0.store(false, Ordering::SeqCst);
+            app.exit(0);
+            return Ok(());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Tauri's restart exits even when spawning the new AppImage fails. Keep
+        // the current window open so the user can retry without reinstalling.
+        let env = tauri::Env::default();
+        if let Some(image) = env.appimage {
+            std::process::Command::new(image)
+                .args(env.args_os.iter().skip(1))
+                .spawn()
+                .map_err(|error| error.to_string())?;
             guard.0.store(false, Ordering::SeqCst);
             app.exit(0);
             return Ok(());

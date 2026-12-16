@@ -48,6 +48,10 @@ pub struct DenoiseState {
 }
 
 impl DenoiseState {
+    pub(crate) fn is_busy(&self) -> bool {
+        self.worker.try_lock().is_err()
+    }
+
     pub(crate) fn separate_trial(&self) -> Self {
         Self { worker: self.worker.clone(), trial: Default::default() }
     }
@@ -70,6 +74,18 @@ impl DenoiseState {
     }
     pub fn shutdown(&self) {
         self.trial.lock().unwrap().take();
+    }
+}
+
+#[test]
+fn update_guard_sees_denoise_work_from_either_interface() {
+    let desktop = DenoiseState::default();
+    let mcp = desktop.separate_trial();
+    for source in [&desktop, &mcp] {
+        let work = source.worker.lock().unwrap();
+        assert!(desktop.is_busy());
+        drop(work);
+        assert!(!desktop.is_busy());
     }
 }
 

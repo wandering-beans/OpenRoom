@@ -20,19 +20,42 @@ fn macos_versions_compare_numerically_and_reject_invalid_metadata() {
 }
 
 #[test]
-fn windows_retries_only_the_interrupted_upgrade_manually() {
+fn interrupted_update_requires_manual_retry_only_for_the_same_version_pair() {
     let profile = tempfile::tempdir().unwrap();
     let data = profile.path();
-    assert!(!windows_retry_required(data, "0.7.19", "0.7.35"));
-    record_windows_attempt(data, "0.7.19", "0.7.35").unwrap();
-    assert!(windows_retry_required(data, "0.7.19", "0.7.35"));
-    assert!(!windows_retry_required(data, "0.7.19", "0.7.36"));
-    assert!(!windows_retry_required(data, "0.7.28", "0.7.35"));
-    assert!(!windows_retry_required(data, "0.7.35", "0.7.36"));
-    record_windows_attempt(data, "0.7.35", "0.7.36").unwrap();
-    assert!(windows_retry_required(data, "0.7.35", "0.7.36"));
+    assert!(!retry_required(data, "0.7.19", "0.7.35"));
+    let download = begin_attempt(data, "0.7.19", "0.7.35", true).unwrap();
+    // A concurrent process launch may briefly retain a duplicate descriptor.
+    #[cfg(unix)]
+    let _inherited = download.0.try_clone().unwrap();
+    assert!(begin_attempt(data, "0.7.19", "0.7.35", false).is_err());
+    assert!(begin_attempt(data, "0.7.19", "0.7.36", true).is_err());
+    drop(download);
+    assert!(retry_required(data, "0.7.19", "0.7.35"));
+    assert!(begin_attempt(data, "0.7.19", "0.7.35", true).is_err());
+    begin_attempt(data, "0.7.19", "0.7.35", false).unwrap();
+    assert!(!retry_required(data, "0.7.19", "0.7.36"));
+    assert!(!retry_required(data, "0.7.28", "0.7.35"));
+    begin_attempt(data, "0.7.35", "0.7.36", true).unwrap();
+    assert!(retry_required(data, "0.7.35", "0.7.36"));
     assert!(!data.join("auto-update.json").exists());
-    assert!(record_windows_attempt(&data.join(WINDOWS_ATTEMPT), "0.7.35", "0.7.36").is_err());
+    assert!(begin_attempt(&data.join(ATTEMPT), "0.7.35", "0.7.36", false).is_err());
+}
+
+#[test]
+fn corrupt_marker_or_late_opt_out_never_starts_an_automatic_download() {
+    let profile = tempfile::tempdir().unwrap();
+    let data = profile.path();
+    std::fs::write(data.join(ATTEMPT), b"[").unwrap();
+    assert!(retry_required(data, "1", "2"));
+    assert!(begin_attempt(data, "1", "2", true).is_err());
+    begin_attempt(data, "1", "2", false).unwrap();
+    assert!(!retry_required(data, "1", "3"));
+    crate::preferences::save(data, "auto-update.json", &false).unwrap();
+    assert!(begin_attempt(data, "1", "3", true).is_err());
+    assert!(retry_required(data, "1", "2"), "skipping must not overwrite an earlier failure");
+    begin_attempt(data, "1", "3", false).unwrap();
+    assert!(!crate::preferences::read_auto_update(data).unwrap());
 }
 
 #[test]
@@ -83,12 +106,23 @@ fn loopback_updater_config(config: &serde_json::Value) -> serde_json::Value {
 }
 
 #[cfg(target_os = "macos")]
+fn write_app_info(executable: &Path, identifier: &str) {
+    let contents = executable.ancestors().nth(2).unwrap();
+    std::fs::create_dir_all(contents).unwrap();
+    plist::to_file_xml(contents.join("Info.plist"), &json!({
+        "CFBundleIdentifier": identifier, "CFBundleExecutable": "OpenRoom"
+    })).unwrap();
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
-async fn signed_updates_reject_tampering_and_replace_only_the_temporary_app() {
+async fn signed_updates_reject_tampering_and_incomplete_bundles_without_removing_the_app() {
     let temp = tempfile::tempdir().unwrap();
     let executable = temp.path().join("OpenRoom.app/Contents/MacOS/OpenRoom");
     std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
     std::fs::write(&executable, b"original app").unwrap();
+    write_app_info(&executable, crate::profile::APP_ID);
+    assert!(installed_application(&executable, "darwin-aarch64"));
     let catalog = temp.path().join("catalog.openroom");
     std::fs::write(&catalog, b"preserved catalog").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -196,11 +230,11 @@ async fn signed_updates_reject_tampering_and_replace_only_the_temporary_app() {
         .unwrap();
     assert_eq!(progress, bytes.len());
     validate_verified_package(&update, "darwin-aarch64", &bytes).unwrap();
-    update.install(bytes).unwrap();
-    assert_eq!(
-        std::fs::read(&executable).unwrap(),
-        b"verified update fixture"
-    );
+    // This signed fixture lacks a valid Info.plist and executable signature.
+    for incomplete in [&bytes[..bytes.len()/2], &bytes] {
+        assert!(macos::install(&executable, incomplete, &update.version).is_err());
+        assert_eq!(std::fs::read(&executable).unwrap(), b"original app");
+    }
     assert_eq!(std::fs::read(&catalog).unwrap(), b"preserved catalog");
     *manifest.lock().unwrap() = json!({"version":"invalid"});
     assert!(
@@ -215,15 +249,12 @@ async fn signed_updates_reject_tampering_and_replace_only_the_temporary_app() {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[tokio::test]
-#[ignore = "requires OPENROOM_UPDATE_PACKAGE pointing to a locally packaged release"]
-async fn packaged_release_verifies_and_installs_with_the_production_public_key() {
+async fn verified_asset(target: &str, executable: &Path) -> (String, Vec<u8>) {
     let package = std::path::PathBuf::from(
         std::env::var_os("OPENROOM_UPDATE_PACKAGE").expect("package directory"),
     );
-    let target = update_target().unwrap();
-    let feed = if cfg!(target_os = "linux") { "linux-x86_64.json" } else { "macos-aarch64.json" };
+    let feed = if target == "darwin-aarch64" { "macos-aarch64" } else { target };
+    let feed = format!("{feed}.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(package.join(feed)).unwrap()).unwrap();
     let version = manifest["version"].as_str().unwrap().to_owned();
@@ -232,9 +263,8 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let release_url = manifest["platforms"][target]["url"].as_str().unwrap().to_owned();
     manifest["platforms"][target]["url"] = json!(format!("{base}/artifact"));
-    #[cfg(target_os = "linux")]
-    let expected_bytes = Arc::clone(&archive);
     let routes = axum::Router::new()
         .route(
             "/manifest",
@@ -253,15 +283,17 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
     let server = tokio::spawn(async move {
         axum::serve(listener, routes).await.unwrap();
     });
-    let config: serde_json::Value =
+    let mut config: serde_json::Value =
         serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
-    #[cfg(target_os = "linux")]
-    let config = {
-        let mut config = config;
-        let linux: serde_json::Value = serde_json::from_str(include_str!("../../tauri.linux.conf.json")).unwrap();
-        config["plugins"]["updater"]["pubkey"] = linux["plugins"]["updater"]["pubkey"].clone();
-        config
+    let platform = match target {
+        "windows-x86_64" => Some(include_str!("../../tauri.windows.conf.json")),
+        "linux-x86_64" => Some(include_str!("../../tauri.linux.conf.json")),
+        _ => None,
     };
+    if let Some(platform) = platform {
+        let platform: serde_json::Value = serde_json::from_str(platform).unwrap();
+        config["plugins"]["updater"]["pubkey"] = platform["plugins"]["updater"]["pubkey"].clone();
+    }
     let mut context = tauri::test::mock_context(tauri::test::noop_assets());
     context.package_info_mut().version = "0.0.0".parse().unwrap();
     context
@@ -273,6 +305,39 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .build(context)
         .unwrap();
+    let updater = app
+        .updater_builder()
+        .target(target)
+        .executable_path(executable)
+        .endpoints(vec![format!("{base}/manifest").parse().unwrap()])
+        .unwrap()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let mut update = updater.check().await.unwrap().unwrap();
+    assert_eq!(update.version, version);
+    let bytes = update.download(|_, _| {}, || {}).await.unwrap();
+    validate_verified_package(&update, target, &bytes).unwrap();
+    update.download_url = release_url.parse().unwrap();
+    update.raw_json["platforms"][target]["url"] = json!(release_url);
+    validate_target_release(&update, target).unwrap();
+    server.abort();
+    let _ = server.await;
+    (version, bytes)
+}
+
+#[tokio::test]
+#[ignore = "requires OPENROOM_UPDATE_PACKAGE with the signed Windows installer and manifest"]
+async fn packaged_windows_installer_verifies_without_executing_it() {
+    let temp = tempfile::tempdir().unwrap();
+    verified_asset("windows-x86_64", &temp.path().join("OpenRoom.exe")).await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+#[ignore = "requires OPENROOM_UPDATE_PACKAGE pointing to a locally packaged release"]
+async fn packaged_release_verifies_and_installs_with_the_production_public_key() {
     let temp = tempfile::tempdir().unwrap();
     #[cfg(target_os = "macos")]
     let bundle = temp.path().join("OpenRoom.app");
@@ -289,6 +354,8 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
     if !executable.exists() {
         std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
         std::fs::write(&executable, b"old application").unwrap();
+        #[cfg(target_os = "macos")]
+        write_app_info(&executable, crate::profile::PREVIOUS_ID);
     }
     #[cfg(target_os = "linux")]
     {
@@ -307,25 +374,17 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
     std::fs::write(&preview, b"cached preview").unwrap();
     let original = temp.path().join("original.nef");
     std::fs::write(&original, b"original photo").unwrap();
-    let updater = app
-        .updater_builder()
-        .target(target)
-        .executable_path(&executable)
-        .endpoints(vec![format!("{base}/manifest").parse().unwrap()])
-        .unwrap()
-        .no_proxy()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .unwrap();
-    let update = updater.check().await.unwrap().unwrap();
-    assert_eq!(update.version, version);
-    let bytes = update.download(|_, _| {}, || {}).await.unwrap();
-    validate_verified_package(&update, target, &bytes).unwrap();
-    update.install(bytes).unwrap();
+    let (version, bytes) = verified_asset(update_target().unwrap(), &executable).await;
+    #[cfg(target_os = "linux")]
+    assert!(!version.is_empty());
+    #[cfg(target_os = "macos")]
+    macos::install(&executable, &bytes, &version).unwrap();
+    #[cfg(target_os = "linux")]
+    appimage::install(&executable, &bytes).unwrap();
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(std::fs::read(&executable).unwrap().as_slice(), expected_bytes.as_slice());
+        assert_eq!(std::fs::read(&executable).unwrap().as_slice(), bytes.as_slice());
         assert_eq!(std::fs::metadata(&executable).unwrap().permissions().mode() & 0o777, 0o755);
     }
     #[cfg(target_os = "macos")]
@@ -352,8 +411,6 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
     assert_eq!(std::fs::read(catalog).unwrap(), b"keep this catalog");
     assert_eq!(std::fs::read(preview).unwrap(), b"cached preview");
     assert_eq!(std::fs::read(original).unwrap(), b"original photo");
-    server.abort();
-    let _ = server.await;
 }
 
 #[test]
@@ -377,7 +434,18 @@ fn installed_update_guard_rejects_development_folders_and_other_platforms() {
     assert!(installed_application(&executable, "windows-x86_64"));
     assert!(!installed_application(&executable, "darwin-aarch64"));
     let mac = temp.path().join("OpenRoom.app/Contents/MacOS/OpenRoom");
-    assert!(installed_application(&mac, "darwin-aarch64"));
+    assert!(!installed_application(&mac, "darwin-aarch64"));
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::create_dir_all(mac.parent().unwrap()).unwrap();
+        std::fs::write(&mac, b"test executable").unwrap();
+        write_app_info(&mac, "local.openroom.desktop.fast");
+        assert!(!installed_application(&mac, "darwin-aarch64"));
+        for id in [crate::profile::PREVIOUS_ID, crate::profile::APP_ID] {
+            write_app_info(&mac, id);
+            assert!(installed_application(&mac, "darwin-aarch64"));
+        }
+    }
     assert!(!installed_application(&mac, "windows-x86_64"));
 }
 

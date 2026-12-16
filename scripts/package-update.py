@@ -103,14 +103,17 @@ def prepare_macos_archive(app, archive, root):
         output.add(app, arcname='OpenRoom.app', filter=anonymous_metadata)
 
 
-def package_installer(installer, args, root, config):
-    version = config['version']
-    linux = installer.suffix.lower() == '.appimage'
-    platform = 'linux' if linux else 'windows'
-    target = f'{platform}-x86_64'
+def verify_installer(installer, version, linux):
     expected = f'OpenRoom-{version}-linux-x86_64.AppImage' if linux else f'OpenRoom-{version}-windows-x64-setup.exe'
     with installer.open('rb') as file:
         header = file.read(64)
+        if not linux:
+            # NSIS can use a 32-bit launcher for a 64-bit desktop application.
+            file.seek(int.from_bytes(header[0x3c:0x40], 'little'))
+            pe = file.read(6)
+            if (installer.name != expected or len(header) != 64 or not header.startswith(b'MZ')
+                    or pe not in (b'PE\0\0\x4c\x01', b'PE\0\0\x64\x86')):
+                raise ValueError('Expected the versioned Windows x64 NSIS installer from build-windows.py')
     if linux:
         if (installer.name != expected or len(header) != 64 or not header.startswith(b'\x7fELF\x02\x01\x01')
                 or header[8:11] != b'AI\x02' or header[18:20] != b'\x3e\x00'):
@@ -118,10 +121,24 @@ def package_installer(installer, args, root, config):
         entries = (installer.parent / 'SHA256SUMS.txt').read_text().splitlines()
         matches = [parts[0] for line in entries if len(parts := line.split(maxsplit=1)) == 2
                    and parts[1].removeprefix('*') == installer.name]
-        if matches != [checksum_line(installer).split()[0]]:
+        checksum = checksum_line(installer)
+        if matches != [checksum.split()[0]]:
             raise ValueError('Prepared AppImage checksum mismatch')
-    elif installer.name != expected or not header.startswith(b'MZ'):
-        raise ValueError('Expected the versioned Windows x64 NSIS installer from build-windows.py')
+    else:
+        sidecar = Path(str(installer) + '.sha256')
+        checksum = checksum_line(installer)
+        if not sidecar.is_file() or sidecar.read_text(encoding='utf-8').strip() != checksum.strip():
+            raise ValueError('Prepared Windows installer checksum mismatch or missing .sha256 file')
+    return checksum
+
+
+def package_installer(installer, args, root, config):
+    version = config['version']
+    linux = installer.suffix.lower() == '.appimage'
+    platform = 'linux' if linux else 'windows'
+    target = f'{platform}-x86_64'
+    checksum = verify_installer(installer, version, linux)
+    expected = installer.name
     key = Path(os.environ['TAURI_SIGNING_PRIVATE_KEY_PATH']).resolve(strict=True)
     platform_config = json.loads((root / f'desktop/tauri.{platform}.conf.json').read_text(encoding='utf-8'))
     public_key = platform_config['plugins']['updater']['pubkey']
@@ -135,6 +152,8 @@ def package_installer(installer, args, root, config):
         staging.mkdir()
         artifact = staging / expected
         shutil.copy2(installer, artifact)
+        if checksum_line(artifact) != checksum:
+            raise ValueError('Installer checksum changed during staging')
         subprocess.run(['node', str(root / 'desktop/node_modules/@tauri-apps/cli/tauri.js'),
                         'signer', 'sign', '--app-version', version, str(artifact)],
                        check=True, stdout=subprocess.DEVNULL)
@@ -145,7 +164,7 @@ def package_installer(installer, args, root, config):
                         'url': f'https://github.com/wandering-beans/OpenRoom/releases/download/{tag}/{expected}',
                         'signature': signature}}}
         (staging / f'{target}.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-        (staging / 'SHA256SUMS.txt').write_text(checksum_line(artifact), encoding='utf-8')
+        (staging / 'SHA256SUMS.txt').write_text(checksum, encoding='utf-8')
         staging.rename(args.output)
     print(f'Prepared signed {platform} update {version}: {args.output}')
     print(f'Publish assets before promoting {target}.json.')

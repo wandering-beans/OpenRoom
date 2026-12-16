@@ -106,7 +106,7 @@ pub fn set_language(app: tauri::AppHandle, language: Language) -> Reply<()> {
     }
     Ok(())
 }
-fn read_auto_update(data: &Path) -> anyhow::Result<bool> {
+pub(crate) fn read_auto_update(data: &Path) -> anyhow::Result<bool> {
     match std::fs::read(data.join("auto-update.json")) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),

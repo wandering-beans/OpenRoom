@@ -48,6 +48,38 @@ fn fixture() -> (tempfile::TempDir, Operations, Vec<i64>) {
     };
     (directory, operations, ids)
 }
+#[tokio::test]
+async fn failed_restart_restores_only_a_previously_running_server() {
+    for (running, success, enabled) in [
+        (true, false, true),
+        (true, true, true),
+        (false, false, true),
+        (true, false, false),
+    ] {
+        let (dir, operations, _) = fixture();
+        let state = McpState::new(dir.path().into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        *state.config.lock().unwrap() = Config { enabled: true, port: addr.port() };
+        if running {
+            let task = tauri::async_runtime::spawn(async move { let _ = listener.accept().await; });
+            *state.running.lock().await = Some(Running { operations, task });
+        }
+        let mut resumed = false;
+        let result = stop_for_exit(&state, async {
+            assert!(state.running.lock().await.is_none());
+            state.config.lock().unwrap().enabled = enabled;
+            if success { Ok(()) } else { Err("launch failed".into()) }
+        }, async |config| {
+            assert_eq!(config.port, addr.port());
+            let _rebound = tokio::net::TcpListener::bind(addr).await.unwrap();
+            resumed = true;
+        }).await;
+        assert_eq!(result, if success { Ok(()) } else { Err("launch failed".into()) });
+        assert_eq!(resumed, running && !success && enabled);
+    }
+}
+
 #[test]
 fn develop_patch_advertises_current_and_legacy_film_looks() {
     let tool = schemas::tools().iter().find(|tool| tool.name == "update_develop_settings").unwrap();

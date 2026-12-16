@@ -8,6 +8,10 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(all(unix, any(target_os = "linux", test)))]
+mod appimage;
 #[cfg(any(windows, test))]
 mod windows_cleanup;
 #[cfg(windows)]
@@ -50,26 +54,49 @@ pub fn take_startup_update_check(app: tauri::AppHandle, state: State<'_, UpdateS
 pub struct AvailableUpdate {
     version: String,
     notes: String,
-    #[cfg(windows)]
     retry_required: bool,
 }
 
-// The Windows updater exits as soon as it launches NSIS, before setup reports success.
-#[cfg(any(windows, test))]
-const WINDOWS_ATTEMPT: &str = "windows-update-attempt.json";
+// A successful restart changes the running version. Until then an interrupted
+// download, rejected signature or failed installer must not loop on startup.
+const ATTEMPT: &str = if cfg!(windows) { "windows-update-attempt.json" } else { "update-attempt.json" };
 
-#[cfg(any(windows, test))]
-fn record_windows_attempt(data: &Path, current: &str, target: &str) -> Reply<()> {
-    crate::preferences::save(data, WINDOWS_ATTEMPT, &[current, target])
-        .map_err(|error| error.to_string())
+fn retry_required(data: &Path, current: &str, target: &str) -> bool {
+    match std::fs::read(data.join(ATTEMPT)) {
+        Ok(bytes) => serde_json::from_slice::<[String; 2]>(&bytes)
+            .map_or(true, |attempt| attempt == [current, target]),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
-#[cfg(any(windows, test))]
-fn windows_retry_required(data: &Path, current: &str, target: &str) -> bool {
-    std::fs::read(data.join(WINDOWS_ATTEMPT))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<[String; 2]>(&bytes).ok())
-        .is_some_and(|attempt| attempt == [current, target])
+struct UpdateLock(std::fs::File);
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        // A worker being spawned can briefly hold a duplicate descriptor after close.
+        let _ = self.0.unlock();
+    }
+}
+
+fn begin_attempt(data: &Path, current: &str, target: &str, automatic: bool) -> Reply<UpdateLock> {
+    // Two launches can finish checking before either records its download.
+    std::fs::create_dir_all(data).map_err(|error| error.to_string())?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true).truncate(false).read(true).write(true)
+        .open(data.join("update.lock"))
+        .map_err(|error| error.to_string())?;
+    lock.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => "更新処理が進行中です。".to_owned(),
+        std::fs::TryLockError::Error(error) => error.to_string(),
+    })?;
+    let lock = UpdateLock(lock);
+    if automatic && (retry_required(data, current, target)
+        || !crate::preferences::read_auto_update(data).map_err(|error| error.to_string())?)
+    {
+        return Err("自動更新を見送りました。環境設定から手動で更新できます。".into());
+    }
+    crate::preferences::save(data, ATTEMPT, &[current, target]).map_err(|error| error.to_string())?;
+    Ok(lock)
 }
 
 #[derive(Clone, Serialize)]
@@ -182,10 +209,8 @@ fn installed_application(executable: &Path, target: &str) -> bool {
     match target {
         #[cfg(target_os = "linux")]
         "linux-x86_64" => installed_appimage(executable),
-        "darwin-aarch64" => executable
-            .ancestors()
-            .nth(3)
-            .is_some_and(|path| path.extension().is_some_and(|ext| ext == "app")),
+        #[cfg(target_os = "macos")]
+        "darwin-aarch64" => macos::installed_bundle(executable).is_some(),
         "windows-x86_64" => executable.parent().is_some_and(|directory| {
             executable
                 .file_name()
@@ -202,14 +227,13 @@ fn installed_application(executable: &Path, target: &str) -> bool {
 fn validate_release(update: &Update) -> Reply<()> {
     validate_target_release(update, update_target()?)?;
     #[cfg(target_os = "macos")]
-    validate_macos_version(update)?;
+    require_macos(update.raw_json["minimum_macos"].as_str())?;
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn validate_macos_version(update: &Update) -> Reply<()> {
-    let required = update.raw_json["minimum_macos"]
-        .as_str()
+fn require_macos(minimum: Option<&str>) -> Reply<()> {
+    let required = minimum
         .and_then(system_version)
         .ok_or("更新に必要なmacOSのバージョンを確認できません。")?;
     let output = std::process::Command::new("/usr/bin/sw_vers")
@@ -249,10 +273,17 @@ pub async fn check_app_update(
     let target = update_target()?;
     let mut pending = state.pending.try_lock().map_err(|_| "更新処理が進行中です。")?;
     *pending = None;
-    let update = app
-        .updater_builder()
-        .target(target)
-        .timeout(Duration::from_secs(30))
+    let builder = app.updater_builder().target(target).timeout(Duration::from_secs(30));
+    // An older or moved installation may have a stale NSIS registry entry. Tauri
+    // appends this last, as required by NSIS, including paths containing spaces.
+    #[cfg(windows)]
+    let builder = {
+        let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+        let mut destination = std::ffi::OsString::from("/D=");
+        destination.push(dunce::simplified(executable.parent().ok_or("Missing application directory")?));
+        builder.installer_arg(destination)
+    };
+    let update = builder
         .build()
         .map_err(|error| error.to_string())?
         .check()
@@ -272,8 +303,7 @@ pub async fn check_app_update(
     let info = AvailableUpdate {
         version: update.version.clone(),
         notes: update.body.clone().unwrap_or_default(),
-        #[cfg(windows)]
-        retry_required: windows_retry_required(
+        retry_required: retry_required(
             &crate::preferences::directory(&app).map_err(|error| error.to_string())?,
             &update.current_version,
             &update.version,
@@ -287,6 +317,7 @@ fn ensure_idle(app: &tauri::AppHandle) -> Reply<()> {
     let state = app.state::<AppState>();
     if state.scanning.load(Ordering::SeqCst) || state.library.batch.try_lock().is_err()
         || app.state::<crate::batch_export::ExportState>().is_busy()
+        || app.state::<crate::ai_denoise::DenoiseState>().is_busy()
         || app.state::<crate::mcp::McpState>().has_running_jobs()
     {
         return Err("読み込み・書き出し・AIの処理が終わってから更新してください。".into());
@@ -295,7 +326,12 @@ fn ensure_idle(app: &tauri::AppHandle) -> Reply<()> {
 }
 
 #[tauri::command]
-pub async fn install_app_update(app: tauri::AppHandle, state: State<'_, UpdateState>, expected_version: Option<String>) -> Reply<()> {
+pub async fn install_app_update(
+    app: tauri::AppHandle,
+    state: State<'_, UpdateState>,
+    expected_version: String,
+    automatic: bool,
+) -> Reply<()> {
     // Only a packaged app may replace itself; never replace a development target directory.
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let target = update_target()?;
@@ -305,10 +341,12 @@ pub async fn install_app_update(app: tauri::AppHandle, state: State<'_, UpdateSt
     ensure_idle(&app)?;
     let mut pending = state.pending.try_lock().map_err(|_| "更新処理が進行中です。")?;
     let update = pending.as_ref().ok_or("先に更新を確認してください。")?;
-    if expected_version.as_ref().is_some_and(|version| version != &update.version) {
+    if expected_version != update.version {
         return Err("更新バージョンが変わりました。もう一度更新を確認してください。".into());
     }
     validate_release(update)?;
+    let data = crate::preferences::directory(&app).map_err(|error| error.to_string())?;
+    let _update_lock = begin_attempt(&data, &update.current_version, &update.version, automatic)?;
     let mut downloaded = 0;
     let mut emitted = 0;
     // The plugin verifies both the signature and its signed version before returning bytes.
@@ -326,18 +364,40 @@ pub async fn install_app_update(app: tauri::AppHandle, state: State<'_, UpdateSt
         .await
         .map_err(|error| error.to_string())?;
     validate_verified_package(update, target, &bytes)?;
+    if automatic && !crate::preferences::get_auto_update(app.clone())? {
+        return Err("自動更新を見送りました。環境設定から手動で更新できます。".into());
+    }
     ensure_idle(&app)?;
     #[cfg(windows)]
     {
-        let data = crate::preferences::directory(&app).map_err(|error| error.to_string())?;
-        record_windows_attempt(&data, &update.current_version, &update.version)?;
-        crate::mcp::stop_for_exit(&app).await?;
+        app.state::<crate::develop::DevelopState>().discard_previews().await;
+        ensure_idle(&app)?;
     }
-    let update = update.clone();
-    tauri::async_runtime::spawn_blocking(move || update.install(bytes))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
+    #[cfg(target_os = "macos")]
+    let install = {
+        let version = update.version.clone();
+        move || macos::install(&executable, &bytes, &version)
+    };
+    #[cfg(target_os = "linux")]
+    let install = move || {
+        let image = tauri::Env::default().appimage.ok_or("AppImage not found")?;
+        appimage::install(Path::new(&image), &bytes).map_err(|error| error.to_string())
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let install = {
+        let update = update.clone();
+        move || update.install(bytes).map_err(|error| error.to_string())
+    };
+    #[cfg(all(windows, desktop_rtengine))]
+    let install = move || crate::rtengine_worker::with_workers_stopped(install);
+    let installation = async move {
+        tauri::async_runtime::spawn_blocking(install)
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    #[cfg(windows)]
+    let installation = crate::mcp::with_server_stopped(&app, installation);
+    installation.await?;
     *pending = None;
     Ok(())
 }

@@ -197,9 +197,11 @@ RAW検証用の写真はリポジトリに同梱せず、`reports/raw-heif-sampl
 
 ## 署名付きアプリ更新
 
-環境設定の「起動時に更新を確認」は初期設定でオンです。インストール済みアプリの起動時に一度だけバックグラウンドで確認し、更新があれば署名を検証して自動適用・再起動します。読み込み・書き出しや未保存の編集、開いている別のダイアログがある間は適用を待ちます。確認中に設定をオフにした場合も自動適用を止めます。確認・署名検証に失敗した場合は更新せず、環境設定にエラーを表示します。
+環境設定の「起動時に自動更新」は初期設定でオンです。インストール済みアプリの起動時に一度だけバックグラウンドで確認し、更新があれば署名を検証して自動適用・再起動します。読み込み・書き出しや未保存の編集、開いている別のダイアログがある間は適用を待ちます。確認中に設定をオフにした場合も自動適用を止めます。確認・署名検証に失敗した場合は更新せず、環境設定にエラーを表示します。
 
 設定はアプリのデータフォルダ内の`auto-update.json`へ保存し、カタログを切り替えても維持します。ファイルがない場合はオン、読み取りや形式のエラーがある場合は自動更新を実行しません。開発用アプリでは起動時確認を行わず、言語変更などによる画面の再読み込みでも確認を繰り返しません。設定をオフにしても「更新を確認」からの手動更新は利用できます。
+
+ダウンロードの前に、現在のバージョンと更新先のバージョンをアプリのデータフォルダに記録します。同じ組み合わせが残っている場合は、手動での再試行を案内し、自動更新は行いません。更新先が変われば、自動更新の設定が再び適用されます。複数のアプリが同じデータフォルダを使う場合は、ファイルロックで同時更新を防ぎます。
 
 更新処理はRustの`desktop/src/updates.rs`で行い、画面は`UpdateSettings.tsx`で管理します。配布先はOpenRoomの固定GitHub URLに限定し、TLS、更新用署名、署名に含まれる版番号とファイル名を検証します。OS・CPUごとの対象を明示し、WindowsではPE実行ファイル、macOSではgzipアーカイブであることも確認します。対象の配布がなければエラーを表示し、別のOS用ファイルは選びません。更新ファイルはカタログや写真を含みません。取得・署名検証が失敗した場合はインストールせず、取得したデータは破棄します。
 
@@ -213,13 +215,19 @@ macOSの更新は、次の順で準備します。
 4. `python scripts/package-update.py OpenRoom-VERSION-macos-arm64.app.tar.gz --notes release-notes.txt --output dist/releases/vVERSION-macos-update` を実行する。VERSIONはリリース番号に置き換える。配布元のコミットを使い、アーカイブのハッシュ、アプリの識別子と版番号、署名鍵に対応する公開鍵を照合する。
 5. 同じバージョンのリリースドラフトに更新アーカイブ、`.sig`、`macos-aarch64.json`、チェックサムと対応ソースを添付する。「Platform checks」で `verify_mac_update` を有効にし、`mac_build_run_id` にMacリリースビルドの実行ID、`mac_source_commit` に配布元のコミット番号（40文字）、`mac_update_manifest` に公開用の `macos-aarch64.json` の内容を渡す。Macランナーがこのアーカイブを使って、一時アプリの置き換えを検証する。公開後、生成した更新情報を `updates/macos-aarch64.json` にコピーしてコミットする。`updates/latest.json` は旧鍵のMac版に手動移行を案内するためのファイル。
 
-Windowsでは`build-windows.py`の出力を入力にして、`python scripts/package-update.py dist/OpenRoom-VERSION-windows-x64-setup.exe --notes release-notes.txt --output dist/releases/vVERSION-windows-update`を実行します。版番号はmacOSと共通ですが、署名鍵はOSごとに分けます。Windowsの公開鍵は`desktop/tauri.windows.conf.json`、macOSの公開鍵は`desktop/tauri.conf.json`で管理し、署名時に対象OSの公開鍵と照合します。生成した`.exe`、`.sig`、チェックサムと対応するソースをGitHubの同じバージョンのリリースへ添付してから、`windows-x86_64.json`を`updates/windows-x86_64.json`へコピーします。Windowsの配信でMac用の更新情報は置き換えません。鍵を変更する場合、旧鍵のアプリは新鍵の更新を受け付けません。新しい公開鍵を含むインストーラーを一度手動で導入し、その後は同じ鍵で署名した新しいバージョンへアプリ内から更新できます。公開鍵と署名は公開できますが、秘密鍵とそのパスワードは公開しないでください。
+Windowsでは`build-windows.py`が出力した`.exe`と`.exe.sha256`を同じフォルダに置き、`python scripts/package-update.py dist/OpenRoom-VERSION-windows-x64-setup.exe --notes release-notes.txt --output dist/releases/vVERSION-windows-update`を実行します。版番号はmacOSと共通ですが、署名鍵はOSごとに分けます。Windowsの公開鍵は`desktop/tauri.windows.conf.json`、macOSの公開鍵は`desktop/tauri.conf.json`で管理し、署名時に対象OSの公開鍵と照合します。生成した`.exe`、`.sig`、チェックサムと対応するソースをGitHubの同じバージョンのリリースへ添付してから、`windows-x86_64.json`を`updates/windows-x86_64.json`へコピーします。Windowsの配信でMac用の更新情報は置き換えません。鍵を変更する場合、旧鍵のアプリは新鍵の更新を受け付けません。新しい公開鍵を含むインストーラーを一度手動で導入し、その後は同じ鍵で署名した新しいバージョンへアプリ内から更新できます。公開鍵と署名は公開できますが、秘密鍵とそのパスワードは公開しないでください。
 
-Windowsのアプリ内更新はNSISでインストールしたアプリから実行します。署名と形式の検証後にアプリを終了し、インストーラーが置き換えと再起動を行います。開発用の実行ファイルからは更新できません。
+macOSではインストール先と同じボリュームに新版を展開し、アプリの識別子、版番号、実行ファイル、コード署名、対応OSを確認してから旧版と入れ替えます。UbuntuではAppImageを同じフォルダの一時ファイルに書き込み、実行権限を引き継いでから置き換えます。
+
+Windowsのアプリ内更新はNSISでインストールしたアプリから実行します。署名と形式の検証後にプレビュー用のプロセスを終了し、起動中のアプリと同じフォルダを更新先に指定します。インストーラーが起動するとアプリを終了し、更新後に自動で開きます。開発用の実行ファイルからは更新できません。
+
+Windowsのリリースビルドでは、0.7.19を既定と異なる場所にインストールし、0.7.35でAI用フォルダに入っていたDLLの配置を再現してから更新します。既存のショートカットのリンク先、旧実行ファイルと移動済みのDLLの削除、新版のウインドウの表示を確認します。さらに、レジストリに古いインストール先が残った状態でも同じフォルダを更新できるか検証します。
 
 Tauriの更新用署名と、WindowsのAuthenticode署名、macOSのDeveloper ID署名・公証は別です。WindowsインストーラーにAuthenticode署名は付けていません。現在のmacOSアプリはアドホック署名で、Developer ID署名・公証は行っていません。最初のインストール時のmacOSの確認は、更新用署名では省略されません。
 
-更新機能に限定したテストは、フロントのビルド後に`node scripts/test-desktop-ui.cjs --updates`、Rustは`cargo test --manifest-path desktop/Cargo.toml updates::tests --locked`で実行できます。後者は一時的なローカルサーバーと使い捨ての署名鍵で、OSの選択・改ざん拒否・版番号とファイル名の照合を確認します。一時アプリの置き換えテストはmacOSで実行します。Windows用の署名作成と配布先の分離は`python scripts/test-package-update.py`で検証できます。
+更新画面のテストはフロントのビルド後に`node scripts/test-desktop-ui.cjs --updates`で実行します。Rust側は`cargo test --manifest-path desktop/Cargo.toml --locked updates::`で、同時更新の防止、失敗後の再試行、OSの選択、改ざんの拒否、版番号とファイル名の照合を確認します。署名の作成と配布先の分離は`python scripts/test-package-update.py`で検証できます。
+
+実際の配布ファイルで検証するときは、署名済みのファイルと対応する更新情報のJSONを同じフォルダに置き、`OPENROOM_UPDATE_PACKAGE`にそのパスを指定します。macOSとUbuntuでは`cargo test -p openroom-desktop --locked packaged_release_verifies_and_installs_with_the_production_public_key -- --ignored`で一時フォルダ内のアプリを置き換えます。macOSで`OPENROOM_PREVIOUS_MACOS_APP`に旧版のアプリを指定すると、そのコピーを更新します。Windows用のファイルは`cargo test -p openroom-desktop --locked packaged_windows_installer_verifies_without_executing_it -- --ignored`でインストーラーを実行せずに検証できます。
 
 配布ファイル自体を検証する場合は、`OPENROOM_UPDATE_PACKAGE`にパッケージ作成先を指定し、`cargo test --manifest-path desktop/Cargo.toml updates::tests::packaged_release --locked -- --ignored`を実行します。本番公開鍵で署名を確認して一時フォルダへインストールし、アプリのmacOS署名・バージョン・カタログ保持を確認します。
 

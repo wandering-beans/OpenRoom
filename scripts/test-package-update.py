@@ -58,11 +58,24 @@ class WindowsUpdates(unittest.TestCase):
             version = config['version']
             installer = work / f'OpenRoom-{version}-windows-x64-setup.exe'
             # Synthetic non-executable data: the test signs it but never installs or runs it.
-            installer.write_bytes(b'MZ' + bytes(126))
+            launcher = bytearray(128)
+            launcher[:2] = b'MZ'
+            launcher[0x3c:0x40] = (64).to_bytes(4, 'little')
+            launcher[64:70] = b'PE\0\0\x4c\x01'
+            installer.write_bytes(launcher)
+            checksum = Path(str(installer) + '.sha256')
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                package.verify_installer(installer, version, False)
+            checksum.write_text(package.checksum_line(installer), encoding='utf-8')
             notes = work / 'notes.txt'
             notes.write_text('Windows update fixture', encoding='utf-8')
             args = SimpleNamespace(notes=notes, output=work / 'release')
             with patch.dict(os.environ, env, clear=True), patch.object(package.subprocess, 'run', side_effect=sign):
+                with patch.object(package.shutil, 'copy2', side_effect=lambda src, dst: dst.write_bytes(src.read_bytes()[:-1])):
+                    with self.assertRaisesRegex(ValueError, 'checksum changed'):
+                        package.package_installer(installer, args, fixture, config)
+                    package.subprocess.run.assert_not_called()
+                    self.assertFalse(args.output.exists())
                 package.package_installer(installer, args, fixture, config)
                 result = json.loads((args.output / 'windows-x86_64.json').read_text())
                 self.assertEqual(list(result['platforms']), ['windows-x86_64'])
@@ -81,6 +94,12 @@ class WindowsUpdates(unittest.TestCase):
                     package.package_installer(installer, args, fixture, config)
                 self.assertFalse(args.output.exists())
                 installer.write_bytes(b'MZ' + bytes(126))
+                with self.assertRaisesRegex(ValueError, 'Expected.*Windows'):
+                    package.package_installer(installer, args, fixture, config)
+                installer.write_bytes(launcher + b'incomplete download')
+                with self.assertRaisesRegex(ValueError, 'checksum'):
+                    package.package_installer(installer, args, fixture, config)
+                installer.write_bytes(launcher)
                 windows['plugins']['updater']['pubkey'] = config['plugins']['updater']['pubkey']
                 windows_config.write_text(json.dumps(windows), encoding='utf-8')
                 with self.assertRaisesRegex(ValueError, 'Signing key does not match'):

@@ -89,9 +89,15 @@ module.exports = async function testInteractivePreview(page) {
   await page.waitForFunction(() => document.getElementById('develop-status').textContent === '現像プレビューを生成できません');
   assert.equal(await page.evaluate(() => window.previewFailures.length), 1, 'repeated cancellation must stop after one retry');
   assert.equal(await page.isVisible('#error'), false);
+  const fitted = await page.locator('#full-image').boundingBox();
   await settle('0.35');
   await page.getByRole('alert').filter({hasText:'Injected decode failure'}).waitFor();
   await page.click('#error button');
+  // The warning occupied a row. Wait for ResizeObserver to restore Fit before measuring the drag.
+  await page.waitForFunction(({width, height}) => {
+    const image = document.getElementById('full-image').getBoundingClientRect();
+    return Math.abs(image.width - width) < 1 && Math.abs(image.height - height) < 1;
+  }, fitted);
   for (const bound of [1600, 0]) {
     if (bound === 0) await page.click('#zoom-in');
     await page.waitForFunction(bound => document.getElementById('full-image').src.endsWith(`-${bound}`) && document.getElementById('full-image').complete, bound);

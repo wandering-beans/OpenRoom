@@ -41,12 +41,11 @@ fn arm_close_guard(guard: State<'_, CloseGuard>) {
 }
 #[tauri::command]
 async fn close_window(app: tauri::AppHandle, guard: State<'_, CloseGuard>) -> Reply<()> {
-    if app.try_state::<mcp::McpState>().is_some() {
-        mcp::stop_for_exit(&app).await?;
-    }
-    guard.0.store(false, Ordering::SeqCst);
-    app.exit(0);
-    Ok(())
+    mcp::with_server_stopped(&app, async {
+        guard.0.store(false, Ordering::SeqCst);
+        app.exit(0);
+        Ok(())
+    }).await
 }
 
 #[derive(Clone)]

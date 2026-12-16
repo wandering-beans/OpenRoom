@@ -483,13 +483,29 @@ pub fn mcp_complete(
         .map_err(|error| error.to_string())
 }
 
-/// Normal close/restart waits for cancellation before terminating decoder workers.
-pub async fn stop_for_exit(app: &tauri::AppHandle) -> Reply<()> {
-    let state = app.state::<McpState>();
+/// Release the port for the new process. A failed launch leaves this one in use.
+pub async fn with_server_stopped(
+    app: &tauri::AppHandle,
+    exit: impl Future<Output = Reply<()>>,
+) -> Reply<()> {
+    let Some(state) = app.try_state::<McpState>() else { return exit.await };
+    stop_for_exit(&state, exit, async |config| {
+        // configure records any failure in the MCP status. Preserve the original exit error.
+        let _ = configure(app, &state, config, false).await;
+    }).await
+}
+
+async fn stop_for_exit(
+    state: &McpState,
+    exit: impl Future<Output = Reply<()>>,
+    resume: impl AsyncFnOnce(Config),
+) -> Reply<()> {
     let mut running = state.running.lock().await;
+    let was_running = running.is_some();
     if let Some(server) = running.take() {
         server.operations.stop.cancel();
         server.task.abort();
+        let _ = server.task.await;
         if state
             .jobs
             .list()
@@ -503,11 +519,22 @@ pub async fn stop_for_exit(app: &tauri::AppHandle) -> Reply<()> {
     state.bridge.stop();
     state.status.lock().unwrap().running = false;
     drop(running);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while state.jobs.running() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .map_err(|_| "AIの処理を中止しています。少し待ってから終了してください。".to_string())
+    .map_err(|_| "AIの処理を中止しています。少し待ってから終了してください。".to_string());
+    let result = match stopped {
+        Ok(()) => exit.await,
+        Err(error) => Err(error),
+    };
+    if was_running && result.is_err() {
+        let config = state.config.lock().unwrap().clone();
+        if config.enabled {
+            resume(config).await;
+        }
+    }
+    result
 }

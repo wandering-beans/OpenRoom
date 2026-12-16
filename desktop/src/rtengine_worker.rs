@@ -144,6 +144,21 @@ impl Workers {
 }
 static INTERACTIVE: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None, idle_since: None});
 static FULL: Mutex<Workers> = Mutex::new(Workers {current: None, previous: None, idle_since: None});
+
+// On Windows, the updater exits the parent immediately. Drain the two reusable
+// child-process pools first and keep them closed while NSIS takes over the files.
+#[cfg(any(windows, test))]
+pub(crate) fn with_workers_stopped<T>(install: impl FnOnce() -> crate::Reply<T>) -> crate::Reply<T> {
+    let busy = "プレビューの生成が終わってから更新してください。";
+    let mut full = FULL.try_lock().map_err(|_| busy)?;
+    let mut draft = INTERACTIVE.try_lock().map_err(|_| busy)?;
+    for slot in [&mut *full, &mut *draft] {
+        // Leave the idle timer intact in case setup fails and this app stays open.
+        slot.current = None;
+        slot.previous = None;
+    }
+    install()
+}
 // A new viewport can arrive while the previous whole-photo histogram owns FULL.
 static WAITING_FOR_DISPLAY: AtomicBool = AtomicBool::new(false);
 const OVERVIEW_INTERRUPTED: &str = "rtengine: Overview interrupted";
@@ -983,6 +998,19 @@ pub fn run(import: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_waits_for_active_workers_and_unlocks_both_pools_on_failure() {
+        let active = INTERACTIVE.lock().unwrap();
+        assert!(with_workers_stopped::<()>(|| panic!("installer must not run")).is_err());
+        drop(active);
+        let result: crate::Reply<()> = with_workers_stopped(|| {
+            assert!(INTERACTIVE.try_lock().is_err() && FULL.try_lock().is_err());
+            Err("setup failed".into())
+        });
+        assert_eq!(result.unwrap_err(), "setup failed");
+        with_workers_stopped(|| Ok(())).unwrap();
+    }
 
     // Simulate idle eviction without touching the reaper timers.
     fn clear_workers() {

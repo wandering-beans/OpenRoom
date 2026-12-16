@@ -137,7 +137,7 @@ export async function prepareWorkspaceAction(request: McpRequest, invoke: Invoke
       if (!update || !a.install) return {run:async () => ({update})};
       await ask(t('OpenRoom {0} をインストールして再起動します。', update.version), t('更新して再起動'));
       return {run:async () => { rememberPhoto(); return {version:update.version, installation_requested:true}; },
-        afterReply:async () => { await invoke('install_app_update', {expectedVersion:update.version}); await invoke('restart_catalog'); }};
+        afterReply:async () => { await invoke('install_app_update', {expectedVersion:update.version, automatic:false}); await invoke('restart_catalog'); }};
     }
     case 'preferences_action': {
       if (a.action === 'read') return {run:async () => ({language, version:await invoke('app_version'), automatic_updates:await invoke('get_auto_update'), server:await invoke('mcp_status')})};

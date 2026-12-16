@@ -192,7 +192,7 @@ async function checkMcpWorkspace(page) {
   assert.equal(await count('install_app_update'), installs);
   assert.equal((await decision('request_update', {install:true}, /1\.2\.3/, true)).value.installation_requested, true);
   await page.waitForFunction(n => calls.filter(c => c.command === 'restart_catalog').length === n, restarts + 2);
-  assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'install_app_update').at(-1).args), {expectedVersion:'1.2.3'});
+  assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'install_app_update').at(-1).args), {expectedVersion:'1.2.3', automatic:false});
 }
 
 async function run() {
@@ -709,7 +709,20 @@ async function run() {
     if (process.argv.includes('--terms')) {
       await page.goto(`http://127.0.0.1:${server.address().port}?terms=first&startup=new`);
       await page.locator('#terms-screen').waitFor();
-      assert.equal(await page.locator('.terms-documents pre').first().evaluate(el => getComputedStyle(el).userSelect),'text');
+      // WebKit reports "auto" on the pre even when the parent allows selection.
+      const terms = page.locator('.terms-documents pre').first();
+      const point = await terms.evaluate(el => {
+        const range = document.createRange();
+        const start = el.textContent.indexOf('OpenRoom');
+        range.setStart(el.firstChild, start);
+        range.setEnd(el.firstChild, start + 'OpenRoom'.length);
+        const rect = range.getBoundingClientRect();
+        return {x:rect.x + rect.width / 2, y:rect.y + rect.height / 2};
+      });
+      await page.mouse.dblclick(point.x, point.y);
+      assert.equal(await page.evaluate(() => window.getSelection().toString().trim()), 'OpenRoom');
+      assert.equal(await terms.evaluate(el => el.dispatchEvent(
+        new MouseEvent('contextmenu', {bubbles:true, cancelable:true}))), true);
       assert.equal(await page.locator('#terms-screen').evaluate(el => el.dispatchEvent(
         new MouseEvent('contextmenu',{bubbles:true,cancelable:true}))),false);
       assert.equal(await page.locator('#app-shell').count(), 0);

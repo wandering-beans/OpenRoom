@@ -19,6 +19,7 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate, wa
   const [preferenceStatus, setPreferenceStatus] = useState('');
   const [pendingAuto, setPendingAuto] = useState(false);
   const autoUpdateEnabled = useRef(false);
+  const startupCancelled = useRef(false);
   const busy = useRef(false);
 
   useEffect(() => {
@@ -26,7 +27,7 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate, wa
       const enabled = (event as CustomEvent<boolean>).detail;
       autoUpdateEnabled.current = enabled;
       setAutoUpdate(enabled);
-      if (!enabled) setPendingAuto(false);
+      if (!enabled) { startupCancelled.current = true; setPendingAuto(false); }
     };
     document.addEventListener('auto-update-changed', changed);
     return () => document.removeEventListener('auto-update-changed', changed);
@@ -61,9 +62,9 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate, wa
   useEffect(() => {
     if (!pendingAuto) return;
     const attempt = () => {
-      if (!autoUpdateEnabled.current || busy.current || !beginAutoUpdate()) return;
+      if (startupCancelled.current || !autoUpdateEnabled.current || busy.current || !beginAutoUpdate()) return;
       setPendingAuto(false);
-      void install();
+      void install(true);
     };
     const timer = window.setInterval(attempt, 1000);
     attempt();
@@ -73,7 +74,7 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate, wa
   async function savePreference(enabled: boolean) {
     const previous = autoUpdateEnabled.current;
     autoUpdateEnabled.current = enabled; setAutoUpdate(enabled);
-    if (!enabled) setPendingAuto(false);
+    if (!enabled) { startupCancelled.current = true; setPendingAuto(false); }
     setSavingPreference(true); setPreferenceStatus('');
     try { await command('set_auto_update', { enabled }); }
     catch (failure) {
@@ -97,13 +98,13 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate, wa
         return;
       }
       setStatus(update ? t('バージョン {0} に更新できます。', update.version) : t('最新のバージョンです。'));
-      if (startup && update && autoUpdateEnabled.current) setPendingAuto(true);
+      if (startup && update && autoUpdateEnabled.current && !startupCancelled.current) setPendingAuto(true);
     } catch (failure) { setStatus(t('更新を確認できませんでした：{0}', errorText(failure))); }
     finally { busy.current = false; setChecking(false); }
   }
 
-  async function install() {
-    if (busy.current) return;
+  async function install(automatic: boolean) {
+    if (busy.current || !available) return;
     busy.current = true; setPendingAuto(false);
     const shell = document.getElementById('app-shell');
     const wasInert = shell?.inert ?? false;
@@ -114,7 +115,7 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate, wa
       await prepareUpdate();
       if (!installed) {
         setStatus(t('更新をダウンロードしています…'));
-        await command('install_app_update', {expectedVersion:available?.version});
+        await command('install_app_update', {expectedVersion: available.version, automatic});
         setInstalled(true);
       }
       setStatus(t('更新を適用しました。再起動しています…'));
@@ -139,7 +140,7 @@ export function UpdateSettings({ prepareUpdate, setUpdating, beginAutoUpdate, wa
     {pendingAuto && <p id="auto-update-waiting" role="status">{t('処理や編集が終わると自動更新します。')}</p>}
     <div className="mcp-actions">
       <button id="check-update" disabled={checking || installed} onClick={() => { void check(); }}>{t('更新を確認')}</button>
-      {(available || installed) && <button id="install-update" disabled={checking} onClick={install}>
+      {(available || installed) && <button id="install-update" disabled={checking} onClick={() => { void install(false); }}>
         {installed ? t('再起動') : t('更新して再起動')}
       </button>}
     </div>
