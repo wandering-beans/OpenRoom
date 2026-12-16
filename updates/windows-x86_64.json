@@ -1,10 +1,10 @@
 {
-  "version": "0.7.35",
-  "notes": "親フォルダーと子フォルダーを別々に読み込むと「overlapping roots are not allowed」と表示される問題を修正しました。登録済みの写真は重複して追加されず、編集内容や評価もそのまま残ります。\n\nApple Silicon搭載のMacでは、起動後にAIノイズ除去モデルの更新や削除で不要になったキャッシュを自動で整理します。使用中のキャッシュは残します。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が更新されます。以前の版でも使う場合は、更新前にカタログのコピーを保存してください。",
+  "version": "0.7.36",
+  "notes": "Windowsで、更新後に必要なDLLが見つからず、OpenRoomが起動しない問題を修正しました。旧版と同じ場所にインストールし、スタートメニューのショートカットも更新します。\n\n0.7.36以降は、自動更新が途中で止まっても、次の起動時に同じ更新を繰り返しません。再試行するには「環境設定」で「更新を確認」→「更新して再起動」を選んでください。\n\nライブラリでは、写真を拡大したときに原寸画像を読み込みます。比較画面で左の写真をクリックしてから下の列で別の写真を選ぶと、左の写真が切り替わります。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が変わります。以前のバージョンでも同じカタログを使う場合は、更新前にカタログのコピーを保存してください。",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.35/OpenRoom-0.7.35-windows-x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbWp2WWtSUlVHTmdMZzZOdEpacGdFQlFDdURvTkhRbUFoMkd3KzBVYUJuWHh3ZzZyUXpOYU9BRTdEZGJ3cSsrcVpPSnpqMUJXVG1jQkRnNzlUd0VIakFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzE3NTg4CWZpbGU6T3BlblJvb20tMC43LjM1LXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zNQpJQTArc3dUWHB4WEc2NXU5aVY2YzhiTEwxWW9qSndOOStUWFVsaDFzNDY3czM4a00wU0VvSUhIWDRsNHhzbEFzK1F4d1BDSW82eFU5eWI4M3ZVTTZDdz09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.36/OpenRoom-0.7.36-windows-x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbWxwaUdaWTRaNm1wUXdtOTlJd0RycG16NlFTaC81RnJFNWUxak5kVUVKa1Bqc3VQY1A4eTVma1FMTHFSVytPUGpFTGJ6LzRFc1BGMkRrUnpjVDlSK1FzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NDI1OTEwCWZpbGU6T3BlblJvb20tMC43LjM2LXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zNgpoSC81VURWR0lEdXFuWUhGZUNxWjcybVU2bnFlRDdvOThMK3VkODNhMVllSVF0czZBVkphbW80MmV6b29yOElVUEI5d0dzV250bnlFNlkzVVY2RnRCQT09Cg=="
     }
   }
 }
