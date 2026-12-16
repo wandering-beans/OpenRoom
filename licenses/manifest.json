@@ -2,8 +2,8 @@
   "format": 1,
   "scope": "macOS arm64 desktop Cargo resolution, including build/dev dependencies; production npm packages; exact packaged native libraries. This is a notice inventory, not a complete corresponding-source archive or legal compatibility certification.",
   "inputs": {
-    "Cargo.lock": "e7141934e9613c750a37e692392e2f050a0be43d9be6aa6dbcca43a14e707cf3",
-    "desktop/package-lock.json": "8d92f801cf046a86916a572166d3cbc2ac562355917419736a54d5b1beac8f33",
+    "Cargo.lock": "c7cb4eb2a8380be65bf7b9d7536fa47e78e60ac89f8965281468a60a12e2878c",
+    "desktop/package-lock.json": "52bdc0f884ce900cb2c1a016de14fffff997234c2d39126398fbc1d753fdd628",
     "native/rtengine/source.json": "8af41792cbf40a3099af47cfc625413dcac609320332b063f497ee350b1e0c07"
   },
   "packages": [
