@@ -4,7 +4,7 @@ use crate::{
     camera_profile::{self, HsvTable, Matrix},
     color::{linear, srgb},
 };
-use advanced_explorer_media::develop_input::RawColor;
+use openroom_media::develop_input::RawColor;
 
 const XYZ_TO_WIDE: Matrix = [
     [1.3459433, -0.2556075, -0.0511118],

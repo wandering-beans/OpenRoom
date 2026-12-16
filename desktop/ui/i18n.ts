@@ -8,6 +8,9 @@ export function t(key: string, ...values: unknown[]) {
   return text.replace(/\{(\d+)\}/g, (match, index) => index < values.length ? String(values[index]) : match);
 }
 
+export const revealLabel = /Mac/.test(navigator.platform) ? t('Finderで表示')
+  : /^Win/.test(navigator.platform) ? t('エクスプローラで表示') : t('ファイルマネージャーで表示');
+
 export function translateStaticPage() {
   document.documentElement.lang = language;
   const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_TEXT);

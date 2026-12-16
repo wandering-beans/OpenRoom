@@ -1,7 +1,7 @@
 //! Desktop boundary for the portable development engine and its isolated decoder.
-use crate::{AppState, Catalog, Preview, Reply, media, prepare_render, work};
-use advanced_explorer::{HistoryEdit, HistoryEntry};
-use advanced_explorer_develop::{self as engine, BaseInfo, RenderInfo, Settings, WorkingImage};
+use crate::{AppState, Catalog, Preview, RenderRequest, Reply, media, work};
+use openroom_catalog::{HistoryEdit, HistoryEntry};
+use openroom_develop::{self as engine, BaseInfo, RenderInfo, Settings, WorkingImage};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use serde::Serialize;
@@ -97,28 +97,13 @@ pub struct Recipe {
 }
 #[tauri::command]
 pub async fn get_develop(state: State<'_, AppState>, id: i64) -> Reply<Recipe> {
-    let db = state.db.clone();
-    work(move || {
-        let catalog = Catalog::open(db)?;
-        let (json, revision) = catalog.develop_recipe(id)?;
-        let settings = Settings::for_edit(json.as_deref().unwrap_or("{}"))?;
-        let undo = catalog
-            .develop_history(id, None)?
-            .into_iter()
-            .skip(1)
-            .take(10)
-            .map(|row| {
-                Settings::for_edit(&catalog.history_recipe(id, row.id)?)
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .rev()
-            .collect();
+    state.catalog_work(move |catalog| {
+        let snapshot = catalog.develop_snapshot(id, Settings::for_edit)?;
         Ok(Recipe {
-            ai_denoise: crate::ai_denoise::SUPPORTED && catalog.is_raw_photo(id)?,
-            undo,
-            settings,
-            revision,
+            ai_denoise: crate::ai_denoise::SUPPORTED && snapshot.raw,
+            undo: snapshot.undo,
+            settings: snapshot.settings,
+            revision: snapshot.revision,
             defaults: Settings::default(),
         })
     })
@@ -144,40 +129,28 @@ fn save_inner(
     steps: Vec<EditStep>,
     undo: Option<Vec<Settings>>,
 ) -> Result<i64> {
-    settings.validate()?;
-    ensure!(
-        !steps.is_empty() && steps.len() <= 100,
-        "Invalid history batch"
-    );
-    ensure!(
-        steps.last().unwrap().settings == settings,
-        "History does not match current settings"
-    );
-    let edits = steps
-        .into_iter()
-        .map(|step| {
-            Ok(HistoryEdit {
-                recipe: step.settings.catalog_recipe()?,
-                label: step.label,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut catalog = Catalog::open(&state.db)?;
+    ensure!(!steps.is_empty() && steps.len() <= 100, "Invalid history batch");
+    ensure!(steps.last().unwrap().settings == settings, "History does not match current settings");
+    let edit = |step: EditStep| -> Result<HistoryEdit> {
+        Ok(HistoryEdit { recipe: step.settings.catalog_recipe()?, label: step.label })
+    };
     if let Some(undo) = undo {
         ensure!(undo.len() <= 10, "Invalid undo history");
-        let mut states = undo
-            .into_iter()
-            .map(|settings| {
-                Ok(HistoryEdit {
-                    recipe: settings.catalog_recipe()?,
-                    label: "現像設定".into(),
-                })
-            })
+        // A replacement already supplies all earlier states. Validate superseded inputs
+        // without serializing a second history that would immediately be discarded.
+        let mut steps = steps;
+        let current = steps.pop().unwrap();
+        for step in steps {
+            step.settings.validate()?;
+        }
+        let mut states = undo.into_iter()
+            .map(|settings| edit(EditStep { settings, label: "現像設定".into() }))
             .collect::<Result<Vec<_>>>()?;
-        states.push(edits.into_iter().last().unwrap());
-        catalog.save_develop_undo(id, &states, expected_revision)
+        states.push(edit(current)?);
+        state.with_catalog(|catalog| catalog.save_develop_undo(id, &states, expected_revision))
     } else {
-        catalog.save_develop_steps(id, &edits, expected_revision)
+        let edits = steps.into_iter().map(edit).collect::<Result<Vec<_>>>()?;
+        state.with_catalog(|catalog| catalog.save_develop_steps(id, &edits, expected_revision))
     }
 }
 #[derive(serde::Deserialize)]
@@ -191,8 +164,7 @@ pub async fn develop_history(
     id: i64,
     before: Option<i64>,
 ) -> Reply<Vec<HistoryEntry>> {
-    let db = state.db.clone();
-    work(move || Catalog::open(db)?.develop_history(id, before)).await
+    state.catalog_work(move |catalog| catalog.develop_history(id, before)).await
 }
 #[tauri::command]
 pub async fn history_settings(
@@ -200,11 +172,9 @@ pub async fn history_settings(
     id: i64,
     history_id: i64,
 ) -> Reply<Settings> {
-    let db = state.db.clone();
-    work(move || {
-        Settings::for_edit(&Catalog::open(db)?.history_recipe(id, history_id)?)
-    })
-    .await
+    state.catalog_work(move |catalog| {
+        Settings::for_edit(&catalog.history_recipe(id, history_id)?)
+    }).await
 }
 #[tauri::command]
 pub fn cancel_develop_preview(develop: State<'_, DevelopState>, gesture: Option<bool>, reference_only: Option<bool>) {
@@ -250,7 +220,7 @@ fn display_bitmap(image: &image::RgbaImage, bytes: &mut Vec<u8>) -> bool {
         .zip(image.as_raw().par_chunks(width as usize * 4))
         .all(|(out, row)| {
             let mut opaque = true;
-            for (dst, src) in out.chunks_exact_mut(3).zip(row.chunks_exact(4)) {
+            for (dst, src) in out.as_chunks_mut::<3>().0.iter_mut().zip(row.as_chunks::<4>().0) {
                 dst.copy_from_slice(&[src[2], src[1], src[0]]);
                 opaque &= src[3] == 255;
             }
@@ -309,7 +279,7 @@ impl DevelopedPreview {
 }
 
 #[derive(Clone)]
-struct Request {
+pub(super) struct Request {
     db: PathBuf,
     id: i64,
     source: PathBuf,
@@ -320,26 +290,38 @@ struct Request {
     image: PathBuf,
     metadata: PathBuf,
 }
-fn request(
-    db: PathBuf,
-    cache: PathBuf,
-    renderer: media::Renderer,
+fn request(state: &AppState, id: i64, settings: &Settings, bound: u32) -> Result<Request> {
+    state.with_catalog(|catalog| catalog_request(state, catalog, id, settings, bound))
+}
+
+pub(super) fn catalog_request(
+    state: &AppState,
+    catalog: &Catalog,
     id: i64,
     settings: &Settings,
     bound: u32,
+) -> Result<Request> {
+    let original = state.original(catalog, id)?;
+    request_for_source(state, catalog, id, settings, bound, original)
+}
+
+pub(super) fn request_for_source(
+    state: &AppState,
+    catalog: &Catalog,
+    id: i64,
+    settings: &Settings,
+    bound: u32,
+    original: RenderRequest,
 ) -> Result<Request> {
     settings.validate()?;
     ensure!(
         matches!(bound, 0 | 384 | 1600..=4096),
         "Invalid preview size"
     );
-    // The shared key revalidates the source and includes modification time, size and file identity.
-    let catalog = Catalog::open(&db)?;
-    let original = crate::prepare_catalog_render(&catalog, cache.clone(), renderer, id, 4096)?;
     // v6 also preserves extended ICC colors and scene-linear floating-point rasters.
-    let (version, calibration) = if advanced_explorer_media::is_raw(&original.source) {
+    let (version, calibration) = if openroom_media::is_raw(&original.source) {
         // Resolve the camera calibration on the same connection as the photo.
-        let matched = crate::library_previews::CameraMatch::from_catalog(&catalog, id, &original.source);
+        let matched = crate::library_previews::CameraMatch::from_catalog(catalog, id, &original.source);
         (engine::RAW_RENDER_VERSION, matched.map(Arc::new))
     } else {
         (engine::RENDER_VERSION, None)
@@ -360,10 +342,10 @@ fn request(
         settings.preview_cache_recipe()?,
     )
         .hash(&mut hash);
-    let image = cache.join(format!("develop-{:x}.png", hash.finish()));
+    let image = state.cache.join(format!("develop-{:x}.png", hash.finish()));
     let metadata = image.with_extension("json");
     Ok(Request {
-        db,
+        db: state.db.clone(),
         id,
         source: original.source,
         source_key: original.image,
@@ -646,19 +628,14 @@ async fn render_preview(
         PreviewTarget::RecipePreview(384) => generation.load(Ordering::SeqCst),
         _ => generation.fetch_add(1, Ordering::SeqCst) + 1,
     };
-    let (db, cache, renderer) = (
-        state.db.clone(),
-        state.cache.clone(),
-        state.renderer.clone(),
-    );
     let viewport_request = matches!(target, PreviewTarget::Viewport(..));
     let (request, hit) = work({
         let settings = settings.clone();
-        let library = state.library.clone();
+        let state = state.clone();
         move || {
-            let request = request(db, cache, renderer, id, &settings, bound)?;
+            let request = request(&state, id, &settings, bound)?;
             let hit = if bound == 384 || viewport_request { None } else {
-                library.read_displayed_work([&request.image, &request.base], || cached(&request))
+                state.library.read_displayed_work([&request.image, &request.base], || cached(&request))
             };
             Ok((request, hit))
         }
@@ -783,7 +760,7 @@ async fn render_preview(
                     // unused alpha plane when opaque, preserving warped edges.
                     let image = &rendered.image;
                     encoded.reserve(image.as_raw().len() / 4 * 3 + image.height() as usize + 16 * 1024);
-                    advanced_explorer_media::encode_display_preview(&mut encoded, rendered.image)?;
+                    openroom_media::encode_display_preview(&mut encoded, rendered.image)?;
                     None
                 } else {
                     if binary {
@@ -796,7 +773,7 @@ async fn render_preview(
                         );
                         encoder.write_image(image, image.width(), image.height(), image::ExtendedColorType::Rgba8)?;
                     } else {
-                        advanced_explorer_media::encode_preview(&mut encoded, &rendered.image)?;
+                        openroom_media::encode_preview(&mut encoded, &rendered.image)?;
                     }
                     matches!(target, PreviewTarget::Display(1600)).then_some(rendered.image)
                 };
@@ -841,7 +818,7 @@ async fn render_preview(
                 // A queued job can outlive a relink. Check the source key before returning
                 // a late cache hit and again before publishing newly rendered pixels.
                 let check_source = || -> Result<()> {
-                    let current = prepare_render(copied.db.clone(), copied.cache.clone(), copied.renderer.clone(), id, 4096)?;
+                    let current = copied.with_catalog(|catalog| copied.original(catalog, id))?;
                     ensure!(current.image == request.source_key, "生成中に原本が変更されました。");
                     Ok(())
                 };
@@ -861,9 +838,9 @@ async fn render_preview(
                 let write_frame = |(rendered, info): (engine::RenderedImage, BaseInfo)| -> Result<_> {
                     ensure!(!cancelled(), "現像対象が変更されました。");
                     if binary && matches!(bound, 0 | 1601..=4096) && info.raw.is_some() {
-                        advanced_explorer_media::write_display_preview(&png, rendered.image)?;
+                        openroom_media::write_display_preview(&png, rendered.image)?;
                     } else {
-                        advanced_explorer_media::write_preview(&png, &rendered.image)?;
+                        openroom_media::write_preview(&png, &rendered.image)?;
                     }
                     Ok((rendered.info, info))
                 };
@@ -916,10 +893,9 @@ async fn render_preview(
 }
 #[tauri::command]
 pub async fn stored_develop_preview(state: State<'_, AppState>, id: i64, revision: i64, navigation: Option<bool>) -> Reply<Option<Preview>> {
-    let state = (*state).clone();
-    work(move || {
-        let catalog = Catalog::open(&state.db)?;
-        state.library.lookup_recipe(&catalog, id, 1600, Some(revision), navigation.unwrap_or(false))
+    let library = state.library.clone();
+    state.catalog_work(move |catalog| {
+        library.lookup_recipe(catalog, id, 1600, Some(revision), navigation.unwrap_or(false))
     }).await
 }
 
@@ -933,7 +909,7 @@ async fn warm_draft(state: &AppState, develop: &DevelopState, id: i64, settings:
         let cancelled = || generation.load(Ordering::SeqCst) != version
             || state.library.updates.active.load(Ordering::SeqCst) != id;
         if cancelled() { return Ok(()); }
-        let request = request(state.db, state.cache, state.renderer, id, &settings, 384)?;
+        let request = request(&state, id, &settings, 384)?;
         #[cfg(desktop_rtengine)]
         if uses_raw_worker(&request.source) {
             return crate::rtengine_worker::warm_interactive(&request.source, &settings, None,
@@ -1025,20 +1001,13 @@ fn cached_library_pixels(request: &Request) -> Option<(image::RgbImage, Preview,
     Some(library_image(rgb, &hit.base))
 }
 
-pub fn library_pixels(
+pub(super) fn library_pixels(
     state: &AppState,
-    id: i64,
+    request: &Request,
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(image::RgbImage, Preview, Option<f32>)> {
-    let request = request(
-        state.db.clone(),
-        state.cache.clone(),
-        state.renderer.clone(),
-        id,
-        settings,
-        1600,
-    )?;
+    let id = request.id;
     ensure!(!cancelled(), "Library preview cancelled");
     let handoff = {
         let mut last = state.library.last_develop.lock().unwrap();
@@ -1047,10 +1016,10 @@ pub fn library_pixels(
         } else { None }
     };
     if let Some(frame) = handoff && crate::library_previews::file_id(&request.source).is_some() {
-        let rgb = image::DynamicImage::ImageRgba8(frame.image).into_rgb8();
+        let rgb = openroom_media::into_preview_rgb(frame.image)?;
         return Ok(library_image(rgb, &frame.base));
     }
-    if let Some(result) = cached_library_pixels(&request) {
+    if let Some(result) = cached_library_pixels(request) {
         ensure!(!cancelled(), "Library preview cancelled");
         return Ok(result);
     }
@@ -1062,13 +1031,14 @@ pub fn library_pixels(
     }
     let temporary = tempfile::tempdir_in(&state.cache)?;
     let recipe = temporary.path().join("settings.json");
-    let png_handoff = std::env::var_os("AE_BENCH_RGB_HANDOFF").is_none();
-    let output = temporary.path().join(if png_handoff { "library.png" } else { "library.rgb" });
+    // Pass at most 1600 × 1600 RGB pixels to the parent. Encoding a temporary
+    // PNG here only to decode it again before making the two library sizes is redundant.
+    let output = temporary.path().join("library.rgb");
     std::fs::write(&recipe, serde_json::to_vec(settings)?)?;
     // A cancellable short-lived worker cannot evict or block the editor's resident RAW session.
     let worker = engine::timing::start("worker-round-trip");
     let result =
-        agent_preview_with_source(&request.source, &output, &recipe, 1600, !png_handoff, gain, cancelled)?;
+        agent_preview_with_source(&request.source, &output, &recipe, 1600, true, gain, cancelled)?;
     drop(worker);
     let _read = engine::timing::start("pixel-read");
     let info = result.info;
@@ -1076,15 +1046,10 @@ pub fn library_pixels(
         info.width > 0 && info.height > 0 && info.width.max(info.height) <= 1600,
         "Invalid library preview dimensions"
     );
-    let pixels = if png_handoff {
-        ensure!(image::image_dimensions(&output)? == (info.width, info.height), "Invalid library image");
-        image::open(&output)?.into_rgb8()
-    } else {
-        let length = u64::from(info.width) * u64::from(info.height) * 3;
-        ensure!(std::fs::metadata(&output)?.len() == length, "Incomplete library preview");
-        image::RgbImage::from_raw(info.width, info.height, std::fs::read(output)?)
-            .context("Invalid library pixel buffer")?
-    };
+    let length = u64::from(info.width) * u64::from(info.height) * 3;
+    ensure!(std::fs::metadata(&output)?.len() == length, "Incomplete library preview");
+    let pixels = image::RgbImage::from_raw(info.width, info.height, std::fs::read(output)?)
+        .context("Invalid library pixel buffer")?;
     Ok((
         pixels,
         Preview {
@@ -1230,7 +1195,7 @@ pub(super) fn render_source_preview(
 }
 
 fn write_worker_pixels(path: &Path, image: image::RgbaImage, library: bool) -> Result<()> {
-    let rgb = image::DynamicImage::ImageRgba8(image).into_rgb8();
+    let rgb = openroom_media::into_preview_rgb(image)?;
     if library {
         std::fs::write(path, rgb.as_raw())?;
     } else {
@@ -1404,7 +1369,7 @@ mod tests {
                 catalog.preview_update(id).unwrap(),
                 Some((revision + 1, false))
             );
-            assert!(catalog.pending_preview_updates().unwrap().is_empty());
+            assert!(!catalog.has_pending_preview_updates().unwrap());
         }
         assert_eq!(
             std::fs::read(source).unwrap(),
@@ -1538,7 +1503,7 @@ mod tests {
             }
         }).unwrap();
         assert_eq!(updated.into_inner(), [other, id]);
-        assert!(catalog.pending_preview_updates().unwrap().is_empty());
+        assert!(!catalog.has_pending_preview_updates().unwrap());
         assert_eq!(catalog.library_preview(id).unwrap().unwrap().stamp, catalog.preview_stamp(id).unwrap());
     }
 
@@ -1666,19 +1631,11 @@ mod tests {
             thumbs: Arc::new(tokio::sync::Semaphore::new(1)),
             previews: Arc::new(tokio::sync::Semaphore::new(1)),
             preview_version: Arc::new(AtomicUsize::new(0)),
-            color_reader: Default::default(),
+            catalogs: Default::default(),
             metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             metadata_version: Arc::new(AtomicUsize::new(0)),
         });
-        let request = request(
-            state.db.clone(),
-            state.cache.clone(),
-            state.renderer.clone(),
-            id,
-            &Settings::default(),
-            1600,
-        )
-        .unwrap();
+        let request = request(&state, id, &Settings::default(), 1600).unwrap();
         let base = engine::prepare(&request.source, 4096).unwrap();
         engine::write_base(&request.base, &base).unwrap();
         std::fs::write(&request.base_info, serde_json::to_vec(&base.info).unwrap()).unwrap();
@@ -1686,10 +1643,28 @@ mod tests {
     }
 
     #[test]
+    fn repeated_preview_requests_revalidate_replaced_and_missing_originals() -> Result<()> {
+        let (_root, state, id) = fixture();
+        let make_request = || request(&state, id, &Settings::default(), 1600);
+        let first = make_request()?;
+        let modified = std::fs::metadata(&first.source)?.modified()?;
+        assert_eq!(first.image, make_request()?.image);
+        let moved = first.source.with_extension("old");
+        std::fs::rename(&first.source, &moved)?;
+        assert!(make_request().is_err());
+        std::fs::copy(&moved, &first.source)?;
+        std::fs::File::options().write(true).open(&first.source)?.set_modified(modified)?;
+        if crate::library_previews::file_id(&first.source).is_some() {
+            assert_ne!(first.image, make_request()?.image);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn library_reuses_only_complete_develop_pixels_for_the_current_recipe() {
         let (_dir, state, id) = fixture();
         let settings = Settings { exposure: 0.5, ..Default::default() };
-        let key = |recipe: &Settings| request(state.db.clone(), state.cache.clone(), state.renderer.clone(), id, recipe, 1600).unwrap();
+        let key = |recipe: &Settings| request(&state, id, recipe, 1600).unwrap();
         let original = key(&settings);
         let develop = DevelopState::new().unwrap();
         let frame = tauri::async_runtime::block_on(preview_inner(&state, &develop, id, settings.clone(), 1600)).unwrap();
@@ -1703,20 +1678,20 @@ mod tests {
         assert_eq!(rgb.get_pixel(10, 10).0, [80, 120, 160]);
         assert_eq!(develop.generation.load(Ordering::SeqCst), generation);
         assert_eq!(state.library.last_develop.lock().unwrap().as_ref().unwrap().key, original.image);
-        assert_eq!(library_pixels(&state, id, &settings, &|| false).unwrap().0, expected);
+        assert_eq!(library_pixels(&state, &original, &settings, &|| false).unwrap().0, expected);
         assert!(state.library.last_develop.lock().unwrap().is_none());
         // The renderer can deliver the foreground frame inline; exercise its on-disk form.
         std::fs::write(&original.image, &bytes).unwrap();
         std::fs::write(&original.metadata, serde_json::to_vec(&frame).unwrap()).unwrap();
         assert_eq!(cached_library_pixels(&original).unwrap().0, expected);
-        assert_eq!(library_pixels(&state, id, &settings, &|| false).unwrap().0, expected);
+        assert_eq!(library_pixels(&state, &original, &settings, &|| false).unwrap().0, expected);
         assert!(cached_library_pixels(&key(&Settings::default())).is_none());
         let mut damaged = bytes;
         let data = damaged.windows(4).position(|kind| kind == b"IDAT").unwrap() + 4;
         damaged[data] ^= 0xff;
         std::fs::write(&original.image, damaged).unwrap();
         assert!(cached_library_pixels(&original).is_none());
-        assert_eq!(library_pixels(&state, id, &settings, &|| false).unwrap().0, expected);
+        assert_eq!(library_pixels(&state, &original, &settings, &|| false).unwrap().0, expected);
     }
 
     #[test]
@@ -1735,7 +1710,7 @@ mod tests {
         catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
         let id = catalog
             .page(
-                &advanced_explorer::Query {
+                &openroom_catalog::Query {
                     text: original.file_name().unwrap().to_string_lossy().into_owned(),
                     ..Default::default()
                 },
@@ -1746,7 +1721,8 @@ mod tests {
             .items[0]
             .id;
         let settings = Settings::default();
-        let (library, _, gain) = library_pixels(&state, id, &settings, &|| false).unwrap();
+        let request = catalog_request(&state, &catalog, id, &settings, 1600).unwrap();
+        let (library, _, gain) = library_pixels(&state, &request, &settings, &|| false).unwrap();
         state.library.generate_explicit(&state, id).unwrap();
         let matched = crate::library_previews::CameraMatch::lookup(&state.db, id, &source).unwrap();
         assert_eq!(matched.gain, gain);
@@ -1837,7 +1813,7 @@ mod tests {
         catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
         let id = catalog
             .page(
-                &advanced_explorer::Query {
+                &openroom_catalog::Query {
                     text: source.file_name().unwrap().to_string_lossy().into_owned(),
                     ..Default::default()
                 },
@@ -1851,14 +1827,7 @@ mod tests {
         let develop = DevelopState::new().unwrap();
         let mut measurements = Vec::new();
         for bound in [1600, 0, 384] {
-            let request = request(
-                state.db.clone(),
-                state.cache.clone(),
-                state.renderer.clone(),
-                id,
-                &Settings::default(),
-                bound,
-            )
+            let request = request(&state, id, &Settings::default(), bound)
             .unwrap();
             if bound != 384 {
                 let base = engine::prepare(&source, bound).unwrap();
@@ -1939,15 +1908,7 @@ mod tests {
         let minimum_seconds = std::env::var("AE_STRESS_SECONDS")
             .map(|value| value.parse::<u64>().unwrap())
             .unwrap_or(0);
-        let request = request(
-            state.db.clone(),
-            state.cache.clone(),
-            state.renderer.clone(),
-            id,
-            &Settings::default(),
-            1600,
-        )
-        .unwrap();
+        let request = request(&state, id, &Settings::default(), 1600).unwrap();
         let base = engine::prepare(&source, 1600).unwrap();
         engine::write_base(&request.base, &base).unwrap();
         std::fs::write(&request.base_info, serde_json::to_vec(&base.info).unwrap()).unwrap();
@@ -2104,14 +2065,7 @@ mod tests {
     #[test]
     fn truncated_render_cache_is_rebuilt_without_changing_saved_settings() {
         let (_directory, state, id) = fixture();
-        let request = request(
-            state.db.clone(),
-            state.cache.clone(),
-            state.renderer.clone(),
-            id,
-            &Settings::default(),
-            4096,
-        )
+        let request = request(&state, id, &Settings::default(), 4096)
         .unwrap();
         let base = engine::prepare(&request.source, 4096).unwrap();
         engine::write_base(&request.base, &base).unwrap();
@@ -2152,14 +2106,7 @@ mod tests {
         let (_directory, state, id) = fixture();
         let source = Catalog::open(&state.db).unwrap().source_path(id).unwrap();
         let original = std::fs::read(&source).unwrap();
-        let request = request(
-            state.db.clone(),
-            state.cache.clone(),
-            state.renderer.clone(),
-            id,
-            &Settings::default(),
-            0,
-        )
+        let request = request(&state, id, &Settings::default(), 0)
         .unwrap();
         let base = engine::prepare(&source, 0).unwrap();
         engine::write_base(&request.base, &base).unwrap();
@@ -2229,7 +2176,7 @@ mod tests {
         warm(id + 1); // A late command for a previous selection must not even open its source.
         warm(id);
         assert!(develop.resident.lock().unwrap().is_none());
-        let large = request(state.db.clone(), state.cache.clone(), state.renderer.clone(), id, &Settings::default(), 1600).unwrap();
+        let large = request(&state, id, &Settings::default(), 1600).unwrap();
         let full = load_base(&large, 1600, &develop.resident, true, &|| false).unwrap();
         warm(id);
         let resident = develop.resident.lock().unwrap();
@@ -2241,14 +2188,7 @@ mod tests {
     fn interactive_base_is_reused_without_evicting_the_full_preview() {
         let (_directory, state, id) = fixture();
         let make_request = |bound| {
-            request(
-                state.db.clone(),
-                state.cache.clone(),
-                state.renderer.clone(),
-                id,
-                &Settings::default(),
-                bound,
-            )
+            request(&state, id, &Settings::default(), bound)
             .unwrap()
         };
         let full_request = make_request(1600);
@@ -2277,15 +2217,7 @@ mod tests {
     fn interactive_frames_are_lossless_and_do_not_wait_for_disk_cache() {
         let (_directory, state, id) = fixture();
         let develop = Arc::new(DevelopState::new().unwrap());
-        let request = request(
-            state.db.clone(),
-            state.cache.clone(),
-            state.renderer.clone(),
-            id,
-            &Settings::default(),
-            1600,
-        )
-        .unwrap();
+        let request = request(&state, id, &Settings::default(), 1600).unwrap();
         load_base(&request, 1600, &develop.resident, true, &|| false).unwrap();
         let files = || {
             let mut entries: Vec<_> = std::fs::read_dir(&state.cache)
@@ -2376,15 +2308,7 @@ mod tests {
     #[test]
     fn background_thumbnail_keeps_foreground_resident_and_corrupt_base_is_a_miss() {
         let (_directory, state, id) = fixture();
-        let request = request(
-            state.db.clone(),
-            state.cache.clone(),
-            state.renderer.clone(),
-            id,
-            &Settings::default(),
-            1600,
-        )
-        .unwrap();
+        let request = request(&state, id, &Settings::default(), 1600).unwrap();
         let resident = Mutex::new(None);
         let foreground = load_base(&request, 1600, &resident, true, &|| false).unwrap();
         load_base(&request, 384, &resident, false, &|| false).unwrap();

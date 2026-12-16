@@ -1,8 +1,8 @@
 //! Operations shared with the desktop's catalog, renderer, and export implementation.
 use super::jobs::Jobs;
 use crate::{AppState, Catalog};
-use advanced_explorer::{AnnotationPatch, Cursor, HistoryEdit, Query};
-use advanced_explorer_develop::{ExportOptions, Settings};
+use openroom_catalog::{AnnotationPatch, Cursor, HistoryEdit, Query};
+use openroom_develop::{ExportOptions, Settings};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use serde::Deserialize;
@@ -209,13 +209,13 @@ impl Operations {
         } else {
             None
         };
-        let operations = self.clone();
         if matches!(
             name.as_str(),
             "start_scan" | "start_metadata_index" | "start_export" | "start_denoise"
         ) {
             return self.start_job(&name, arguments).await;
         }
+        let operations = self.clone();
         tokio::task::spawn_blocking(move || operations.execute_blocking(&name, arguments)).await?
     }
     fn execute_blocking(&self, name: &str, args: Value) -> Result<Value> {
@@ -233,7 +233,57 @@ impl Operations {
             let count = self.state.with_search_catalog(&input.query, |catalog| catalog.count(&input.query))?;
             return Ok(json!({"count":count}));
         }
-        let mut catalog = Catalog::open(&self.state.db)?;
+        // Job controls and in-memory comparisons must also work while SQLite is busy.
+        match name {
+            "get_job" => {
+                let input: JobInput = serde_json::from_value(args)?;
+                Ok(serde_json::to_value(self.jobs.get(&input.job_id)?)?)
+            }
+            "cancel_job" => {
+                let input: JobInput = serde_json::from_value(args)?;
+                let job = self.jobs.cancel(&input.job_id)?;
+                if job.kind == "scan" && job.status == "running" {
+                    self.state.library.batch_cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(serde_json::to_value(job)?)
+            }
+            "backup_catalog" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { destination: PathBuf }
+                let input: Input = serde_json::from_value(args)?;
+                ensure!(input.destination.is_absolute() && input.destination.extension().is_some_and(|e| e.eq_ignore_ascii_case("openroom")), "Use an absolute .openroom path");
+                self.state.library.backup(&self.state.db, &input.destination)?;
+                Ok(json!({"destination":input.destination}))
+            }
+            "denoise_comparison" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { token: String, image: String }
+                let input: Input = serde_json::from_value(args)?;
+                ensure!(matches!(input.image.as_str(), "before" | "after"), "Select before or after");
+                let bytes = self.denoise.comparison(&input.token, input.image == "after")?;
+                Ok(json!({"image":input.image,"image_base64":base64::engine::general_purpose::STANDARD.encode(bytes)}))
+            }
+            "finish_denoise" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input { id: i64, token: String, action: String }
+                let input: Input = serde_json::from_value(args)?;
+                match input.action.as_str() {
+                    "accept" => {
+                        let id = crate::ai_denoise::accept_trial(&self.state, &self.denoise, input.id, &input.token)?;
+                        Ok(json!({"id":id,"updated_ids":[id]}))
+                    }
+                    "discard" => { self.denoise.discard_candidate(input.id, &input.token)?; Ok(json!({"discarded":true})) }
+                    _ => bail!("Expected accept or discard"),
+                }
+            }
+            _ => self.state.with_catalog(|catalog| self.execute_catalog(catalog, name, args)),
+        }
+    }
+
+    fn execute_catalog(&self, catalog: &mut Catalog, name: &str, args: Value) -> Result<Value> {
         match name {
             "list_roots" => Ok(json!({"roots":catalog.roots()?})),
             "list_folders" => Ok(json!({"folders":catalog.folders()?})),
@@ -268,39 +318,7 @@ impl Operations {
                 struct Input { #[serde(default)] after: i64 }
                 let input: Input = serde_json::from_value(args)?;
                 ensure!(input.after >= 0, "Invalid cursor");
-                Ok(json!(self.state.library.index_colors(&catalog, input.after)?))
-            }
-            "backup_catalog" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input { destination: PathBuf }
-                let input: Input = serde_json::from_value(args)?;
-                ensure!(input.destination.is_absolute() && input.destination.extension().is_some_and(|e| e.eq_ignore_ascii_case("openroom")), "Use an absolute .openroom path");
-                self.state.library.backup(&self.state.db, &input.destination)?;
-                Ok(json!({"destination":input.destination}))
-            }
-            "denoise_comparison" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input { token: String, image: String }
-                let input: Input = serde_json::from_value(args)?;
-                ensure!(matches!(input.image.as_str(), "before" | "after"), "Select before or after");
-                let bytes = self.denoise.comparison(&input.token, input.image == "after")?;
-                Ok(json!({"image":input.image,"image_base64":base64::engine::general_purpose::STANDARD.encode(bytes)}))
-            }
-            "finish_denoise" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Input { id: i64, token: String, action: String }
-                let input: Input = serde_json::from_value(args)?;
-                match input.action.as_str() {
-                    "accept" => {
-                        let id = crate::ai_denoise::accept_trial(&self.state, &self.denoise, input.id, &input.token)?;
-                        Ok(json!({"id":id,"updated_ids":[id]}))
-                    }
-                    "discard" => { self.denoise.discard_candidate(input.id, &input.token)?; Ok(json!({"discarded":true})) }
-                    _ => bail!("Expected accept or discard"),
-                }
+                Ok(json!(self.state.library.index_colors(catalog, input.after)?))
             }
             "sync_develop_settings" => {
                 #[derive(Deserialize)]
@@ -309,12 +327,11 @@ impl Operations {
                 let input: Input = serde_json::from_value(args)?;
                 validate_ids(&input.ids, 10000)?;
                 ensure!(!input.ids.contains(&input.id), "Source is also a target");
-                catalog.detail(input.id)?;
-                let (source, revision) = settings(&catalog, input.id)?;
+                let (source, revision) = settings(catalog, input.id)?;
                 if revision != input.expected_revision {
-                    return Err(anyhow::Error::new(advanced_explorer::DevelopRevisionConflict));
+                    return Err(anyhow::Error::new(openroom_catalog::DevelopRevisionConflict));
                 }
-                crate::workflow::sync_settings(&mut catalog, &input.ids, &source, &input.fields)?;
+                crate::workflow::sync_settings(catalog, &input.ids, &source, &input.fields)?;
                 Ok(json!({"updated_ids":input.ids}))
             }
             "list_snapshots" => {
@@ -326,7 +343,7 @@ impl Operations {
                 #[serde(deny_unknown_fields)]
                 struct Input { id: i64, name: String }
                 let input: Input = serde_json::from_value(args)?;
-                let (recipe, revision) = settings(&catalog, input.id)?;
+                let (recipe, revision) = settings(catalog, input.id)?;
                 Ok(json!({"snapshot_id":catalog.store_recipe(Some(input.id), &input.name, &recipe.catalog_recipe()?)?, "revision":revision}))
             }
             "restore_snapshot" => {
@@ -388,14 +405,14 @@ impl Operations {
             }
             "get_develop_settings" => {
                 let input: Photo = serde_json::from_value(args)?;
-                let (settings, revision) = settings(&catalog, input.id)?;
+                let (settings, revision) = settings(catalog, input.id)?;
                 Ok(
                     json!({"catalog":self.state.db,"id":input.id,"settings":settings,"revision":revision,"defaults":Settings::default()}),
                 )
             }
             "update_develop_settings" => {
                 let input: Edit = serde_json::from_value(args)?;
-                let (current, _) = settings(&catalog, input.id)?;
+                let (current, _) = settings(catalog, input.id)?;
                 let updated = patched(&current, &input.patch)?;
                 let revision = catalog.save_develop_steps(
                     input.id,
@@ -409,7 +426,7 @@ impl Operations {
             }
             "list_develop_history" => {
                 let input: HistoryInput = serde_json::from_value(args)?;
-                catalog.detail(input.id)?;
+                catalog.require_photo(input.id)?;
                 Ok(json!({"history":catalog.develop_history(input.id,input.before)?}))
             }
             "restore_develop_history" => {
@@ -448,9 +465,9 @@ impl Operations {
                     .targets
                     .iter()
                     .map(|target| -> Result<_> {
-                        let (current, revision) = settings(&catalog, target.id)?;
+                        let (current, revision) = settings(catalog, target.id)?;
                         if revision != target.expected_revision {
-                            return Err(anyhow::Error::new(advanced_explorer::DevelopRevisionConflict)
+                            return Err(anyhow::Error::new(openroom_catalog::DevelopRevisionConflict)
                                 .context(format!("Revision conflict for photo {}", target.id)));
                         }
                         let updated = patched(&current, &patch)?;
@@ -473,7 +490,7 @@ impl Operations {
                     [384, 1600].contains(&input.bound),
                     "bound must be 384 or 1600"
                 );
-                let (mut settings, revision) = settings(&catalog, input.id)?;
+                let (mut settings, revision) = settings(catalog, input.id)?;
                 if let Some(patch) = input.patch {
                     settings = patched(&settings, &patch)?;
                 }
@@ -490,18 +507,6 @@ impl Operations {
                 Ok(
                     json!({"catalog":self.state.db,"id":input.id,"revision":revision,"info":info,"image_base64":base64::engine::general_purpose::STANDARD.encode(bytes)}),
                 )
-            }
-            "get_job" => {
-                let input: JobInput = serde_json::from_value(args)?;
-                Ok(serde_json::to_value(self.jobs.get(&input.job_id)?)?)
-            }
-            "cancel_job" => {
-                let input: JobInput = serde_json::from_value(args)?;
-                let job = self.jobs.cancel(&input.job_id)?;
-                if job.kind == "scan" && job.status == "running" {
-                    self.state.library.batch_cancel.store(true, Ordering::SeqCst);
-                }
-                Ok(serde_json::to_value(job)?)
             }
             _ => bail!("Unknown operation: {name}"),
         }
@@ -523,12 +528,11 @@ impl Operations {
                     .start("scan", self.app.clone(), move |cancel, id| {
                         let _batch = batch;
                         let scan_guard = BusyGuard(operations.state.scanning.clone());
-                        let mut catalog = Catalog::open(&operations.state.db)?;
                         // GUI cancellation and server shutdown stop this scan as well.
                         let mut preview_state = (*operations.state).clone();
                         preview_state.cancel = operations.state.library.batch_cancel.clone();
                         let shared_cancel = preview_state.cancel.clone();
-                        let progress = |progress: &advanced_explorer::ScanReport| {
+                        let progress = |progress: &openroom_catalog::ScanReport| {
                             if cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled() {
                                 shared_cancel.store(true, Ordering::SeqCst);
                             }
@@ -536,12 +540,10 @@ impl Operations {
                                 .jobs
                                 .progress(&id, json!(progress), operations.app.as_ref());
                         };
-                        let report = match input.root_id {
-                            Some(root_id) => {
-                                catalog.scan_root(root_id, &shared_cancel, progress)?
-                            }
-                            None => catalog.scan(&shared_cancel, progress)?,
-                        };
+                        let report = operations.state.with_catalog(|catalog| match input.root_id {
+                            Some(root_id) => catalog.scan_root(root_id, &shared_cancel, progress),
+                            None => catalog.scan(&shared_cancel, progress),
+                        })?;
                         drop(scan_guard);
                         let previews = if report.cancelled {
                             crate::library_previews::Progress::default()
@@ -571,8 +573,7 @@ impl Operations {
                 let strength = input.strength.unwrap_or(100);
                 ensure!(crate::ai_denoise::SUPPORTED && strength <= 100, "Unsupported AI denoise request");
                 self.jobs.start("denoise", self.app.clone(), move |cancel, _| {
-                    let catalog = Catalog::open(&operations.state.db)?;
-                    let (recipe, revision) = settings(&catalog, input.id)?;
+                    let (recipe, revision) = operations.state.with_catalog(|catalog| settings(catalog, input.id))?;
                     let token = format!("mcp-{:032x}", rand::random::<u128>());
                     let comparison = crate::ai_denoise::preview_trial(&operations.state, &operations.denoise,
                         input.id, token.clone(), None, strength, recipe, cancel)?;
@@ -639,17 +640,16 @@ impl Operations {
                     input.destination.is_absolute() && input.destination.is_dir(),
                     "destination must be an existing absolute directory"
                 );
-                let db = self.state.db.clone();
-                let ids = input.ids.clone();
-                let snapshots = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
-                    let catalog = Catalog::open(db)?;
-                    Ok(ids.into_iter().map(|id| {
-                        let snapshot = catalog.source_path(id).and_then(|source|
-                            Ok((source, if raw { None } else { Some(settings(&catalog, id)?.0) })));
-                        (id, snapshot)
-                    }).collect::<Vec<_>>())
-                })
-                .await??;
+                let state = self.state.clone();
+                let snapshots = tokio::task::spawn_blocking(move || {
+                    state.with_catalog(|catalog| {
+                        Ok(input.ids.into_iter().map(|id| {
+                            let snapshot = catalog.source_path(id).and_then(|source|
+                                Ok((source, if raw { None } else { Some(settings(catalog, id)?.0) })));
+                            (id, snapshot)
+                        }).collect::<Vec<_>>())
+                    })
+                }).await??;
                 ensure!(!self.stop.is_cancelled(), "MCP server is stopped");
                 self.jobs.start("export", self.app.clone(), move |cancel, id| {
                     let mut files = Vec::new();

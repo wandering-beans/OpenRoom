@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::LazyLock,
 };
-const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ae-preview"));
+const HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/openroom-preview"));
 pub(super) static HELPER_NAME: LazyLock<String> = LazyLock::new(|| {
     let mut hash = DefaultHasher::new();
     HELPER.hash(&mut hash);
@@ -38,13 +38,6 @@ impl Renderer {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
         Ok(Self { path })
     }
-    pub fn cache_key(&self) -> String {
-        self.path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
-    }
     pub fn render(
         &self,
         source: &Path,
@@ -72,7 +65,7 @@ mod tests {
         let repaired = Renderer::new(dir.path()).unwrap();
         assert_eq!(
             std::fs::read(&repaired.path).unwrap(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/ae-preview"))
+            include_bytes!(concat!(env!("OUT_DIR"), "/openroom-preview"))
         );
         let outside = dir.path().join("outside");
         std::fs::write(&outside, b"preserve").unwrap();

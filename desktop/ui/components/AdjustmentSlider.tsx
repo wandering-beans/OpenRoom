@@ -71,7 +71,9 @@ export function AdjustmentSlider(props: Props) {
     const value = props.state().value;
     setText(props.angle ? value.toFixed(2) : String(value));
   }
-  return <label className="develop-slider" title={props.title} data-tip={t('クリックして数値を入力')} hidden={state.hidden}>
+  // Reserve the white-balance rows while the image's color data is loading.
+  return <label className="develop-slider" title={props.title} data-tip={t('クリックして数値を入力')}
+    style={state.hidden ? {visibility: 'hidden'} : undefined}>
     <span>{props.label}</span>
     <input ref={range} id={props.id} type="range" min={props.kelvin ? 0 : props.min} max={props.kelvin ? 1000 : props.max} step={props.kelvin ? 1 : props.step}
       value={Number.isFinite(rangeValue) ? rangeValue : 0} disabled={state.disabled} style={{ '--range-track': state.track } as CSSProperties}

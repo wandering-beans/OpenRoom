@@ -1,4 +1,4 @@
-use advanced_explorer_develop::{self as engine, BaseInfo, Settings, WorkingImage};
+use openroom_develop::{self as engine, BaseInfo, Settings, WorkingImage};
 use image::{Rgba, Rgba32FImage};
 fn fixture() -> WorkingImage {
     let pixels = Rgba32FImage::from_fn(40, 30, |x, y| {
@@ -851,7 +851,7 @@ fn cancellation_during_render_preserves_working_pixels() {
     assert_eq!(base.pixels, original);
 }
 
-fn linear_mask() -> advanced_explorer_develop::masks::Mask {
+fn linear_mask() -> openroom_develop::masks::Mask {
     serde_json::from_value(serde_json::json!({"name":"空","enabled":true,"invert":false,"amount":1,"adjustments":{"exposure":1},"shapes":[{"kind":"linear","operation":"add","start":[0,0],"end":[0,0.5],"radius":0.1,"feather":0.5,"opacity":1,"points":[],"color":[0.5,0.5,0.5],"range":[0,1]}]})).unwrap()
 }
 #[test]
@@ -1551,7 +1551,7 @@ fn jpeg_makernote_temperature_ignores_unused_auto_wb_values_and_bad_metadata() {
             .encode(&[128; 40 * 30 * 3], 40, 30, image::ExtendedColorType::Rgb8)
             .unwrap();
         assert_eq!(
-            advanced_explorer_rtengine::raster_temperature(&path).unwrap(),
+            openroom_rtengine::raster_temperature(&path).unwrap(),
             expected
         );
         if name != "damaged" {
@@ -1626,7 +1626,7 @@ fn raster_kelvin_is_wide_range_preserves_alpha_and_resets_to_baked_wb() {
 #[test]
 fn raw_kelvin_survives_catalog_and_float_cache_without_changing_sensor_samples() {
     let mut base = fixture();
-    base.info.raw = Some(advanced_explorer_media::develop_input::RawColor {
+    base.info.raw = Some(openroom_media::develop_input::RawColor {
         camera: "OpenRoom regression camera".into(),
         neutral: [0.5, 1., 0.7],
         xyz_to_camera: [[0.7, -0.1, -0.1], [-0.4, 1.2, 0.3], [-0.1, 0.2, 0.7]],

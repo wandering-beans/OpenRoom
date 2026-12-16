@@ -19,7 +19,7 @@ fn main() {
             "x86_64" => "x86_64",
             other => panic!("Unsupported macOS architecture: {other}"),
         };
-        let output = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("ae-preview");
+        let output = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("openroom-preview");
         let status = std::process::Command::new("xcrun")
             .args(["swiftc", "-O", "native/Preview.swift", "-o"])
             .arg(output)

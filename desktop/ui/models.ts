@@ -5,6 +5,9 @@ export type Focus = { x: number; y: number };
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Module = 'library' | 'develop';
 export type ViewMode = 'grid' | 'loupe' | 'compare' | 'survey';
+// Keep the export filter and the developing panel in sync with openroom_media::RAW_EXTENSIONS.
+export const rawExtensions = new Set('dng cr2 cr3 crw arw sr2 srf raf nef nrw rw2 orf pef rwl srw 3fr fff iiq'.split(' '));
+
 export interface Photo { id: number; root_id: number; path: string; name: string; extension: string; size: number; modified: number; added: number; missing: boolean; rating: number; flag: number; label: string }
 export interface Root { id: number; path: string }
 export interface Folder { root_id: number; path: string; count: number }

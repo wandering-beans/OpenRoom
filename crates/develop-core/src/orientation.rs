@@ -54,7 +54,7 @@ pub(super) fn orient_pixels<'a>(
         return source;
     }
     let axes = Axes::new(&source, s);
-    if s.quarter_turns % 2 == 0 {
+    if s.quarter_turns.is_multiple_of(2) {
         match (axes.dx < 0, axes.dy < 0) {
             (false, false) => (),
             (true, true) => source.to_mut().as_mut().as_chunks_mut::<4>().0.reverse(),

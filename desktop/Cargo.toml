@@ -1,23 +1,19 @@
 [package]
-name = "advanced-explorer-desktop"
+name = "openroom-desktop"
 version = "0.7.35"
 edition = "2024"
 license = "GPL-3.0-or-later"
 build = "build.rs"
-
-[workspace]
-members = ["cli"]
-resolver = "3"
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 tempfile = "3"
-advanced-explorer-develop = { path = "../crates/develop-core" }
+openroom-develop = { path = "../crates/develop-core" }
 rayon = "1"
 crc32fast = "1"
-advanced-explorer = { path = ".." }
+openroom-catalog = { path = ".." }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,7 +22,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-advanced-explorer-media = { path = "../crates/media-core" }
+openroom-media = { path = "../crates/media-core" }
 tokio = { version = "1", features = ["sync", "net", "time", "macros"] }
 rmcp = { version = "=3.6.0", features = ["transport-streamable-http-server"] }
 axum = "0.8"
@@ -61,7 +57,3 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "nat
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-
-[profile.release]
-lto = "thin"
-codegen-units = 1

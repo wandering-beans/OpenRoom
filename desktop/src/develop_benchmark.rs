@@ -13,7 +13,7 @@ fn frontend_benchmark_server() {
     catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
     let id = catalog
         .page(
-            &advanced_explorer::Query {
+            &openroom_catalog::Query {
                 text: source.file_name().unwrap().to_string_lossy().into_owned(),
                 ..Default::default()
             },
@@ -144,5 +144,31 @@ fn frontend_benchmark_server() {
             handle.join().unwrap();
             break;
         }
+    }
+}
+
+#[test]
+#[ignore = "measures catalog lookup and preview request preparation, not image rendering"]
+fn preview_request_cost() {
+    let (_directory, state, id) = fixture();
+    let image = Catalog::open(&state.db).unwrap().source_path(id).unwrap();
+    let raw = image.with_file_name("bench.nef");
+    std::fs::write(&raw, b"request-only").unwrap();
+    let raw_id = {
+        let mut catalog = Catalog::open(&state.db).unwrap();
+        catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
+        catalog.page(&openroom_catalog::Query { text: "bench.nef".into(), ..Default::default() }, 1, None).unwrap().items[0].id
+    };
+    for (label, id) in [("PNG", id), ("RAW", raw_id)] {
+        let mut samples = Vec::new();
+        let mut settings = Settings::default();
+        for i in 0..1050 {
+            settings.exposure = (i % 40) as f32 * 0.05;
+            let start = std::time::Instant::now();
+            std::hint::black_box(request(&state, id, &settings, 384).unwrap());
+            if i >= 50 { samples.push(start.elapsed().as_nanos()); }
+        }
+        samples.sort_unstable();
+        println!("{label}: median {} ns, p95 {} ns", samples[500], samples[950]);
     }
 }

@@ -45,16 +45,16 @@ npm --prefix desktop run tauri -- dev
 
 ## 変更した場所に合わせて確かめる
 
-変更した範囲に合わせてテストを実行します。
+OpenRoom本体、CLI、カタログ、画像処理の各クレートは、リポジトリ直下の `Cargo.lock` を共有します。変更した範囲に合わせてテストを実行します。
 
 | 変更した場所 | 実行コマンド | 前提と実行場所 |
 | --- | --- | --- |
-| カタログ・CLI（[src/](../src/)） | `cargo test --locked` | リポジトリ直下（Rust stable） |
+| カタログ（[src/](../src/)） | `cargo test --locked` | リポジトリ直下（Rust stable） |
 | `openroomctl`（[desktop/cli/](../desktop/cli/)） | `cargo test --manifest-path desktop/Cargo.toml -p openroomctl --locked` | リポジトリ直下（Rust stable） |
 | UIの型・単体テスト（[desktop/ui/](../desktop/ui/)） | `npm --prefix desktop run build` と `npm --prefix desktop run test:unit` | リポジトリ直下（Node依存のみ） |
 | 画面操作テスト | `npm --prefix desktop run test:ui` | 先に `desktop/` でChromiumを導入し、リポジトリ直下で実行 |
 | 現像処理（[crates/develop-core/](../crates/develop-core/)） | `cargo test --manifest-path crates/develop-core/Cargo.toml --locked` | リポジトリ直下（OSネイティブ依存が必要） |
-| デスクトップとCLI（[desktop/src/](../desktop/src/)） | `cargo test --manifest-path desktop/Cargo.toml --workspace --locked` | リポジトリ直下（先にフロントをビルドし、OSネイティブ依存を用意） |
+| デスクトップとCLI（[desktop/src/](../desktop/src/)） | `cargo test -p openroom-desktop -p openroomctl --locked` | リポジトリ直下（先にフロントをビルドし、OSネイティブ依存を用意） |
 
 画面操作テストを初めて実行する場合は、先に `desktop/` ディレクトリでChromiumを導入してから、リポジトリ直下でテストを実行します。
 

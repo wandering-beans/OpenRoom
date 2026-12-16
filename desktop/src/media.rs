@@ -29,21 +29,24 @@ impl Renderer {
             native: macos::Renderer::new(_cache)?,
         })
     }
-    pub fn cache_key(&self) -> String {
+    pub fn cache_key(&self) -> &'static str {
         #[cfg(target_os = "macos")]
         {
-            format!("{}-media-v4", self.native.cache_key())
+            static KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!("{}-media-v4", macos::HELPER_NAME.as_str())
+            });
+            &KEY
         }
         #[cfg(not(target_os = "macos"))]
         {
-            "portable-image-media-v4".into()
+            "portable-image-media-v4"
         }
     }
     pub fn library_pixels(
         &self, source: &Path, work_dir: &Path, cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<(image::RgbImage, Preview)> {
         anyhow::ensure!(!cancelled(), "プレビュー生成を中止しました。");
-        let format = advanced_explorer_media::source_format(source)?;
+        let format = openroom_media::source_format(source)?;
         #[cfg(not(target_os = "macos"))]
         if matches!(format.as_str(), "jpeg" | "jpg" | "png") {
             let (pixels, info) = portable_pixels(source, 1600)?;
@@ -51,7 +54,7 @@ impl Renderer {
         }
         let intermediate = work_dir.join("source.tif");
         let info = self.render_as(&format, source, &intermediate, 1600, cancelled)?;
-        Ok((advanced_explorer_media::preview::read_srgb(&intermediate)?, info))
+        Ok((openroom_media::preview::read_srgb(&intermediate)?, info))
     }
     pub fn render(
         &self,
@@ -61,26 +64,26 @@ impl Renderer {
         cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<Preview> {
         anyhow::ensure!(!cancelled(), "表示対象が変更されました。");
-        let format = advanced_explorer_media::source_format(source)?;
+        let format = openroom_media::source_format(source)?;
         self.render_as(&format, source, destination, bound, cancelled)
     }
     fn render_as(
         &self, ext: &str, source: &Path, destination: &Path, bound: u32, cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<Preview> {
         anyhow::ensure!(
-            advanced_explorer::supported(ext),
+            openroom_catalog::supported(ext),
             "写真ライブラリの対応形式ではありません。"
         );
         #[cfg(target_os = "macos")]
         if ext == "dng" {
             return self.native.render(source, destination, bound, cancelled);
         }
-        if advanced_explorer::RAW_EXTENSIONS.contains(&ext)
+        if openroom_catalog::RAW_EXTENSIONS.contains(&ext)
             || ["heic", "heif", "hif", "tif", "tiff", "avif", "psd", "psb"].contains(&ext)
         {
             #[cfg(test)]
             if std::env::var_os("AE_TEST_EXECUTABLE").is_none() {
-                let info = advanced_explorer_media::render(source, destination, bound)?;
+                let info = openroom_media::render(source, destination, bound)?;
                 let mut value = serde_json::to_value(info)?;
                 value["path"] = "".into();
                 return Ok(serde_json::from_value(value)?);
@@ -117,7 +120,7 @@ pub(super) fn confirmed_bad_input(source: &Path) -> bool {
     if !metadata.is_file() { return false; }
     if metadata.len() == 0 { return true; }
     let limit = 64 * 1024 * 1024;
-    if metadata.len() > limit || !matches!(advanced_explorer_media::source_format(source).as_deref(),
+    if metadata.len() > limit || !matches!(openroom_media::source_format(source).as_deref(),
         Ok("png" | "jpg" | "jpeg" | "tif" | "tiff")) {
         return false;
     }
@@ -141,7 +144,7 @@ pub(super) fn confirmed_bad_input(source: &Path) -> bool {
 #[cfg(any(not(target_os = "macos"), test))]
 fn render_portable(source: &Path, destination: &Path, bound: u32) -> anyhow::Result<Preview> {
     let (thumbnail, info) = portable_pixels(source, bound)?;
-    advanced_explorer_media::write_preview(destination, &thumbnail.into_rgba8())?;
+    openroom_media::write_preview(destination, &thumbnail.into_rgba8())?;
     Ok(info)
 }
 
@@ -165,15 +168,16 @@ fn portable_pixels(source: &Path, bound: u32) -> anyhow::Result<(image::DynamicI
     let thumbnail = if width.max(height) <= bound {
         image
     } else {
-        #[cfg(target_os = "windows")]
-        let accelerated = advanced_explorer_develop::library_thumbnail(&image, bound)
-            .map(image::DynamicImage::ImageRgba8);
-        #[cfg(not(target_os = "windows"))]
-        let accelerated = None;
-        accelerated.unwrap_or_else(|| {
-            let _stage = advanced_explorer_develop::timing::start("portable-thumbnail-cpu");
+        let cpu_thumbnail = || {
+            let _stage = openroom_develop::timing::start("portable-thumbnail-cpu");
             image.thumbnail(bound, bound)
-        })
+        };
+        #[cfg(target_os = "windows")]
+        let thumbnail = openroom_develop::library_thumbnail(&image, bound)
+            .map(image::DynamicImage::ImageRgba8).unwrap_or_else(cpu_thumbnail);
+        #[cfg(not(target_os = "windows"))]
+        let thumbnail = cpu_thumbnail();
+        thumbnail
     };
     let info = Preview {
         path: String::new(),
@@ -259,7 +263,7 @@ pub(super) fn run_worker_with_timeout<T: serde::de::DeserializeOwned>(
 pub fn read_metadata(
     source: &Path,
     cancelled: &dyn Fn() -> bool,
-) -> anyhow::Result<advanced_explorer_media::metadata::PhotoMetadata> {
+) -> anyhow::Result<openroom_media::metadata::PhotoMetadata> {
     anyhow::ensure!(!cancelled(), "Metadata request cancelled");
     #[cfg(not(test))]
     {
@@ -269,7 +273,7 @@ pub fn read_metadata(
     }
     #[cfg(test)]
     {
-        advanced_explorer_media::metadata::read(source)
+        openroom_media::metadata::read(source)
     }
 }
 
@@ -283,7 +287,7 @@ mod tests {
         let renderer = Renderer::new(dir.path()).unwrap();
         let pixels = image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([x as u8, y as u8, 80]));
         let heic = include_bytes!("../../crates/media-core/tests/fixtures/gradient.heic").as_slice();
-        let jpeg = advanced_explorer_media::preview::encode(&pixels, false, false).unwrap();
+        let jpeg = openroom_media::preview::encode(&pixels, false, false).unwrap();
         for (name, bytes) in [("作品.jpeg", heic), ("写真.HEIC", jpeg.as_slice())] {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).unwrap();
@@ -291,7 +295,7 @@ mod tests {
             let (image, info) = renderer.library_pixels(&path, work.path(), &|| false)
                 .unwrap_or_else(|error| panic!("{name}: {error:#}"));
             assert_eq!((info.width, info.height), (64, 48));
-            let reference = advanced_explorer_media::develop_input::decode(&path).unwrap();
+            let reference = openroom_media::develop_input::decode(&path).unwrap();
             assert_eq!(image.dimensions(), (64, 48));
             assert_eq!((reference.image.width(), reference.image.height()), (64, 48));
             if bytes == jpeg.as_slice() {
@@ -300,7 +304,7 @@ mod tests {
                 let expected = expected.get_pixel(32, 24);
                 assert!(actual.0.iter().zip(expected.0).all(|(a, b)| a.abs_diff(b) <= 3));
             }
-            assert!(advanced_explorer_media::metadata::read(&path).is_ok());
+            assert!(openroom_media::metadata::read(&path).is_ok());
             assert!(!confirmed_bad_input(&path));
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
@@ -364,7 +368,7 @@ mod tests {
                 .library_pixels(&path, &dir.path().join("no-temp-directory"), &|| false).unwrap();
             assert_eq!((direct.width, direct.height), (801, 1603));
             assert_eq!((direct.render_width, direct.render_height), (info.render_width, info.render_height));
-            assert!(pixels == advanced_explorer_media::preview::read_srgb(&reference).unwrap());
+            assert!(pixels == openroom_media::preview::read_srgb(&reference).unwrap());
             std::fs::remove_file(reference).unwrap();
         }
     }

@@ -1,5 +1,5 @@
 [package]
-name = "advanced-explorer-develop"
+name = "openroom-develop"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
@@ -9,14 +9,14 @@ default = ["rtengine", "metal", "direct3d", "vulkan"]
 direct3d = []
 vulkan = []
 metal = []
-rtengine = ["dep:advanced-explorer-rtengine"]
+rtengine = ["dep:openroom-rtengine"]
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
-advanced-explorer-rtengine = { path = "../rtengine", optional = true }
+openroom-rtengine = { path = "../rtengine", optional = true }
 
 [dependencies]
 anyhow = "1"
-advanced-explorer-media = { path = "../media-core" }
+openroom-media = { path = "../media-core" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 fast_image_resize = { version = "6.1", features = ["image", "rayon"] }
 moxcms = { version = "0.8", features = ["extended_range"] }

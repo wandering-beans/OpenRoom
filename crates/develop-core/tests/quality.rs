@@ -1,4 +1,4 @@
-use advanced_explorer_develop::{self as engine, Settings};
+use openroom_develop::{self as engine, Settings};
 use image::{DynamicImage, ImageEncoder, Rgba, Rgba32FImage};
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
@@ -14,13 +14,13 @@ fn native_raster_retains_display_tone_and_applies_adjustments_once() {
     let native = engine::prepare(&source, 0).unwrap();
     let mut reference = native.clone();
     reference.info.native_source = None;
-    let detail = advanced_explorer_rtengine::Adjustments {
+    let detail = openroom_rtengine::Adjustments {
         sharpen: 40.,
         noise_luma: 15.,
         ..Default::default()
     };
     let mut session =
-        advanced_explorer_rtengine::Session::open(&source, Some(&native.pixels), 0).unwrap();
+        openroom_rtengine::Session::open(&source, Some(&native.pixels), 0).unwrap();
     let mut detailed = session.render(&detail).unwrap().pixels;
     for (pixel, input) in detailed.pixels_mut().zip(native.pixels.pixels()) {
         pixel[3] = input[3];
@@ -229,7 +229,7 @@ fn raw_profile_keeps_distinct_highlights_available_for_recovery() {
             height: 1,
             source_kind: "raw-camera-linear".into(),
             color_note: String::new(),
-            raw: Some(advanced_explorer_media::develop_input::RawColor {
+            raw: Some(openroom_media::develop_input::RawColor {
                 camera: "OpenRoom linear ProPhoto regression camera".into(),
                 neutral: [1.; 3],
                 xyz_to_camera: [

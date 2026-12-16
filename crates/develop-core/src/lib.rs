@@ -68,7 +68,7 @@ pub struct BaseInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_source: Option<std::path::PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw: Option<advanced_explorer_media::develop_input::RawColor>,
+    pub raw: Option<openroom_media::develop_input::RawColor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raster_wb_temperature: Option<f32>,
     pub source_width: u32,
@@ -93,7 +93,7 @@ pub struct PreviewRenderer {
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
 struct NativePreview {
-    adjustments: advanced_explorer_rtengine::Adjustments,
+    adjustments: openroom_rtengine::Adjustments,
     source_size: u64,
     source_modified: std::time::SystemTime,
     working: Option<WorkingImage>,
@@ -228,8 +228,8 @@ pub fn prepare_with_camera_saturation(
     if rtengine::is_raw(source) {
         return rtengine::prepare_raw(source, bound, _camera_saturation);
     }
-    let mut photo = advanced_explorer_media::develop_input::decode(source)?;
-    let is_raw = advanced_explorer_media::is_raw(source);
+    let mut photo = openroom_media::develop_input::decode(source)?;
+    let is_raw = openroom_media::is_raw(source);
     let (source_width, source_height) = (photo.image.width(), photo.image.height());
     let opaque = matches!(photo.image, DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgb16(_));
     let linear = if !photo.linear && photo.icc.is_none() { integer_srgb(&photo.image) } else { None };
@@ -294,7 +294,7 @@ pub fn prepare_with_camera_saturation(
     let raster_wb_temperature = None;
     #[cfg(all(desktop_rtengine, feature = "rtengine"))]
     let raster_wb_temperature = if !is_raw {
-        advanced_explorer_rtengine::raster_temperature(source).unwrap_or(None)
+        openroom_rtengine::raster_temperature(source).unwrap_or(None)
     } else {
         raster_wb_temperature
     };
@@ -451,7 +451,7 @@ pub fn read_base(path: &Path, info: BaseInfo) -> Result<WorkingImage> {
         image::codecs::tiff::TiffDecoder::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
     let (width, height) = decoder.dimensions();
     ensure!(
-        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= advanced_explorer_media::MAX_DEVELOP_PIXELS,
+        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= openroom_media::MAX_DEVELOP_PIXELS,
         "Working cache exceeds preview limit"
     );
     ensure!(
@@ -1063,13 +1063,15 @@ fn render_working(
     };
     Ok(RenderedImage { image, info })
 }
+type FinishedPreview = (RgbaImage, [Vec<u32>; 3], Option<[f32; 4]>);
+
 fn finish_preview(
     pixels: Cow<'_, Rgba32FImage>,
     transform: &color::ColorTransform,
     settings: &Settings,
     info: &BaseInfo,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(RgbaImage, [Vec<u32>; 3], Option<[f32; 4]>)> {
+) -> Result<FinishedPreview> {
     #[cfg(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal")))]
     if settings.film_look.is_none() && !settings.constrain_crop && let Some((image, bins)) = transform.gpu_preview(&pixels, settings) {
         ensure!(!cancelled(), "現像対象が変更されました。");
@@ -1094,7 +1096,7 @@ fn finish_preview(
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 let input = &pixels.as_raw()[y * stride..(y + 1) * stride];
                 let ny = ((top + y as u32) as f32 + 0.5) / canvas_h as f32;
-                for (x, (src, dst)) in input.chunks_exact(4).zip(row.chunks_exact_mut(4)).enumerate() {
+                for (x, (src, dst)) in input.as_chunks::<4>().0.iter().zip(row.as_chunks_mut::<4>().0).enumerate() {
                     let rgb = transform.apply([src[0], src[1], src[2]], settings, ((left + x as u32) as f32 + 0.5) / canvas_w as f32, ny);
                     dst[..3].copy_from_slice(&rgb.map(preview_byte));
                     dst[3] = preview_byte(src[3]);
@@ -1151,7 +1153,7 @@ fn merge_histograms(mut first: [Vec<u32>; 3], second: [Vec<u32>; 3]) -> [Vec<u32
     first
 }
 fn histogram_block(mut bins: [Vec<u32>; 3], bytes: &[u8]) -> [Vec<u32>; 3] {
-    for pixel in bytes.chunks_exact(4) {
+    for pixel in bytes.as_chunks::<4>().0 {
         if pixel[3] != 0 {
             for channel in 0..3 {
                 bins[channel][pixel[channel] as usize] += 1;

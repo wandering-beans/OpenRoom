@@ -21,6 +21,8 @@ struct OpenRoomFrame {
 #define OPENROOM_RT_API
 #endif
 extern "C" {
+using OpenRoomNefDecoder = int (*)(const char*, size_t, uint16_t*, uint32_t, uint32_t);
+OPENROOM_RT_API void openroom_rt_set_nef_decoder(OpenRoomNefDecoder decoder);
 OPENROOM_RT_API int openroom_rt_init(const char* data, const char* cache);
 OPENROOM_RT_API void* openroom_rt_open(const char* source, const float* rgba, uint32_t width, uint32_t height, uint32_t bound);
 OPENROOM_RT_API void* openroom_rt_reopen(void* session, uint32_t bound);

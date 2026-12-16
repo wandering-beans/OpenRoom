@@ -1,6 +1,6 @@
 //! Sequential isolated workers bound peak memory; completed outputs survive cancellation.
 use crate::{AppState, Catalog, Reply, work};
-use advanced_explorer_develop::{ExportOptions, Settings};
+use openroom_develop::{ExportOptions, Settings};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -149,7 +149,7 @@ pub fn publish(temporary: &Path, destination: &Path) -> Result<()> {
 /// Copy original bytes to a separate file, including on volumes without hard links.
 pub(crate) fn copy_raw(source: &Path, folder: &Path, cancelled: &dyn Fn() -> bool) -> Result<PathBuf> {
     use std::io::{Read, Write};
-    ensure!(advanced_explorer_media::is_raw(source), "RAWファイルではありません");
+    ensure!(openroom_media::is_raw(source), "RAWファイルではありません");
     let stem = source.file_stem().and_then(|s| s.to_str()).context("Invalid RAW filename")?;
     let ext = source.extension().and_then(|s| s.to_str()).context("Invalid RAW extension")?;
     let mut input = std::fs::File::open(source)?;
@@ -205,7 +205,7 @@ pub fn export_to(
     let output = temporary.path().join("image");
     let recipe = temporary.path().join("recipe.json");
     std::fs::write(&recipe, serde_json::to_vec(settings)?)?;
-    let calibration = advanced_explorer_media::is_raw(source).then(|| {
+    let calibration = openroom_media::is_raw(source).then(|| {
         crate::library_previews::CameraMatch::lookup(catalog_photo.0, catalog_photo.1, source)
     }).flatten().filter(|matched| matched.gain.is_some());
     let gain = calibration.as_ref().and_then(|matched| matched.gain);
@@ -224,7 +224,7 @@ pub fn export_to(
     }
     #[cfg(test)]
     {
-        advanced_explorer_develop::export_source_with_calibration(
+        openroom_develop::export_source_with_calibration(
             source, settings, &output, format, options, gain,
         )?;
     }

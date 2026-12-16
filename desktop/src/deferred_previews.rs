@@ -1,5 +1,5 @@
 //! Edited library images are released only when the selected photo changes.
-use crate::{AppState, Catalog, Reply, work};
+use crate::{AppState, Catalog, Reply};
 use std::sync::{
     Mutex,
     atomic::{AtomicI64, AtomicUsize, Ordering},
@@ -69,26 +69,26 @@ pub async fn set_preview_photo(
     state: State<'_, AppState>,
     id: i64,
 ) -> Reply<()> {
-    let state = (*state).clone();
-    let selection = state
-        .library
-        .updates
-        .selection
-        .fetch_add(1, Ordering::SeqCst)
-        + 1;
-    work(move || {
-        let catalog = Catalog::open(&state.db)?;
-        catalog.detail(id)?;
-        let mut worker = state.library.updates.worker.lock().unwrap();
-        if selection != state.library.updates.selection.load(Ordering::SeqCst) { return Ok(()); }
-        if state.library.updates.active.swap(id, Ordering::SeqCst) == id { return Ok(()); }
-        state.library.updates.interrupt();
+    let copied = (*state).clone();
+    let selection = state.library.updates.selection.fetch_add(1, Ordering::SeqCst) + 1;
+    state.catalog_work(move |catalog| {
+        let updates = &copied.library.updates;
+        if selection != updates.selection.load(Ordering::SeqCst) { return Ok(()); }
+        catalog.require_photo(id)?;
+        let mut worker = updates.worker.lock().unwrap();
+        if selection != updates.selection.load(Ordering::SeqCst)
+            || updates.active.load(Ordering::SeqCst) == id
+        {
+            return Ok(());
+        }
+        updates.interrupt();
         catalog.release_preview_updates(id)?;
-        if worker.running || catalog.pending_preview_updates()?.is_empty() { return Ok(()); }
+        updates.active.store(id, Ordering::SeqCst);
+        if worker.running || !catalog.has_pending_preview_updates()? { return Ok(()); }
         worker.running = true;
         drop(worker);
         std::thread::spawn(move || {
-            let result = drain(&state, |id| { let _ = app.emit("library-preview-updated", id); });
+            let result = drain(&copied, |id| { let _ = app.emit("library-preview-updated", id); });
             if let Err(error) = result {
                 let _ = app.emit("library-preview-failed", format!("設定は保存済みです。一覧画像の更新を保留しました。\n{error}"));
             }
@@ -168,9 +168,8 @@ fn drain_pending(state: &AppState, updated: impl Fn(i64)) -> anyhow::Result<Opti
                 continue;
             }
             let result = result.and_then(|_| {
-                let current_stamp = catalog.preview_stamp(id)?;
-                Ok(catalog.library_preview(id)?.is_some_and(|record| {
-                    record.stamp == current_stamp && record.data.is_some()
+                Ok(catalog.preview_snapshot(id)?.is_some_and(|photo| {
+                    photo.record.is_some_and(|record| record.stamp == photo.stamp && record.data.is_some())
                 }))
             });
             if matches!(result, Ok(true)) {

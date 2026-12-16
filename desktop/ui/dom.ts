@@ -21,9 +21,7 @@ interface Controls {
   'cancel': HTMLButtonElement;
   'relink-dialog': HTMLDialogElement;
   'relink-cancel': HTMLButtonElement;
-  'catalog-copy': HTMLButtonElement;
   'catalog-location': HTMLButtonElement;
-  'catalog-manage': HTMLDetailsElement;
   'catalog-new': HTMLButtonElement;
   'catalog-open': HTMLButtonElement;
   'catalog-setup-new': HTMLButtonElement;

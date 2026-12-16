@@ -69,8 +69,9 @@ def main():
             destination = notices / 'vcpkg' / copyright.parent.name
             destination.mkdir(parents=True)
             shutil.copy2(copyright, destination / 'copyright')
+        identifier = json.loads((root / 'desktop/tauri.conf.json').read_text(encoding='utf-8'))['identifier']
         (staging / 'openroom-install-target').write_text(
-            'local.advanced-explorer.desktop/windows-x86_64/nsis\n', encoding='utf-8')
+            f'{identifier}/windows-x86_64/nsis\n', encoding='utf-8')
         # Replace only this generated resource directory, never the installed app or user data.
         if target.exists():
             if target.is_symlink() or target.resolve().parent != (root / '.tools').resolve():

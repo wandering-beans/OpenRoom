@@ -1,0 +1,60 @@
+diff --git a/rtengine/rawimage.cc b/rtengine/rawimage.cc
+--- a/rtengine/rawimage.cc
++++ b/rtengine/rawimage.cc
+@@ -146,6 +146,7 @@
+ 
+ 
+ extern MyMutex *librawMutex;
++extern int (*openroomNefDecoder)(const char*, size_t, uint16_t*, uint32_t, uint32_t);
+ 
+ 
+ RawImage::RawImage(const Glib::ustring &name)
+@@ -883,6 +884,7 @@
+     }
+ 
+     if (loadData) {
++        std::unique_ptr<ushort[]> nefMosaic;
+ 
+         use_camera_wb = 1;
+         shrink = 0;
+@@ -927,7 +929,19 @@
+             if (err) {
+                 return err;
+             }
+-            {
++            // LibRaw recognizes Nikon HE/HE* but its unpacker returns FILE_UNSUPPORTED.
++            // Keep its metadata and supply just the missing integer Bayer samples.
++            if (openroomNefDecoder && !strcmp(libraw->unpack_function_name(), "nikon_he_load_raw()")) {
++                const size_t count = size_t(raw_width) * raw_height;
++                if (!isBayer() || !count || count > 120000000 || ifp->size <= 0 ||
++                    width + left_margin > raw_width || height + top_margin > raw_height) {
++                    return LIBRAW_FILE_UNSUPPORTED;
++                }
++                nefMosaic.reset(new ushort[count]);
++                if (!openroomNefDecoder(ifp->data, ifp->size, nefMosaic.get(), raw_width, raw_height)) {
++                    return LIBRAW_FILE_UNSUPPORTED;
++                }
++            } else {
+ #ifdef LIBRAW_USE_OPENMP
+                 MyMutex::MyLock lock(*librawMutex);
+ #endif
+@@ -949,7 +963,18 @@
+ 
+             auto &rd = libraw->imgdata.rawdata;
+             raw_image = rd.raw_image;
+-            if (rd.float_image) {
++            if (nefMosaic) {
++                // Match raw2image's active area and channel layout, including both greens.
++                raw_image = nefMosaic.get();
++                image_from_float.reset(new std::remove_pointer<dcrawImage_t>::type[size_t(width) * height]());
++                image = image_from_float.get();
++                for (int y = 0; y < height; ++y) {
++                    const auto row = raw_image + (y + top_margin) * raw_width + left_margin;
++                    for (int x = 0; x < width; ++x) {
++                        image[y * width + x][FC(y, x)] = row[x];
++                    }
++                }
++            } else if (rd.float_image) {
+                 float_raw_image = new float[raw_width * raw_height];
+                 for (int y = 0; y < raw_height; ++y) {
+                     for (int x = 0; x < raw_width; ++x) {

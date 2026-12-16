@@ -1,6 +1,6 @@
 //! A trial owns its private files until the user accepts or discards it.
-use crate::{AppState, Catalog, Reply, media, prepare_render, work};
-use advanced_explorer_develop::Settings;
+use crate::{AppState, Reply, media, work};
+use openroom_develop::Settings;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -89,13 +89,7 @@ pub struct Comparison {
 }
 
 fn current(state: &AppState, id: i64) -> Result<crate::RenderRequest> {
-    prepare_render(
-        state.db.clone(),
-        state.cache.clone(),
-        state.renderer.clone(),
-        id,
-        4096,
-    )
+    state.with_catalog(|catalog| state.original(catalog, id))
 }
 
 fn ai_settings(mut settings: Settings) -> Settings {
@@ -137,9 +131,9 @@ pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, t
         ensure!(!obsolete(), "Cancelled");
         settings.validate()?;
         state.library.with_private_workspace(|| {
-            let request = current(&state, id)?;
+            let request = current(state, id)?;
             ensure!(
-                advanced_explorer_media::is_raw(&request.source),
+                openroom_media::is_raw(&request.source),
                 "AIノイズ除去にはBayer配列のRAWが必要です。"
             );
             let directory = tempfile::Builder::new()
@@ -165,7 +159,7 @@ pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, t
             let metrics =
                 media::run_worker_with_timeout(command, None, &obsolete, Duration::from_secs(900))?;
             ensure!(
-                current(&state, id)?.image == request.image,
+                current(state, id)?.image == request.image,
                 "生成中に原本が変更されました。"
             );
             let comparison = Comparison {
@@ -220,18 +214,19 @@ pub(crate) fn accept_trial(state: &AppState, denoise: &DenoiseState, id: i64, to
             .and_then(|trial| trial.candidate.as_ref())
             .filter(|candidate| candidate.id == id)
             .context("比較結果が見つかりません。もう一度実行してください。")?;
-        let request = current(&state, id)?;
-        ensure!(
-            request.image == candidate.key,
-            "プレビューの生成後に原本が変更されました。"
-        );
-        let catalog = Catalog::open(&state.db)?;
-        let copy = catalog.save_denoised_copy(
-            id,
-            &request.source,
-            &candidate.directory.path().join("result.dng"),
-            &ai_settings(candidate.settings.clone()).catalog_recipe()?,
-        )?;
+        let copy = state.with_catalog(|catalog| {
+            let request = state.original(catalog, id)?;
+            ensure!(
+                request.image == candidate.key,
+                "プレビューの生成後に原本が変更されました。"
+            );
+            catalog.save_denoised_copy(
+                id,
+                &request.source,
+                &candidate.directory.path().join("result.dng"),
+                &ai_settings(candidate.settings.clone()).catalog_recipe()?,
+            )
+        })?;
         guard.take();
         Ok(copy)
     })
@@ -309,7 +304,7 @@ pub fn run_worker(
                 continue;
             }
             let (frame, _) = develop::render_source_preview(path, 0, &recipe, None, &|| false)?;
-            advanced_explorer_media::write_preview(&directory.join(name), &frame.image)?;
+            openroom_media::write_preview(&directory.join(name), &frame.image)?;
         }
     }
     #[cfg(target_os = "macos")]

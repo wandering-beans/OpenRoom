@@ -32,7 +32,7 @@ fn remember_preview(tx: &Transaction<'_>, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn remove_root(tx: &Transaction<'_>, id: i64) -> Result<usize> {
+fn remove_root(tx: &Transaction<'_>, id: i64) -> Result<usize> {
     let count = tx.execute("DELETE FROM items WHERE root_id=?", [id])?;
     ensure!(
         tx.execute("DELETE FROM roots WHERE id=?", [id])? == 1,

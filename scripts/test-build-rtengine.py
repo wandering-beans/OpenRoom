@@ -85,14 +85,22 @@ class BuildTests(unittest.TestCase):
             source = root / "preview"
             original = "".join(f"line {i}\n" for i in range(20))
             source.write_bytes(original.encode())
-            subprocess.run([*git, "add", "preview"], check=True)
+            lens = root / "lens"
+            lens.write_bytes(original.encode())
+            subprocess.run([*git, "add", "preview", "lens"], check=True)
             subprocess.run([*git, "-c", "user.email=test@example.org", "-c", "user.name=test",
                             "commit", "--no-gpg-sign", "-qm", "base"], check=True)
             first, second = root / "first.patch", root / "second.patch"
             intermediate = original.replace("line 2\n", "early fix\n")
             source.write_bytes(intermediate.encode())
+            # The insertion repeats the surrounding context, so Git can reapply it
+            # after the second patch changes the inserted function (lens-batch/rgb).
+            batch = original.replace("line 5\n", "batch\nline 2\nline 3\nline 4\nline 5\n")
+            lens.write_bytes(batch.encode())
             first.write_bytes(subprocess.check_output([*git, "diff"]))
-            subprocess.run([*git, "add", "preview"], check=True)
+            subprocess.run([*git, "add", "preview", "lens"], check=True)
+            final_lens = batch.replace("batch", "rgb").encode()
+            lens.write_bytes(final_lens)
             previous = intermediate.replace("line 3\n", "later fix\n")
             latest = previous.replace("line 17\n", "new fix\n")
             source.write_bytes(latest.encode())
@@ -101,6 +109,7 @@ class BuildTests(unittest.TestCase):
                 source.write_bytes(data.encode())
                 build.apply_engine_patches(root, [first, second])
                 self.assertEqual(source.read_bytes(), latest.encode())
+                self.assertEqual(lens.read_bytes(), final_lens)
             conflict = latest.replace("early fix", "local edit")
             source.write_bytes(conflict.encode())
             with self.assertRaisesRegex(RuntimeError, "outside the recorded patches"):

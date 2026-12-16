@@ -10,6 +10,7 @@ module.exports = async function testLanguage(page, url) {
   await preferences();
   await page.locator('#preferences-dialog[open]').waitFor();
   assert.equal(await page.locator('#settings-general').isVisible(), true);
+  assert.equal(await page.locator('#catalog-copy').count(), 0, 'there is no catalog to copy during setup');
   await page.click('#preferences-license');
   assert.ok((await page.locator('#legal-notice').innerText()).includes('取得経路を問わず'));
   await page.locator('#legal-notice summary').click();
@@ -49,12 +50,13 @@ module.exports = async function testLanguage(page, url) {
   assert.equal(await page.locator('#app-shell').evaluate(shell => shell.inert), true, 'startup still blocks workspace shortcuts');
   await page.goto(url); await ready();
   assert.equal(await page.locator('#preferences-open').count(), 0);
-  await page.locator('.catalog-panel').evaluate(element => element.open = true);
   assert.equal(await page.locator('#all').isVisible(), true);
-  assert.equal(await page.locator('#catalog-open').isVisible(), false);
-  await page.click('#catalog-manage > summary');
-  for (const id of ['catalog-open','catalog-new','catalog-copy','catalog-location']) assert.equal(await page.locator('#'+id).isVisible(), true);
+  assert.deepEqual(await page.locator('.catalog-actions button:visible').evaluateAll(buttons => buttons.map(b => b.id)),
+    ['catalog-open', 'catalog-new', 'catalog-location']);
+  assert.equal(await page.locator('#sidebar #catalog-copy').count(), 0);
+  assert.equal(await page.locator('#catalog-name').getAttribute('title'), '/catalogs/catalog.db');
   await preferences();
+  assert.equal(await page.locator('#settings-general #catalog-copy').isVisible(), true);
   await page.evaluate(() => window.failLanguage = true);
   await page.selectOption('#ui-language','en');
   await page.waitForFunction(() => document.querySelector('#language-status').textContent.includes('Injected'));
@@ -83,6 +85,9 @@ module.exports = async function testLanguage(page, url) {
   assert.equal(await page.locator('#module-library').textContent(), 'Library');
   assert.equal(await page.locator('#module-develop').textContent(), 'Develop');
   assert.equal(await page.locator('#all > span').first().textContent(), 'All Photos');
+  assert.equal(await page.locator('#catalog-open').getAttribute('aria-label'), 'Open an Existing Catalog');
+  assert.match(await page.locator('#catalog-new').getAttribute('title'), /Create a Catalog\n.*restarts OpenRoom/);
+  assert.match(await page.locator('#catalog-location').getAttribute('aria-label'), /^Show in (Finder|File Explorer|File Manager)$/);
   await page.evaluate(() => window.listeners['library-preview-failed']({
     payload: '設定は保存済みです。一覧画像の更新を保留しました。\n原本を開けません。保存場所とアクセス権を確認し、ライブラリで「再読み込み」を押してください：夜景.jpg',
   }));

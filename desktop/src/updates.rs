@@ -151,7 +151,7 @@ fn installed_appimage(executable: &Path) -> bool {
     let env = tauri::Env::default();
     let (Some(image), Some(directory)) = (env.appimage, env.appdir) else { return false };
     let image = Path::new(&image);
-    let binary = Path::new(&directory).join("usr/bin/advanced-explorer-desktop");
+    let binary = Path::new(&directory).join(concat!("usr/bin/", env!("CARGO_PKG_NAME")));
     let mut header = [0; 64];
     image.is_absolute() && std::fs::canonicalize(binary).is_ok_and(|path| path == executable)
         && std::fs::File::open(image).and_then(|mut f| f.read_exact(&mut header)).is_ok()
@@ -169,10 +169,10 @@ fn installed_application(executable: &Path, target: &str) -> bool {
         "windows-x86_64" => executable.parent().is_some_and(|directory| {
             executable
                 .file_name()
-                .is_some_and(|name| name == "advanced-explorer-desktop.exe")
+                .is_some_and(|name| name == concat!(env!("CARGO_PKG_NAME"), ".exe"))
                 && directory.join("uninstall.exe").is_file()
                 && std::fs::read_to_string(directory.join("openroom-install-target")).is_ok_and(
-                    |marker| marker.trim() == "local.advanced-explorer.desktop/windows-x86_64/nsis",
+                    |marker| marker.trim().strip_suffix("/windows-x86_64/nsis") == Some(crate::profile::APP_ID),
                 )
         }),
         _ => false,

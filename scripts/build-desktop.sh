@@ -11,8 +11,8 @@ if [ "$(uname -m)" = arm64 ]; then python3 scripts/prepare-ai-denoise.py; fi
 export MACOSX_DEPLOYMENT_TARGET=14.0
 mkdir -p "$(dirname "$destination")"
 npm --prefix desktop run build
-python3 scripts/cargo-release.py build --manifest-path desktop/Cargo.toml --release --features custom-protocol --locked
-python3 scripts/cargo-release.py build --manifest-path desktop/cli/Cargo.toml --release --locked
+python3 scripts/cargo-release.py build --release --locked -p openroom-desktop -p openroomctl \
+  --features openroom-desktop/custom-protocol
 target_dir=$(./scripts/cargo-local.sh metadata --manifest-path desktop/Cargo.toml --format-version 1 --no-deps --locked | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
 mkdir -p dist
 staging=$(mktemp -d dist/.openroom-build.XXXXXX)
@@ -20,7 +20,7 @@ staging=$(mktemp -d dist/.openroom-build.XXXXXX)
 trap 'if [ ! -d "$staging/previous.app" ]; then rm -rf "$staging"; fi' EXIT
 app="$staging/OpenRoom.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$target_dir/release/advanced-explorer-desktop" "$app/Contents/MacOS/OpenRoom"
+cp "$target_dir/release/openroom-desktop" "$app/Contents/MacOS/OpenRoom"
 cp "$target_dir/release/openroomctl" "$app/Contents/MacOS/openroomctl"
 codesign --force --sign - "$app/Contents/MacOS/openroomctl"
 python3 - "$app" <<'PYTHON'

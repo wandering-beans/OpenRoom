@@ -142,13 +142,13 @@ npm --prefix desktop ci
 npm --prefix desktop run build
 $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build/home" + [char]31 + "--remap-path-prefix=" + (Get-Location).Path + "=/source/OpenRoom"
 cargo build --release --features custom-protocol --manifest-path desktop/Cargo.toml --locked
-cargo build --bin advanced-explorer --locked
+cargo build --example import_fixture --locked
 $stage = ".tools/perf-after"  # 修正前は .tools/perf-before
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 $native = (& $env:OPENROOM_PYTHON scripts/build-rtengine.py) | ConvertFrom-Json
 @($native.library) + @($native.runtime) | ForEach-Object { Copy-Item -LiteralPath $_ -Destination $stage }
 Copy-Item -LiteralPath $native.data -Destination "$stage/rtengine" -Recurse
-Copy-Item -LiteralPath target/release/advanced-explorer-desktop.exe -Destination $stage
+Copy-Item -LiteralPath target/release/openroom-desktop.exe -Destination $stage
 ```
 
 17枚の公開RAWは `python scripts/fetch-media-fixtures.py .tools/raw-assets` で取得できる。ZRの公開NEF 6枚は測定条件に記載した配布元から取得し、`.tools/raw-zr` に置く。SHA-256は測定データで照合できる。
@@ -156,14 +156,14 @@ Copy-Item -LiteralPath target/release/advanced-explorer-desktop.exe -Destination
 以下は修正後のチェックアウトで実行する。既存の2つの実行ファイルと同じRAWフォルダーを指定する。ベンチマーク用の環境変数が残っていないPowerShellで実行する。プレビュー未生成の一時カタログを毎回作り、試験用の複製を終了時に消去する。出力はJSON Lines。
 
 ```powershell
-$cli = "target/debug/advanced-explorer.exe"
+$fixture = "target/debug/examples/import_fixture.exe"
 $raw = ".tools/raw-assets"
 $zr = ".tools/raw-zr"
-$before = ".tools/perf-before/advanced-explorer-desktop.exe"
-$after = ".tools/perf-after/advanced-explorer-desktop.exe"
+$before = ".tools/perf-before/openroom-desktop.exe"
+$after = ".tools/perf-after/openroom-desktop.exe"
 $env:AE_BENCH_FORMATS = "avif,jpeg,jpeg,avif"
-node scripts/benchmark-raw-import.cjs $before $cli $raw $zr
-node scripts/benchmark-raw-import.cjs $after $cli $raw $zr
+node scripts/benchmark-raw-import.cjs $before $fixture $raw $zr
+node scripts/benchmark-raw-import.cjs $after $fixture $raw $zr
 ```
 
 現像を測るときは `AE_BENCH_FORMATS=avif` と `AE_BENCH_UI=1` を設定する。直後の入力はさらに `AE_BENCH_IMMEDIATE=1`。復旧試験は `AE_BENCH_RECOVERY=1` で、強制終了する対象は起動した試験用プロセスツリー。実機のメニュー・パン・切り抜き・マスクは `AE_BENCH_INTERACTIONS=1`。処理別のCSVは `AE_PREVIEW_TIMINGS` にあらかじめ作成した空フォルダーの絶対パスを指定する。

@@ -1018,6 +1018,14 @@ public:
 };
 }
 
+namespace rtengine {
+OpenRoomNefDecoder openroomNefDecoder = nullptr;
+}
+
+extern "C" void openroom_rt_set_nef_decoder(OpenRoomNefDecoder decoder) {
+    openroomNefDecoder = decoder;
+}
+
 extern "C" int openroom_rt_init(const char* data, const char* cache) {
     try {
         Diagnostics diagnostics;

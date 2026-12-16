@@ -134,14 +134,7 @@ async fn measure_balance(
             let switched = || selection.load(Ordering::SeqCst) != version;
             let cancelled = || switched() || generation.load(Ordering::SeqCst) != ticket;
             ensure!(!cancelled(), "現像対象が変更されました。");
-            let request = request(
-                state.db.clone(),
-                state.cache.clone(),
-                state.renderer.clone(),
-                id,
-                &settings,
-                1600,
-            )?;
+            let request = request(&state, id, &settings, 1600)?;
             // Use the same crop, lens and orientation as the image under the pointer.
             let mut probe = Settings {
                 crop: settings.crop,
@@ -249,15 +242,8 @@ mod tests {
         let app = tauri::test::mock_app();
         app.manage((*state).clone());
         let develop = DevelopState::new().unwrap();
-        if !advanced_explorer_media::is_raw(path) {
-            let req = request(
-                state.db.clone(),
-                state.cache.clone(),
-                state.renderer.clone(),
-                id,
-                &settings,
-                1600,
-            )
+        if !openroom_media::is_raw(path) {
+            let req = request(&state, id, &settings, 1600)
             .unwrap();
             remember_base(
                 engine::prepare(path, 1600).unwrap(),

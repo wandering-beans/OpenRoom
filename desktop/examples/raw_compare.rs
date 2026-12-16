@@ -1,5 +1,5 @@
 //! Local reference comparison helper; never changes input files or catalogs.
-use advanced_explorer_develop as engine;
+use openroom_develop as engine;
 use std::path::Path;
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().collect();

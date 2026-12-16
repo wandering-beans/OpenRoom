@@ -100,25 +100,6 @@ impl Catalog {
             }
         }
     }
-    pub fn apply_develop_batch(
-        &mut self,
-        ids: &[i64],
-        patch: &serde_json::Value,
-        label: &str,
-    ) -> Result<()> {
-        self.apply_develop_batch_with_adjustments(ids, patch, label, |_| false).map(|_| ())
-    }
-
-    pub fn apply_develop_batch_with_adjustments(
-        &mut self,
-        ids: &[i64],
-        patch: &serde_json::Value,
-        label: &str,
-        is_adjusted: impl Fn(&str) -> bool,
-    ) -> Result<Vec<i64>> {
-        self.apply_develop_batch_with_reader(ids, patch, label, is_adjusted, |recipe| Ok(serde_json::from_str(recipe)?))
-    }
-
     pub fn apply_develop_batch_with_reader(
         &mut self, ids: &[i64], patch: &serde_json::Value, label: &str,
         is_adjusted: impl Fn(&str) -> bool, read: impl Fn(&str) -> Result<serde_json::Value>,
@@ -294,18 +275,20 @@ mod tests {
             .save_develop_recipe(ids[0], r#"{"version":1,"contrast":20}"#, 0)
             .unwrap();
         let patch = serde_json::json!({"exposure":1.25});
+        let read = |recipe: &str| Ok(serde_json::from_str(recipe)?);
         assert!(
             catalog
-                .apply_develop_batch(&[ids[0], i64::MAX], &patch, "同期")
+                .apply_develop_batch_with_reader(&[ids[0], i64::MAX], &patch, "同期", |_| false, read)
                 .is_err()
         );
         assert_eq!(catalog.develop_recipe(ids[0]).unwrap().1, 1);
         assert_eq!(catalog.develop_history(ids[0], None).unwrap().len(), 2);
-        catalog.apply_develop_batch(&ids, &patch, "同期").unwrap();
+        catalog.apply_develop_batch_with_reader(&ids, &patch, "同期", |_| false, read).unwrap();
         // Only the first photo keeps another adjustment when exposure is reset.
-        let adjusted = catalog.apply_develop_batch_with_adjustments(
+        let adjusted = catalog.apply_develop_batch_with_reader(
             &ids, &serde_json::json!({"exposure":0}), "同期",
             |recipe| serde_json::from_str::<serde_json::Value>(recipe).unwrap()["contrast"] == 20,
+            read,
         ).unwrap();
         assert_eq!(adjusted, [ids[0]]);
         let saved: serde_json::Value =

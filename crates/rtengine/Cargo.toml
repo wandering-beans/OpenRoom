@@ -1,5 +1,5 @@
 [package]
-name = "advanced-explorer-rtengine"
+name = "openroom-rtengine"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
@@ -8,6 +8,7 @@ links = "openroom_rtengine"
 [dependencies]
 anyhow = "1"
 image = { version = "0.25", default-features = false }
+ticoraw = "0.2"
 
 [build-dependencies]
 serde_json = "1"

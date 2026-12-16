@@ -1,4 +1,4 @@
-use advanced_explorer::*;
+use openroom_catalog::*;
 use anyhow::{Result, ensure};
 use serde_json::json;
 use std::{

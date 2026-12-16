@@ -1,6 +1,6 @@
 //! Synthetic catalog footprint and save latency. Run in release mode.
-use advanced_explorer::{Catalog, Query};
-use advanced_explorer_develop::Settings;
+use openroom_catalog::{Catalog, Query};
+use openroom_develop::Settings;
 use anyhow::Result;
 use serde_json::json;
 use std::{sync::atomic::AtomicBool, time::Instant};

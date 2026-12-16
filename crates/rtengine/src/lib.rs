@@ -79,6 +79,9 @@ struct Frame {
     link(name = "openroom_rtengine", kind = "raw-dylib")
 )]
 unsafe extern "C" {
+    fn openroom_rt_set_nef_decoder(
+        decoder: unsafe extern "C" fn(*const c_char, usize, *mut u16, u32, u32) -> i32,
+    );
     fn openroom_rt_init(data: *const c_char, cache: *const c_char) -> i32;
     fn openroom_rt_open(
         source: *const c_char,
@@ -130,6 +133,48 @@ pub fn raster_temperature(source: &Path) -> Result<Option<f32>> {
     let kelvin = unsafe { openroom_rt_raster_temperature(path.as_ptr()) } as f32;
     Ok((kelvin.is_finite() && (2000. ..=60000.).contains(&kelvin)).then_some(kelvin))
 }
+
+// The native loader lends us the NEF and a separate width*height output buffer for this call.
+unsafe extern "C" fn decode_nef_he(
+    data: *const c_char,
+    len: usize,
+    output: *mut u16,
+    width: u32,
+    height: u32,
+) -> i32 {
+    let count = u64::from(width) * u64::from(height);
+    if data.is_null()
+        || output.is_null()
+        || !(1..=MAX_PIXELS).contains(&count)
+        || !(1..=1024 * 1024 * 1024).contains(&len)
+    {
+        return 0;
+    }
+    std::panic::catch_unwind(|| {
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
+        let Ok(info) = ticoraw::inspect_nef(bytes) else {
+            return 0;
+        };
+        if info.codec != ticoraw::RawCodec::TicoRaw
+            || (info.width, info.height) != (width as usize, height as usize)
+        {
+            return 0;
+        }
+        let Ok(raw) = ticoraw::decode_nef(bytes) else {
+            return 0;
+        };
+        let image = raw.image;
+        if (image.width, image.height) != (info.width, info.height)
+            || image.pixels.len() != count as usize
+        {
+            return 0;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(image.pixels.as_ptr(), output, image.pixels.len()) };
+        1
+    })
+    .unwrap_or(0)
+}
+
 fn initialize() -> Result<()> {
     let _guard = ENGINE
         .lock()
@@ -166,6 +211,7 @@ fn initialize() -> Result<()> {
         "{}",
         error()
     );
+    unsafe { openroom_rt_set_nef_decoder(decode_nef_he) };
     Ok(())
 }
 
@@ -356,6 +402,60 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_nef_does_not_write_partial_samples() {
+        let truncated = b"II*\0\x08\0\0\0";
+        let mut samples = [123_u16; 4];
+        for (width, height) in [(2, 2), (0, 0), (u32::MAX, u32::MAX)] {
+            let decoded = unsafe {
+                decode_nef_he(
+                    truncated.as_ptr().cast(),
+                    truncated.len(),
+                    samples.as_mut_ptr(),
+                    width,
+                    height,
+                )
+            };
+            assert_eq!(decoded, 0);
+            assert_eq!(samples, [123; 4]);
+        }
+    }
+
+    #[test]
+    #[ignore = "set AE_Z8_SAMPLES to the directory containing raw.pixls.us 6616/6617/6618.NEF"]
+    fn z8_high_efficiency_and_lossless_keep_the_raw_develop_path() {
+        use ticoraw::NikonCompression::{HighEfficiency, HighEfficiencyStar, Lossless};
+
+        let dir = std::path::PathBuf::from(std::env::var_os("AE_Z8_SAMPLES").unwrap());
+        for (name, mode) in [
+            ("6616.NEF", HighEfficiency),
+            ("6617.NEF", Lossless),
+            ("6618.NEF", HighEfficiencyStar),
+        ] {
+            let source = dir.join(name);
+            let info = ticoraw::inspect_nef(&std::fs::read(&source).unwrap()).unwrap();
+            assert_eq!(info.compression, Some(mode), "{name}");
+            let mut session = Session::open(&source, None, 384).unwrap();
+            assert_eq!(session.source_size(), (8272, 5512), "{name}");
+            let preview = session.render(&Adjustments::default()).unwrap();
+            assert!(preview.auto_ca_supported, "{name}");
+            assert!(preview.camera.contains("Z 8"), "{}", preview.camera);
+            assert!(preview.temperature > 0. && preview.green > 0.);
+            let mean = |pixels: &Rgba32FImage| {
+                pixels.pixels().map(|p| p[1] as f64).sum::<f64>() / pixels.pixels().len() as f64
+            };
+            let adjusted = session
+                .render(&Adjustments {
+                    exposure: 1.,
+                    ..Default::default()
+                })
+                .unwrap();
+            let before = mean(&preview.pixels);
+            assert!(before > 0. && mean(&adjusted.pixels) > before, "{name}");
+        }
+    }
+
     #[test]
     fn validates_every_native_sample_including_the_last_partial_block() {
         let mut samples = [f32::MAX; 513];

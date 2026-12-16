@@ -676,7 +676,7 @@ async function run() {
             }
             if (command === 'set_develop_prefetch') return;
             if (command === 'cancel_preview') return window.calls.length;
-            if (command === 'arm_close_guard' || command === 'close_window' || command === 'cancel_develop_preview' || command === 'reveal' || command === 'reveal_catalog') return;
+            if (command === 'arm_close_guard' || command === 'close_window' || command === 'cancel_develop_preview' || command === 'reveal' || command === 'reveal_folder' || command === 'reveal_catalog') return;
             throw Error('Unexpected command ' + command);
           },
         },
@@ -1929,12 +1929,13 @@ async function run() {
     await page.click('#film-previous');
     await page.waitForFunction(() => document.querySelector('#develop-exposure-value').value === '2.25');
     await exposure(1.75);
-    await page.locator('#catalog-manage').evaluate(panel => panel.open = true);
+    await page.evaluate(() => window.listeners['open-preferences']({payload:null}));
     await page.click('#catalog-copy');
     await page.waitForFunction(() => document.querySelector('#status').textContent.includes('/backups/catalog-copy.openroom'));
     assert.equal(await page.evaluate(async () => (await __TAURI__.core.invoke('get_develop', {id:1})).settings.exposure), 1.75, 'snapshot must flush pending edits');
     await page.click('#catalog-location');
-    assert.equal(await page.locator('#catalog-location').getAttribute('title'), '/catalogs/catalog.db');
+    assert.equal(await page.locator('#catalog-name').getAttribute('title'), '/catalogs/catalog.db');
+    assert.ok(await page.evaluate(() => calls.some(call => call.command === 'reveal_catalog')));
     await exposure(2.5);
     await page.evaluate(() => window.listeners['close-requested']());
     assert.equal(await page.evaluate(async () => (await __TAURI__.core.invoke('get_develop', {id:1})).settings.exposure), 2.5, 'normal close must flush the latest edit');
@@ -2722,7 +2723,6 @@ async function run() {
     assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'scan').length), cancelStart + 1, 'cancelled picker starts no scan');
     await page.evaluate(() => {window.catalogChoice = '/catalogs/new.openroom';});
     await page.locator('.catalog-panel').evaluate(panel => panel.open = true);
-    await page.locator('#catalog-manage').evaluate(panel => panel.open = true);
     await page.click('#catalog-new');
     await page.waitForFunction(() => calls.some(call => call.command === 'restart_catalog'));
     assert.equal(await page.evaluate(() => document.querySelector('#workspace').inert), true, 'block old catalog interactions until restart');

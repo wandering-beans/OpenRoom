@@ -1,4 +1,4 @@
-use advanced_explorer::*;
+use openroom_catalog::*;
 use std::sync::atomic::AtomicBool;
 use tempfile::TempDir;
 fn setup() -> (TempDir, TempDir, Catalog) {
@@ -433,7 +433,8 @@ fn stale_cursor_atomic_annotations_backup_and_roots() {
     let restored = Catalog::open(&backup).unwrap();
     assert_eq!(restored.detail(id).unwrap().memo, "memo");
     restored.check().unwrap();
-    c.remove_root(c.roots().unwrap()[0].id).unwrap();
+    let root_id = c.roots().unwrap()[0].id;
+    c.remove_catalog_items(&removal::Removal::Folder { root_id, path: String::new() }, |_| Ok(())).unwrap();
     assert_eq!(c.count(&Query::default()).unwrap(), 0);
     assert!(root.path().join("0.jpg").exists());
     c.check().unwrap();
@@ -855,7 +856,7 @@ fn photo_formats_only_and_case_insensitive_extensions() {
     scan(&mut c);
     assert_eq!(
         c.count(&Query::default()).unwrap(),
-        advanced_explorer::SUPPORTED_EXTENSIONS.len() as i64
+        openroom_catalog::SUPPORTED_EXTENSIONS.len() as i64
     );
     assert_eq!(
         c.count(&Query {

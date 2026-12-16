@@ -1,4 +1,4 @@
-use advanced_explorer_develop::{self as engine, PreviewRenderer, Settings, WorkingImage};
+use openroom_develop::{self as engine, PreviewRenderer, Settings, WorkingImage};
 use serde_json::json;
 
 fn compare_slider_sequence(working: WorkingImage) {

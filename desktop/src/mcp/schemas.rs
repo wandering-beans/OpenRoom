@@ -27,7 +27,7 @@ fn build_tools() -> Vec<Tool> {
         }),
         &[],
     );
-    let defaults = serde_json::to_value(advanced_explorer_develop::Settings::default()).unwrap();
+    let defaults = serde_json::to_value(openroom_develop::Settings::default()).unwrap();
     let properties = defaults
         .as_object()
         .unwrap()
@@ -41,7 +41,7 @@ fn build_tools() -> Vec<Tool> {
                 Value::String(_) => "string",
                 _ => "object",
             };
-            use advanced_explorer_develop::film::FilmLook::*;
+            use openroom_develop::film::FilmLook::*;
             let mut field = match name.as_str() {
                 "film_look" => json!({
                     "type": ["string", "null"],

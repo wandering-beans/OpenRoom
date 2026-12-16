@@ -1,5 +1,5 @@
 use crate::{AppState, Catalog, Reply, work};
-use advanced_explorer_develop::Settings;
+use openroom_develop::Settings;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -64,9 +64,7 @@ pub(crate) fn sync_settings(catalog: &mut Catalog, ids: &[i64], settings: &Setti
 }
 #[tauri::command]
 pub async fn develop_workflow(state: State<'_, AppState>, request: Request) -> Reply<Value> {
-    let db = state.db.clone();
-    work(move || {
-        let mut catalog = Catalog::open(db)?;
+    state.catalog_work(move |catalog| {
         match request {
             Request::List { item_id } => Ok(serde_json::to_value(catalog.saved_recipes(item_id)?)?),
             Request::Store {
@@ -100,7 +98,7 @@ pub async fn develop_workflow(state: State<'_, AppState>, request: Request) -> R
                 settings,
                 fields,
             } => {
-                let adjusted = sync_settings(&mut catalog, &ids, &settings, &fields)?;
+                let adjusted = sync_settings(catalog, &ids, &settings, &fields)?;
                 Ok(json!(adjusted))
             }
         }

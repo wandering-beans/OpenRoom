@@ -1,5 +1,5 @@
 //! Control the running desktop through its authenticated, loopback-only MCP endpoint.
-#[path = "../../src/mcp/profile.rs"]
+#[path = "../../src/profile.rs"]
 mod profile;
 #[cfg(test)]
 mod tests;
@@ -116,7 +116,7 @@ async fn connect(port: Option<NonZeroU16>) -> Result<Session> {
     } else {
         let data = std::env::var_os("AE_DATA_DIR")
             .map(PathBuf::from)
-            .or_else(|| dirs::data_dir().map(|path| path.join(profile::APP_ID)))
+            .or_else(|| dirs::data_dir().map(|path| profile::default_directory(path.join(profile::APP_ID))))
             .context("Cannot locate the OpenRoom data directory")?;
         let config = profile::read_config(&data)?;
         ensure!(
@@ -317,7 +317,7 @@ async fn execute(session: &Session, command: Command) -> Result<(Value, u8), Fai
                     info.capabilities
                         .experimental
                         .as_ref()
-                        .is_some_and(|c| c.contains_key(profile::CATALOG_GUARD))
+                        .is_some_and(|c| profile::catalog_guards().iter().any(|key| c.contains_key(key)))
                 })
             {
                 return Err(Failure::message(

@@ -1,5 +1,5 @@
 use crate::{AppState, Catalog, Query, Reply, media, work};
-use advanced_explorer::library::Facet;
+use openroom_catalog::library::Facet;
 use serde::Serialize;
 use std::sync::{
     Arc,
@@ -11,7 +11,7 @@ use tauri_plugin_dialog::DialogExt;
 #[derive(Serialize)]
 pub struct LibraryPage {
     #[serde(flatten)]
-    page: advanced_explorer::Page,
+    page: openroom_catalog::Page,
     adjusted_ids: Vec<i64>,
 }
 
@@ -19,9 +19,9 @@ impl AppState {
     // The one active color ranking is private to this catalog's SQLite connection.
     pub(crate) fn with_search_catalog<T>(&self, query: &Query, read: impl FnOnce(&Catalog) -> anyhow::Result<T>) -> anyhow::Result<T> {
         if query.photo_color.is_none() {
-            return read(&Catalog::open(&self.db)?);
+            return self.with_catalog(|catalog| read(catalog));
         }
-        let mut reader = self.color_reader.lock().unwrap();
+        let mut reader = self.catalogs.color.lock().unwrap();
         if reader.is_none() {
             *reader = Some(Catalog::open(&self.db)?);
         }
@@ -30,15 +30,15 @@ impl AppState {
 }
 
 pub(crate) fn adjusted_recipe() -> impl Fn(&str) -> bool {
-    let defaults = advanced_explorer_develop::Settings::default();
-    move |recipe| serde_json::from_str::<advanced_explorer_develop::Settings>(recipe)
+    let defaults = openroom_develop::Settings::default();
+    move |recipe| serde_json::from_str::<openroom_develop::Settings>(recipe)
         .map_or(true, |settings| settings != defaults)
 }
 
 pub fn photo_page(
     catalog: &Catalog,
     query: &Query,
-    cursor: Option<&advanced_explorer::Cursor>,
+    cursor: Option<&openroom_catalog::Cursor>,
 ) -> anyhow::Result<LibraryPage> {
     let (page, adjusted_ids) = catalog.page_with_adjustments(query, 200, cursor, adjusted_recipe())?;
     Ok(LibraryPage { page, adjusted_ids })
@@ -60,7 +60,7 @@ impl Drop for IndexGuard {
 pub async fn remove_from_catalog(
     state: State<'_, AppState>,
     develop: State<'_, crate::develop::DevelopState>,
-    selection: advanced_explorer::removal::Removal,
+    selection: openroom_catalog::removal::Removal,
     generation: Option<i64>,
 ) -> Reply<usize> {
     remove_with_guards(&state, &develop, move |s| {
@@ -72,10 +72,9 @@ pub async fn remove_from_catalog(
 #[tauri::command]
 pub async fn plan_disk_removal(
     state: State<'_, AppState>,
-    selection: advanced_explorer::removal::Removal,
-) -> Reply<advanced_explorer::removal::TrashPlan> {
-    let db = state.db.clone();
-    work(move || Catalog::open(db)?.plan_trash(&selection)).await
+    selection: openroom_catalog::removal::Removal,
+) -> Reply<openroom_catalog::removal::TrashPlan> {
+    state.catalog_work(move |catalog| catalog.plan_trash(&selection)).await
 }
 
 #[tauri::command]
@@ -84,8 +83,8 @@ pub async fn trash_photos(
     exports: State<'_, crate::batch_export::ExportState>,
     mcp: State<'_, crate::mcp::McpState>,
     develop: State<'_, crate::develop::DevelopState>,
-    plan: advanced_explorer::removal::TrashPlan,
-) -> Reply<advanced_explorer::removal::TrashReport> {
+    plan: openroom_catalog::removal::TrashPlan,
+) -> Reply<openroom_catalog::removal::TrashReport> {
     if exports.is_busy() || mcp.has_running_jobs() {
         return Err("書き出し・AIの処理が終わってから削除してください。".into());
     }
@@ -123,8 +122,8 @@ pub async fn relink_folder(
     app: tauri::AppHandle,
     window: tauri::Window,
     state: State<'_, AppState>,
-    selection: advanced_explorer::relink::FolderSelection,
-) -> Reply<Option<advanced_explorer::relink::RelinkReport>> {
+    selection: openroom_catalog::relink::FolderSelection,
+) -> Reply<Option<openroom_catalog::relink::RelinkReport>> {
     let _batch = state.library.batch.clone().try_lock_owned().map_err(|_| "プレビュー生成が終わってから操作してください。")?;
     if state.scanning.swap(true, Ordering::SeqCst) {
         return Err("フォルダを読み込み中です。".into());
@@ -163,8 +162,7 @@ pub async fn set_photo_attributes(
     flag: Option<i8>,
     label: Option<String>,
 ) -> Reply<()> {
-    let db = state.db.clone();
-    work(move || Catalog::open(db)?.set_attributes(&ids, rating, flag, label.as_deref())).await
+    state.catalog_work(move |catalog| catalog.set_attributes(&ids, rating, flag, label.as_deref())).await
 }
 #[tauri::command]
 pub async fn metadata_facets(
@@ -172,8 +170,7 @@ pub async fn metadata_facets(
     query: Query,
     field: String,
 ) -> Reply<Vec<Facet>> {
-    let db = state.db.clone();
-    work(move || Catalog::open(db)?.metadata_facets(&query, &field)).await
+    state.catalog_work(move |catalog| catalog.metadata_facets(&query, &field)).await
 }
 #[tauri::command]
 pub fn cancel_metadata_index(index: State<'_, IndexState>) {
@@ -230,7 +227,7 @@ pub async fn index_metadata_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use advanced_explorer_develop::Settings;
+    use openroom_develop::Settings;
 
     #[test]
     fn adjustment_badges_follow_saved_settings_and_survive_reopen() {

@@ -8,8 +8,8 @@ const { execFileSync, spawn } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { chromium } = require('../desktop/node_modules/playwright');
 
-const [executable, cli, ...sources] = process.argv.slice(2);
-assert(executable && cli && sources.length, 'Pass release.exe, advanced-explorer.exe, then RAW folder(s)');
+const [executable, fixture, ...sources] = process.argv.slice(2);
+assert(executable && fixture && sources.length, 'Pass openroom-desktop.exe, import_fixture.exe, then RAW folder(s)');
 const repo = path.resolve(__dirname, '..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'openroom-import-bench-'));
 const photos = path.join(temp, 'photos');
@@ -37,7 +37,7 @@ async function round(index, avif) {
   const root = path.join(temp, String(index)), data = path.join(root, 'data');
   fs.mkdirSync(data, {recursive:true});
   const db = path.join(data, 'catalog.db'), previews = db + '.previews';
-  execFileSync(cli, ['--db', db, 'add-root', photos]);
+  execFileSync(fixture, [db, photos]);
   fs.writeFileSync(path.join(data, 'accepted-terms.json'), JSON.stringify(['TERMS.md','DISCLAIMER.md'].map(f =>
     fs.readFileSync(path.join(repo, f), 'utf8').replace(/\r\n/g, '\n'))));
   fs.writeFileSync(path.join(data, 'auto-update.json'), 'false');
@@ -77,7 +77,7 @@ async function round(index, avif) {
     // Sum working sets only for the staged executable (main process and its render workers).
     const cpuSamples = new Map();
     const profileCpu = process.env.AE_BENCH_CPU === '1';
-    const processList = "Get-Process advanced-explorer-desktop -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:OPENROOM_BENCH_EXE }";
+    const processList = "Get-Process openroom-desktop -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:OPENROOM_BENCH_EXE }";
     const measurement = profileCpu
       ? `$p = @(${processList}); $lines = @($p | ForEach-Object { '{0},{1},{2}' -f $_.Id,$_.WorkingSet64,([long]$_.TotalProcessorTime.TotalMilliseconds) }); [Console]::WriteLine(($lines -join ';'))`
       : `$n = (${processList} | Measure-Object WorkingSet64 -Sum).Sum; Write-Output ([long]$n)`;
@@ -221,8 +221,7 @@ async function round(index, avif) {
       for (const name of fs.readdirSync(photos)) {
         fs.copyFileSync(path.join(photos,name), path.join(folder,path.basename(folder)+'-'+name));
       }
-      execFileSync(cli,['--db',db,'add-root',folder]);
-      return query(db,'select max(id) as id from roots')[0].id;
+      return Number(execFileSync(fixture, [db, folder], {encoding:'utf8'}).trim());
     }
     if (index === 0 && process.env.AE_BENCH_UI) await require('./benchmark-raw-navigation.cjs')(page, previews, addBatchRoot, avif);
     if (index === 0 && process.env.AE_BENCH_INTERACTIONS) {

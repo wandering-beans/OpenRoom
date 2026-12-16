@@ -10,12 +10,13 @@ mod preview_queue;
 mod mcp;
 mod media;
 mod preferences;
+mod profile;
 mod updates;
 mod trash;
 #[cfg(desktop_rtengine)]
 mod rtengine_worker;
 mod workflow;
-use advanced_explorer::{Annotation, Catalog, Cursor, Detail, Folder, Query, Root, ScanReport};
+use openroom_catalog::{Annotation, Catalog, Cursor, Detail, Folder, Query, Root, ScanReport};
 use media::Renderer;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -59,7 +60,7 @@ struct AppState {
     thumbs: Arc<tokio::sync::Semaphore>,
     previews: Arc<tokio::sync::Semaphore>,
     preview_version: Arc<AtomicUsize>,
-    color_reader: Arc<std::sync::Mutex<Option<Catalog>>>,
+    catalogs: Arc<catalogs::Connections>,
     metadata_jobs: Arc<tokio::sync::Semaphore>,
     metadata_version: Arc<AtomicUsize>,
 }
@@ -73,13 +74,11 @@ async fn work<T: Send + 'static>(
 }
 #[tauri::command]
 async fn roots(state: State<'_, AppState>) -> Reply<Vec<Root>> {
-    let db = state.db.clone();
-    work(move || Catalog::open(db)?.roots()).await
+    state.catalog_work(move |catalog| catalog.roots()).await
 }
 #[tauri::command]
 async fn folders(state: State<'_, AppState>) -> Reply<Vec<Folder>> {
-    let db = state.db.clone();
-    work(move || Catalog::open(db)?.folders()).await
+    state.catalog_work(move |catalog| catalog.folders()).await
 }
 #[tauri::command]
 async fn search(
@@ -95,9 +94,8 @@ async fn index_photo_colors(
     state: State<'_, AppState>,
     after: i64,
 ) -> Reply<library_previews::ColorBatch> {
-    let db = state.db.clone();
     let store = state.library.clone();
-    work(move || store.index_colors(&Catalog::open(db)?, after)).await
+    state.catalog_work(move |catalog| store.index_colors(catalog, after)).await
 }
 #[tauri::command]
 async fn count(state: State<'_, AppState>, query: Query) -> Reply<i64> {
@@ -106,13 +104,11 @@ async fn count(state: State<'_, AppState>, query: Query) -> Reply<i64> {
 }
 #[tauri::command]
 async fn detail(state: State<'_, AppState>, id: i64) -> Reply<Detail> {
-    let db = state.db.clone();
-    work(move || Catalog::open(db)?.detail(id)).await
+    state.catalog_work(move |catalog| catalog.detail(id)).await
 }
 #[tauri::command]
 async fn annotate(state: State<'_, AppState>, ids: Vec<i64>, annotation: Annotation) -> Reply<()> {
-    let db = state.db.clone();
-    work(move || Catalog::open(db)?.annotate(&ids, &annotation)).await
+    state.catalog_work(move |catalog| catalog.annotate(&ids, &annotation)).await
 }
 #[tauri::command]
 fn catalog_path(state: State<'_, AppState>) -> String {
@@ -168,7 +164,7 @@ fn cancel_preview(state: State<'_, AppState>) -> usize {
 async fn photo_metadata(
     state: State<'_, AppState>,
     id: i64,
-) -> Reply<advanced_explorer_media::metadata::PhotoMetadata> {
+) -> Reply<openroom_media::metadata::PhotoMetadata> {
     let version = state.metadata_version.fetch_add(1, Ordering::SeqCst) + 1;
     let generation = state.metadata_version.clone();
     let _permit = state
@@ -177,19 +173,17 @@ async fn photo_metadata(
         .acquire_owned()
         .await
         .map_err(|e| e.to_string())?;
-    let db = state.db.clone();
-    work(move || {
+    state.catalog_work(move |catalog| {
         let cancelled = || generation.load(Ordering::SeqCst) != version;
         anyhow::ensure!(!cancelled(), "選択対象が変更されました。");
-        Catalog::open(db)?.photo_metadata(id, |source| media::read_metadata(source, &cancelled))
-    })
-    .await
+        catalog.photo_metadata(id, |source| media::read_metadata(source, &cancelled))
+    }).await
 }
 #[tauri::command]
 async fn choose_folder(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Reply<Vec<advanced_explorer::FolderImport>> {
+) -> Reply<Vec<openroom_catalog::FolderImport>> {
     let db = state.db.clone();
     work(move || {
         let Some(paths) = app.dialog().file().blocking_pick_folders() else {
@@ -206,11 +200,11 @@ async fn choose_folder(
 #[tauri::command]
 async fn choose_photos(
     app: tauri::AppHandle, window: tauri::Window, state: State<'_, AppState>,
-) -> Reply<Option<advanced_explorer::PhotoImport>> {
+) -> Reply<Option<openroom_catalog::PhotoImport>> {
     let db = state.db.clone();
     work(move || {
         let dialog = app.dialog().file().set_parent(&window)
-            .add_filter(preferences::text(&app, "写真", "Photos"), advanced_explorer::SUPPORTED_EXTENSIONS);
+            .add_filter(preferences::text(&app, "写真", "Photos"), openroom_catalog::SUPPORTED_EXTENSIONS);
         let Some(paths) = dialog.blocking_pick_files() else { return Ok(None); };
         let paths = paths.into_iter().map(|file| file.into_path()).collect::<Result<Vec<_>, _>>()?;
         Ok(Some(Catalog::open(db)?.import_photos(&paths)?))
@@ -301,6 +295,7 @@ fn source(catalog: &Catalog, id: i64) -> anyhow::Result<PathBuf> {
         anyhow::anyhow!("原本を読み込めません。NAS接続と保存先を確認してください。\n{error:#}")
     })
 }
+#[derive(Clone)]
 struct RenderRequest {
     source: PathBuf,
     image: PathBuf,
@@ -309,19 +304,18 @@ struct RenderRequest {
     #[cfg(test)]
     size: u32,
 }
-fn prepare_render(
-    db: PathBuf,
-    cache: PathBuf,
-    renderer: Renderer,
-    id: i64,
-    size: u32,
-) -> anyhow::Result<RenderRequest> {
-    prepare_catalog_render(&Catalog::open(db)?, cache, renderer, id, size)
+impl AppState {
+    // Shared by editing, denoising and library imports. 4096 is part of the
+    // existing source cache key, independent of the requested display size.
+    fn original(&self, catalog: &Catalog, id: i64) -> anyhow::Result<RenderRequest> {
+        prepare_render(catalog, &self.cache, &self.renderer, id, 4096)
+    }
 }
-fn prepare_catalog_render(
+
+fn prepare_render(
     catalog: &Catalog,
-    cache: PathBuf,
-    renderer: Renderer,
+    cache: &Path,
+    renderer: &Renderer,
     id: i64,
     size: u32,
 ) -> anyhow::Result<RenderRequest> {
@@ -331,7 +325,7 @@ fn prepare_catalog_render(
     (
         &path,
         m.len(),
-        advanced_explorer::unix_nanos(m.modified()?),
+        openroom_catalog::unix_nanos(m.modified()?),
         size,
     )
         .hash(&mut hash);
@@ -401,9 +395,9 @@ fn render(
     large: bool,
 ) -> anyhow::Result<Preview> {
     let request = prepare_render(
-        db,
-        cache,
-        renderer.clone(),
+        &Catalog::open(db)?,
+        &cache,
+        &renderer,
         id,
         if large { 4096 } else { 384 },
     )?;
@@ -428,44 +422,27 @@ async fn preview(
     tokio::pin!(request);
     let notification = state.library.subscribe(id, size);
     let mut camera_first = !large && camera_first == Some(true);
+    let mut notified = false;
     let result = loop {
         let ready = notification.notified();
         tokio::pin!(ready);
         ready.as_mut().enable();
-        // Also accept pixels published before this request joined an existing job.
-        let copied = (*state).clone();
+        // The normal request already checks the thumbnail on its first poll.
         let try_camera = std::mem::take(&mut camera_first);
-        if (size == 384 || state.library.has_early_image(id)) && let Some(image) = work(move || {
-            let catalog = Catalog::open(&copied.db)?;
-            if let Some(hit) = copied.library.early_preview(&catalog, id, size == 1600)? {
-                return Ok(Some(hit));
+        let check_early = if size == 384 { try_camera || notified } else { state.library.has_early_image(id) };
+        if check_early {
+            let library = state.library.clone();
+            let camera = try_camera.then(|| state.thumbs.clone());
+            let image = state.catalog_work(move |catalog| {
+                library.early_preview(catalog, id, size == 1600, camera.as_deref())
+            }).await?;
+            if let Some(image) = image {
+                return Ok(image);
             }
-            if try_camera && let Ok(_permit) = copied.thumbs.try_acquire()
-                && !copied.library.updates.rendering()
-                && catalog.is_raw_photo(id)?
-                && catalog.develop_recipe(id)? == (None, 0)
-                && let Ok(source) = catalog.source_path(id)
-                && let Some(identity) = library_previews::file_id(&source)
-            {
-                let stamp = catalog.preview_stamp(id)?;
-                let mut command = std::process::Command::new(media::worker_executable()?);
-                command.arg("--camera-thumbnail").arg(&source);
-                // A slow or damaged embedded JPEG must give the regular renderer its slot back.
-                let start = std::time::Instant::now();
-                if let Ok(image) = media::run_worker(command, None, &|| start.elapsed() > std::time::Duration::from_millis(750))
-                    && library_previews::file_id(&source).as_ref() == Some(&identity)
-                    && catalog.preview_stamp(id)? == stamp && catalog.develop_recipe(id)? == (None, 0)
-                {
-                    return Ok(Some(image));
-                }
-            }
-            Ok(None)
-        }).await? {
-            return Ok(image);
         }
         tokio::select! {
             result = &mut request => break result?,
-            _ = &mut ready => {}
+            _ = &mut ready => notified = true,
         }
     };
     // Source validation must never delay showing an already saved library image.
@@ -500,8 +477,8 @@ async fn preview_inner(
     if ![384, 1600].contains(&size) {
         return Err("Invalid preview size".into());
     }
-    let copied = state.clone();
-    let hit = work(move || copied.library.lookup(&Catalog::open(&copied.db)?, id, size)).await?;
+    let library = state.library.clone();
+    let hit = state.catalog_work(move |catalog| library.lookup(catalog, id, size)).await?;
     let current_view = || view_version.is_none_or(|v| state.preview_version.load(Ordering::SeqCst) == v);
     if let Some(hit) = hit {
         if large && current_view() {
@@ -518,19 +495,15 @@ async fn preview_inner(
     // Drop stale waiters before opening the catalog or scheduling a decoder thread.
     if !current_view() { return Err("表示対象が変更されました。".into()); }
     let copied = state.clone();
-    let result = work(move || {
+    let result = state.catalog_work(move |catalog| {
         let _permit = permit;
-        let catalog = Catalog::open(&copied.db)?;
-        if let Some(hit) = copied.library.lookup(&catalog, id, size)? {
+        if let Some(hit) = copied.library.lookup(catalog, id, size)? {
             return Ok(hit);
         }
-        copied.library.generate_visible(&copied, id, large, view_version)?;
-        copied
-            .library
-            .lookup(&catalog, id, size)?
+        copied.library.generate_visible(&copied, catalog, id, large, view_version)?;
+        copied.library.lookup(catalog, id, size)?
             .ok_or_else(|| anyhow::anyhow!("プレビューを準備できませんでした。"))
-    })
-    .await?;
+    }).await?;
     if large && current_view() {
         state.library.protect(&result);
     }
@@ -541,33 +514,40 @@ async fn refresh_library_preview(state: State<'_, AppState>, id: i64) -> Reply<(
     let copied = (*state).clone();
     work(move || {
         let _foreground = copied.library.updates.foreground();
-        let catalog = Catalog::open(&copied.db)?;
         copied.library.generate_explicit(&copied, id)?;
-        anyhow::ensure!(catalog.library_preview(id)?.is_some_and(|record|
-            catalog.preview_stamp(id).is_ok_and(|stamp| record.stamp == stamp)),
+        let current = copied.with_catalog(|catalog| catalog.preview_snapshot(id))?;
+        anyhow::ensure!(current.is_some_and(|photo|
+            photo.record.is_some_and(|record| record.stamp == photo.stamp)),
             "一覧画像を更新できませんでした。");
         Ok(())
     }).await
 }
 #[tauri::command]
 async fn invalidate_library_preview(state: State<'_, AppState>, id: i64, bound: u32) -> Reply<()> {
-    let copied = (*state).clone();
-    work(move || {
-        copied
-            .library
-            .invalidate(&Catalog::open(&copied.db)?, id, bound)
-    })
-    .await
+    let library = state.library.clone();
+    state.catalog_work(move |catalog| library.invalidate(catalog, id, bound)).await
 }
 #[tauri::command]
 async fn reveal(state: State<'_, AppState>, id: i64) -> Reply<()> {
-    let db = state.db.clone();
-    work(move || {
-        let path = source(&Catalog::open(db)?, id)?;
+    state.catalog_work(move |catalog| {
+        let path = source(catalog, id)?;
         tauri_plugin_opener::reveal_item_in_dir(path)?;
         Ok(())
     })
     .await
+}
+#[tauri::command]
+async fn reveal_folder(
+    state: State<'_, AppState>,
+    selection: openroom_catalog::relink::FolderSelection,
+) -> Reply<()> {
+    state.catalog_work(move |catalog| {
+        let folder = catalog.folder_path(&selection)?;
+        tauri_plugin_opener::reveal_item_in_dir(folder)?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("フォルダーを表示できません。保存場所とアクセス権を確認してください。\n{error}"))
 }
 #[derive(Default)]
 struct WorkspaceStart(std::sync::Mutex<()>);
@@ -614,7 +594,7 @@ fn initialize_workspace(app: &tauri::AppHandle, data: PathBuf) -> anyhow::Result
         thumbs: Arc::new(tokio::sync::Semaphore::new(3)),
         previews: Arc::new(tokio::sync::Semaphore::new(1)),
         preview_version: Arc::new(AtomicUsize::new(0)),
-        color_reader: Default::default(),
+        catalogs: Default::default(),
         metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
         metadata_version: Arc::new(AtomicUsize::new(0)),
     });
@@ -623,7 +603,7 @@ fn initialize_workspace(app: &tauri::AppHandle, data: PathBuf) -> anyhow::Result
 
 fn main() {
     #[cfg(target_os = "linux")]
-    let _codecs = advanced_explorer_media::load_bundled_heif_plugins()
+    let _codecs = openroom_media::load_bundled_heif_plugins()
         .expect("Could not initialize bundled HEIF/AVIF codecs");
     if develop::run_worker() {
         return;
@@ -632,9 +612,9 @@ fn main() {
         let result = (|| -> anyhow::Result<()> {
             use base64::Engine;
             let source = std::env::args_os().nth(2).ok_or_else(|| anyhow::anyhow!("Missing RAW source"))?;
-            let pixels = advanced_explorer_media::camera_thumbnail(Path::new(&source))?;
+            let pixels = openroom_media::camera_thumbnail(Path::new(&source))?;
             let mut png = Vec::new();
-            advanced_explorer_media::encode_preview(&mut png, &pixels)?;
+            openroom_media::encode_preview(&mut png, &pixels)?;
             println!("{}", serde_json::json!({
                 "path": "", "width": pixels.width(), "height": pixels.height(),
                 "render_width": pixels.width(), "render_height": pixels.height(),
@@ -651,7 +631,7 @@ fn main() {
             anyhow::ensure!(args.len() == 1, "Invalid metadata arguments");
             println!(
                 "{}",
-                serde_json::to_string(&advanced_explorer_media::metadata::read(Path::new(
+                serde_json::to_string(&openroom_media::metadata::read(Path::new(
                     &args[0]
                 ))?)?
             );
@@ -670,7 +650,7 @@ fn main() {
             anyhow::ensure!(args.len() == 3, "Invalid render arguments");
             let size = args[2].to_str().unwrap_or("").parse()?;
             let info =
-                advanced_explorer_media::render(Path::new(&args[0]), Path::new(&args[1]), size)?;
+                openroom_media::render(Path::new(&args[0]), Path::new(&args[1]), size)?;
             println!("{}", serde_json::to_string(&info)?);
             Ok(())
         })();
@@ -808,7 +788,8 @@ fn main() {
             invalidate_library_preview,
             cancel_scan,
             preview,
-            reveal
+            reveal,
+            reveal_folder
         ])
         .build(context)
         .expect("desktop app failed")
@@ -972,12 +953,12 @@ mod performance_tests {
     #[test]
     fn catalog_and_decoders_accept_the_same_raw_formats() {
         assert_eq!(
-            advanced_explorer::RAW_EXTENSIONS,
-            advanced_explorer_media::RAW_EXTENSIONS
+            openroom_catalog::RAW_EXTENSIONS,
+            openroom_media::RAW_EXTENSIONS
         );
-        for ext in advanced_explorer::RAW_EXTENSIONS {
-            assert!(advanced_explorer::supported(ext));
-            assert!(advanced_explorer_media::is_raw(Path::new(&format!(
+        for ext in openroom_catalog::RAW_EXTENSIONS {
+            assert!(openroom_catalog::supported(ext));
+            assert!(openroom_media::is_raw(Path::new(&format!(
                 "camera.{}",
                 ext.to_ascii_uppercase()
             ))));
@@ -990,8 +971,8 @@ mod performance_tests {
         let root = temp.path().join("assets");
         std::fs::create_dir(&root).unwrap();
         for i in 0..30000 {
-            let ext = advanced_explorer::SUPPORTED_EXTENSIONS
-                [i % advanced_explorer::SUPPORTED_EXTENSIONS.len()];
+            let ext = openroom_catalog::SUPPORTED_EXTENSIONS
+                [i % openroom_catalog::SUPPORTED_EXTENSIONS.len()];
             std::fs::write(root.join(format!("日本素材-{i:05}.{ext}")), b"fixture").unwrap();
         }
         let mut catalog = Catalog::open(temp.path().join("catalog.db")).unwrap();
@@ -1072,7 +1053,7 @@ mod display_regressions {
             thumbs: Arc::new(tokio::sync::Semaphore::new(0)),
             previews: Arc::new(tokio::sync::Semaphore::new(1)),
             preview_version: Arc::new(AtomicUsize::new(0)),
-            color_reader: Default::default(),
+            catalogs: Default::default(),
             metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
             metadata_version: Arc::new(AtomicUsize::new(0)),
         });

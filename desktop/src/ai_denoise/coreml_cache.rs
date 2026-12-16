@@ -10,9 +10,10 @@ use std::{
 };
 
 fn root() -> Result<PathBuf> {
-    Ok(std::env::home_dir()
-        .context("Missing user cache directory")?
-        .join("Library/Caches/local.advanced-explorer.desktop/coreml"))
+    let caches = std::env::home_dir().context("Missing user cache directory")?.join("Library/Caches");
+    let current = caches.join(crate::profile::APP_ID).join("coreml");
+    let previous = caches.join(crate::profile::PREVIOUS_ID).join("coreml");
+    Ok(if !current.exists() && previous.is_dir() { previous } else { current })
 }
 
 fn model_key(model: &Path) -> io::Result<String> {

@@ -89,8 +89,8 @@ def main():
         build_engine(root, bridge, pin, cache, source, build)
 
 
-def apply_patch(source, patch, *, verify_combined=False):
-    git = ["git", "-C", str(source), "apply"]
+def apply_patch(source, patch, *, verify_combined=False, include=()):
+    git = ["git", "-C", str(source), "apply", *(f"--include={path}" for path in include)]
     data = patch.read_bytes().replace(b'\r\n', b'\n')
     def applies(content, *flags):
         return subprocess.run([*git, "--check", *flags, "-"], input=content, capture_output=True).returncode == 0
@@ -132,8 +132,12 @@ def apply_engine_patches(source, patches):
         def matches():
             return subprocess.run([*git, "diff", "--quiet", "--"], env=env).returncode == 0
         if not matches():
+            # Later patches can replace earlier insertions. Replaying those insertions
+            # on files already at their final contents duplicates code in a warm cache.
+            changed = subprocess.check_output([*git, "diff", "--name-only", "-z", "--"], env=env)
+            include = changed.decode().split("\0")[:-1]
             for patch in patches:
-                apply_patch(source, patch, verify_combined=True)
+                apply_patch(source, patch, verify_combined=True, include=include)
             if not matches():
                 raise RuntimeError("rtengine source has changes outside the recorded patches")
 
@@ -154,7 +158,7 @@ def build_engine(root, bridge, pin, cache, source, build):
                          ("float-preview.patch", "metadata-time.patch", "lens-candidates.patch",
                           "preview-region.patch", "lens-map.patch", "lens-batch.patch", "denoise-region.patch",
                           "decoded-thumbnail.patch", "mosaic-prepare.patch", "amaze-tiles.patch",
-                          "lens-rgb.patch", "portrait-preview.patch")])
+                          "lens-rgb.patch", "portrait-preview.patch", "nikon-he.patch")])
     common = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DOPENROOM_ENGINE_ONLY=ON", f"-DOPENROOM_BRIDGE_DIR={bridge.as_posix()}",
         "-DWITH_SYSTEM_FMT=ON", "-DWITH_SYSTEM_LIBRAW=ON", "-DWITH_JXL=OFF",

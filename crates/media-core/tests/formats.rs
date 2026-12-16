@@ -1,4 +1,4 @@
-use advanced_explorer_media::render;
+use openroom_media::render;
 use image::{ImageFormat, Rgba, RgbaImage};
 use std::{fs, path::Path, time::Instant};
 
@@ -15,7 +15,7 @@ fn heic_with_incomplete_thumbnail_uses_the_primary_image() {
     // The final item in this fixture is its embedded thumbnail.
     fs::write(&source, &bytes[..bytes.len() - 1]).unwrap();
     render(&source, &output, 384).unwrap();
-    let decoded = advanced_explorer_media::develop_input::decode(&source).unwrap();
+    let decoded = openroom_media::develop_input::decode(&source).unwrap();
     assert_eq!(image::image_dimensions(&output).unwrap(), (64, 48));
     assert_eq!(image::open(output).unwrap().to_rgba8(), decoded.image.into_rgba8());
 }

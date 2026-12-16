@@ -42,6 +42,38 @@ impl Original<'_> {
 }
 
 impl Catalog {
+    fn registered_folder_root(&self, root_id: i64, path: &Path) -> Result<Root> {
+        ensure!(
+            path.components().all(|p| matches!(p, Component::Normal(_))),
+            "Invalid catalog folder"
+        );
+        self.roots()?
+            .into_iter()
+            .find(|r| r.id == root_id)
+            .context("登録フォルダが見つかりません。")
+    }
+
+    pub fn folder_path(&self, selection: &FolderSelection) -> Result<PathBuf> {
+        let folder = match selection {
+            FolderSelection::Folder { root_id, path } => {
+                let root = self.registered_folder_root(*root_id, path)?;
+                let base = Path::new(&root.path).canonicalize()?;
+                let folder = base.join(path).canonicalize()?;
+                ensure!(
+                    folder.starts_with(base),
+                    "登録フォルダの外にはアクセスできません。"
+                );
+                folder
+            }
+            FolderSelection::Parent { path, root_ids } => {
+                self.parent_roots(path, root_ids)?;
+                path.clone()
+            }
+        };
+        ensure!(folder.is_dir(), "Not a directory");
+        Ok(folder)
+    }
+
     pub fn relink_folder(
         &mut self,
         root_id: i64,
@@ -88,18 +120,10 @@ impl Catalog {
             .conn
             .query_row("SELECT generation FROM state", [], |r| r.get(0))?;
         let (source_roots, folder) = match selection {
-            FolderSelection::Folder { root_id, path } => {
-                ensure!(
-                    path.components().all(|p| matches!(p, Component::Normal(_))),
-                    "Invalid catalog folder"
-                );
-                let root = self
-                    .roots()?
-                    .into_iter()
-                    .find(|r| r.id == *root_id)
-                    .context("登録フォルダが見つかりません。")?;
-                (vec![root], path.as_path())
-            }
+            FolderSelection::Folder { root_id, path } => (
+                vec![self.registered_folder_root(*root_id, path)?],
+                path.as_path(),
+            ),
             FolderSelection::Parent { path, root_ids } => {
                 (self.parent_roots(path, root_ids)?, Path::new(""))
             }
@@ -375,6 +399,44 @@ mod tests {
     use super::*;
     use crate::Query;
     use std::{fs, sync::atomic::AtomicBool};
+
+    #[test]
+    fn folder_path_resolves_catalog_rows_and_rejects_unrelated_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let parent = base.join("写真");
+        let root = parent.join("撮影 A");
+        fs::create_dir_all(root.join("選定"))?;
+        fs::create_dir(parent.join("B"))?;
+        fs::write(root.join("one.jpg"), b"photo")?;
+        let catalog = Catalog::open(base.join("catalog.db"))?;
+        let roots = catalog.add_roots(&[root.clone(), parent.join("B")])?;
+        let folder = |path: &str| {
+            catalog.folder_path(&FolderSelection::Folder {
+                root_id: roots[0].id,
+                path: path.into(),
+            })
+        };
+        let group = |path| {
+            catalog.folder_path(&FolderSelection::Parent {
+                path,
+                root_ids: roots.iter().map(|r| r.id).collect(),
+            })
+        };
+        assert_eq!(folder("")?, root);
+        assert_eq!(folder("選定")?, root.join("選定"));
+        assert_eq!(group(parent.clone())?, parent);
+        assert!(group(base.clone()).is_err());
+        assert!(folder("../B").is_err());
+        assert!(folder("one.jpg").is_err());
+        assert!(folder("missing").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&base, root.join("outside"))?;
+            assert!(folder("outside").is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn parent_search_matches_all_selected_roots_together() -> Result<()> {

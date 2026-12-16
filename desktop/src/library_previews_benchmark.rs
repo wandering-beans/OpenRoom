@@ -22,7 +22,7 @@ fn state(directory: &Path) -> AppState {
         thumbs: Arc::new(tokio::sync::Semaphore::new(3)),
         previews: Arc::new(tokio::sync::Semaphore::new(1)),
         preview_version: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        color_reader: Default::default(),
+        catalogs: Default::default(),
         metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
         metadata_version: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     }
@@ -57,12 +57,12 @@ fn reopen_completed_catalog_without_rendering_or_cache_growth() {
             let ids = catalog.preview_items(None, after).unwrap();
             let Some(&last) = ids.last() else { break };
             for id in ids {
-                let thumbnail = state.library.early_preview(&catalog, id, false).unwrap().unwrap();
+                let thumbnail = state.library.early_preview(&catalog, id, false, None).unwrap().unwrap();
                 let path = Path::new(thumbnail["path"].as_str().unwrap());
-                advanced_explorer_media::preview::read_thumbnail(path).unwrap();
+                openroom_media::preview::read_thumbnail(path).unwrap();
                 let large = tauri::async_runtime::block_on(crate::preview_inner(&state, id, true, Some(1600), None)).unwrap();
                 let display = dir.path().join("display.png");
-                let info = advanced_explorer_media::render(Path::new(&large.path), &display, 1600).unwrap();
+                let info = openroom_media::render(Path::new(&large.path), &display, 1600).unwrap();
                 assert_eq!((info.render_width, info.render_height), (large.render_width, large.render_height));
                 std::fs::remove_file(display).unwrap();
                 viewed += 1;
@@ -96,7 +96,7 @@ fn remove_individual_photos_without_inventorying_the_catalog() {
         let paths = pair(id);
         assert!(paths.iter().all(|p| p.is_file()));
         let started = Instant::now();
-        let selection = advanced_explorer::removal::Removal::Photos { ids: vec![id] };
+        let selection = openroom_catalog::removal::Removal::Photos { ids: vec![id] };
         assert_eq!(state.library.remove_catalog_items(&state, &selection).unwrap(), 1);
         println!("remove {id}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.);
         assert!(paths.iter().all(|p| !p.exists()) && retained.iter().all(|p| p.is_file()));
@@ -162,7 +162,7 @@ fn nas_pipeline() {
                 done.store(true, Ordering::SeqCst);
             });
             let ready = loop {
-                if let Some(preview) = state.library.early_preview(&catalog, *id, true).unwrap() {
+                if let Some(preview) = state.library.early_preview(&catalog, *id, true, None).unwrap() {
                     break (started.elapsed().as_secs_f64() * 1000., preview);
                 }
                 if done.load(Ordering::SeqCst) {
@@ -192,8 +192,8 @@ fn nas_pipeline() {
             .unwrap();
         std::fs::copy(&final_preview.path, directory.join("final.avif")).unwrap();
         let decoded = directory.join("decoded.tif");
-        advanced_explorer_media::render(Path::new(&final_preview.path), &decoded, 1600).unwrap();
-        let pixels = advanced_explorer_media::preview::read_srgb(&decoded).unwrap();
+        openroom_media::render(Path::new(&final_preview.path), &decoded, 1600).unwrap();
+        let pixels = openroom_media::preview::read_srgb(&decoded).unwrap();
         std::fs::write(directory.join("pixels.rgb"), pixels.as_raw()).unwrap();
         if let Some(inline) = ready.1["inline_image"].as_str() {
             use base64::Engine;
@@ -224,7 +224,7 @@ fn denoise_strength_reuses_inference_and_discards_private_files() {
     std::fs::copy(std::env::var_os("AE_PREVIEW_PHOTO").unwrap(), &source).unwrap();
     let mut catalog = Catalog::open(&state.db).unwrap();
     catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
-    let id = catalog.page(&advanced_explorer::Query {text:"strength.NEF".into(), ..Default::default()}, 1, None).unwrap().items[0].id;
+    let id = catalog.page(&openroom_catalog::Query {text:"strength.NEF".into(), ..Default::default()}, 1, None).unwrap().items[0].id;
     let app = tauri::test::mock_builder().manage(state).manage(DenoiseState::default())
         .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
     let preview = |strength, token: String, previous| {

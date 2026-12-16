@@ -200,20 +200,15 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                 let copied = state.clone();
                 let cache = prefetch.clone();
                 let _ = work(move || {
-                    let catalog = Catalog::open(&copied.db)?;
-                    let (recipe, _) = catalog.develop_recipe(id)?;
-                    let settings = recipe
-                        .map(|json| serde_json::from_str::<Settings>(&json))
-                        .transpose()?
-                        .unwrap_or_default();
-                    let request = request(
-                        copied.db.clone(),
-                        copied.cache.clone(),
-                        copied.renderer.clone(),
-                        id,
-                        &settings,
-                        1600,
-                    )?;
+                    let (settings, request) = copied.with_catalog(|catalog| {
+                        let (recipe, _) = catalog.develop_recipe(id)?;
+                        let settings = recipe
+                            .map(|json| serde_json::from_str::<Settings>(&json))
+                            .transpose()?
+                            .unwrap_or_default();
+                        let request = catalog_request(&copied, catalog, id, &settings, 1600)?;
+                        Ok((settings, request))
+                    })?;
                     let flight = cache.flight(id, &request);
                     let owner = flight.lock.blocking_lock();
                     if cache.generation.load(Ordering::SeqCst) != version {
@@ -332,7 +327,7 @@ pub(super) fn render_worker(
 
 fn write_frame(directory: &Path, rendered: engine::RenderedImage, mut info: BaseInfo) -> Result<DevelopedPreview> {
     let output = directory.join("preview.png");
-    advanced_explorer_media::write_display_preview(&output, rendered.image)?;
+    openroom_media::write_display_preview(&output, rendered.image)?;
     engine::refresh_raw_profile(&mut info);
     Ok(DevelopedPreview {
         region: None,
@@ -368,7 +363,7 @@ mod tests {
             .unwrap();
         let id = catalog
             .page(
-                &advanced_explorer::Query {
+                &openroom_catalog::Query {
                     text: original.file_name().unwrap().to_string_lossy().into_owned(),
                     ..Default::default()
                 },
@@ -395,14 +390,7 @@ mod tests {
         .unwrap();
         let cold_ms = started.elapsed().as_secs_f64() * 1000.;
         let expected = image::open(&cold.path).unwrap().into_rgba8();
-        let request = request(
-            state.db.clone(),
-            state.cache.clone(),
-            state.renderer.clone(),
-            id,
-            &settings,
-            1600,
-        )
+        let request = request(&state, id, &settings, 1600)
         .unwrap();
         let cancelled_at = std::time::Instant::now();
         assert!(
@@ -509,14 +497,7 @@ mod tests {
             ..Default::default()
         };
         let make_request = |settings: &Settings| {
-            request(
-                state.db.clone(),
-                state.cache.clone(),
-                state.renderer.clone(),
-                id,
-                settings,
-                1600,
-            )
+            request(&state, id, settings, 1600)
             .unwrap()
         };
         let request = make_request(&settings);
@@ -593,14 +574,7 @@ mod tests {
         let (_directory, state, id) = super::super::tests::fixture();
         let develop = DevelopState::new().unwrap();
         let settings = Settings::default();
-        let request = request(
-            state.db.clone(),
-            state.cache.clone(),
-            state.renderer.clone(),
-            id,
-            &settings,
-            1600,
-        )
+        let request = request(&state, id, &settings, 1600)
         .unwrap();
         // Force a cold request: without the published entry this consumer would need a new decoder.
         std::fs::remove_file(&request.base).unwrap();
@@ -666,14 +640,7 @@ mod tests {
         let (_directory, state, id) = super::super::tests::fixture();
         let cache = Prefetch::default();
         let settings = Settings::default();
-        let request = request(
-            state.db.clone(),
-            state.cache.clone(),
-            state.renderer.clone(),
-            id,
-            &settings,
-            1600,
-        )
+        let request = request(&state, id, &settings, 1600)
         .unwrap();
         cache.replace(vec![id]).unwrap();
         let flight = cache.flight(id, &request);

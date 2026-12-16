@@ -1,5 +1,5 @@
 use super::{tests::fixture, *};
-use advanced_explorer::relink::FolderSelection;
+use openroom_catalog::relink::FolderSelection;
 use std::{fs, sync::Barrier};
 
 fn root_selection(root_id: i64) -> FolderSelection {
@@ -42,10 +42,11 @@ fn concurrent_then_relink(sample: Option<PathBuf>) {
             let state = &state;
             scope.spawn(move || {
                 let catalog = Catalog::open(&state.db).unwrap();
+                let pair = StoredPair::require(&catalog, id).unwrap();
                 gate.wait();
                 state
                     .library
-                    .generate_inner(state, &catalog, id, &|| false, false, true, priority)
+                    .generate_inner(state, &catalog, pair, &|| false, false, true, priority)
                     .unwrap();
             });
         }
@@ -186,7 +187,7 @@ fn relink_repairs_only_bad_thumbnail_and_rejects_a_different_original() {
         .unwrap()
         .thumbnail(384, 384)
         .into_rgb8();
-    let expected = advanced_explorer_media::preview::encode(&thumbnail, true, false).unwrap();
+    let expected = openroom_media::preview::encode(&thumbnail, true, false).unwrap();
     // The embedded color profile records its creation time; compare displayed pixels.
     assert!(
         image::load_from_memory(&repaired[0].1).unwrap()
@@ -227,7 +228,7 @@ fn cancel_rolls_back_preview_and_stale_edit_cannot_inherit_pixels() {
         cat.library_preview(ids[0]).unwrap().unwrap().stamp,
         old.stamp
     );
-    let recipe = advanced_explorer_develop::Settings {
+    let recipe = openroom_develop::Settings {
         exposure: 1.,
         ..Default::default()
     };

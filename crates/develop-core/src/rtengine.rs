@@ -1,8 +1,8 @@
 //! Single ownership of native settings; the remaining pipeline never applies them twice.
 mod viewport;
 use crate::{BaseInfo, Settings, WorkingImage, resize_linear};
-use advanced_explorer_media::develop_input::RawColor;
-use advanced_explorer_rtengine::{Adjustments, Rendered, Session};
+use openroom_media::develop_input::RawColor;
+use openroom_rtengine::{Adjustments, Rendered, Session};
 use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
@@ -36,7 +36,7 @@ fn camera_saturation(source: &Path) -> Result<(Option<f32>, Option<Rendered>)> {
     let _match_color = crate::timing::start("camera-match");
     // The camera JPEG and the sensor are independent. Open the sensor while
     // extracting the JPEG, but skip the calibration render when no JPEG exists.
-    let read_camera = || advanced_explorer_media::embedded_raw_preview(source);
+    let read_camera = || openroom_media::embedded_raw_preview(source);
     let camera = if can_reuse_raw(source) && SESSION.lock().is_ok_and(|s| s.is_none()) {
         let (opened, camera) = rayon::join(
             || native_session(source, None, 384, false).map(drop),
@@ -70,7 +70,7 @@ pub fn release_raw_source() -> Result<()> {
     Ok(())
 }
 
-pub use advanced_explorer_media::is_raw;
+pub use openroom_media::is_raw;
 
 fn native(
     source: &Path,
@@ -88,7 +88,7 @@ fn native_session(
         .lock()
         .map_err(|_| anyhow::anyhow!("rtengine session failed"))?;
     INITIALIZED
-        .get_or_init(|| advanced_explorer_rtengine::init().map_err(|e| e.to_string()))
+        .get_or_init(|| openroom_rtengine::init().map_err(|e| e.to_string()))
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let metadata = std::fs::metadata(source)?;
@@ -527,7 +527,7 @@ fn prepare_raw_view(source: &Path, bound: u32, adjustments: &Adjustments, gain: 
             rendered.temperature,
             -rendered.green.max(0.02).log2() * 150.,
         ],
-        profile_signature: advanced_explorer_rtengine::VERSION.into(),
+        profile_signature: openroom_rtengine::VERSION.into(),
     };
     Ok((
         WorkingImage {

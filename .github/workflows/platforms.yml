@@ -91,9 +91,9 @@ jobs:
       - run: cargo test --manifest-path crates/develop-core/Cargo.toml --locked -- --test-threads=1
       - name: Verify RAW preview reuse after a folder rename
         run: |
-          cargo build --manifest-path desktop/Cargo.toml --workspace --locked
-          AE_TEST_EXECUTABLE="$PWD/target/debug/advanced-explorer-desktop" AE_PREVIEW_PHOTO="$(find "$RUNNER_TEMP/raw-assets" -name '*D2H*.NEF' -print -quit)" cargo test --manifest-path desktop/Cargo.toml --locked native_raw_relocation_counts -- --ignored
-      - run: OPENROOM_TEST_CLI="$PWD/target/debug/openroomctl" cargo test --manifest-path desktop/Cargo.toml --workspace --locked
+          cargo build -p openroom-desktop -p openroomctl --locked
+          AE_TEST_EXECUTABLE="$PWD/target/debug/openroom-desktop" AE_PREVIEW_PHOTO="$(find "$RUNNER_TEMP/raw-assets" -name '*D2H*.NEF' -print -quit)" cargo test --manifest-path desktop/Cargo.toml --locked native_raw_relocation_counts -- --ignored
+      - run: OPENROOM_TEST_CLI="$PWD/target/debug/openroomctl" cargo test -p openroom-desktop -p openroomctl --locked
       - name: Frontend regression tests
         run: node scripts/test-desktop-ui.cjs
       - name: Startup update regression tests
@@ -155,22 +155,22 @@ jobs:
       - run: npm ci --prefix desktop
       - run: npm --prefix desktop run build
       - run: python scripts/test-package-update.py
-      - run: cargo build --manifest-path desktop/Cargo.toml --workspace --locked
+      - run: cargo build -p openroom-desktop -p openroomctl --locked
       - name: Test the desktop and CLI together
         run: |
           $env:OPENROOM_TEST_CLI = (Resolve-Path target/debug/openroomctl.exe).Path
-          cargo test --manifest-path desktop/Cargo.toml --workspace --locked
-      - run: python scripts/test-highlight-recovery.py target/debug/advanced-explorer-desktop.exe
+          cargo test -p openroom-desktop -p openroomctl --locked
+      - run: python scripts/test-highlight-recovery.py target/debug/openroom-desktop.exe
       - run: python scripts/prepare-ai-denoise.py
-      - run: python scripts/test-ai-denoise-worker.py target/debug/advanced-explorer-desktop.exe
+      - run: python scripts/test-ai-denoise-worker.py target/debug/openroom-desktop.exe
       - name: Verify RAW preview reuse after a folder rename
         run: |
-          $env:AE_TEST_EXECUTABLE = (Resolve-Path target/debug/advanced-explorer-desktop.exe).Path
+          $env:AE_TEST_EXECUTABLE = (Resolve-Path target/debug/openroom-desktop.exe).Path
           $env:AE_PREVIEW_PHOTO = (Get-ChildItem "$env:RUNNER_TEMP/raw-assets" -Filter '*D2H*.NEF').FullName
           cargo test --manifest-path desktop/Cargo.toml --locked native_raw_relocation_counts -- --ignored
       - name: Resident worker recovery
         run: |
-          $env:AE_TEST_EXECUTABLE = (Resolve-Path target/debug/advanced-explorer-desktop.exe).Path
+          $env:AE_TEST_EXECUTABLE = (Resolve-Path target/debug/openroom-desktop.exe).Path
           cargo test --manifest-path desktop/Cargo.toml --locked resident_worker_recovers_after_exit_and_cancellation -- --ignored
       - name: Install Windows UI test browser
         working-directory: desktop

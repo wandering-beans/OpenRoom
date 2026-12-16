@@ -236,8 +236,8 @@ impl Mosaic {
         // Reflect in sensor coordinates so Bayer phase also holds at odd image edges.
         let columns: [_; RGB_TILE] =
             std::array::from_fn(|x| reflect(left + x as isize, self.width));
-        for (channel, plane) in tile.chunks_exact_mut(TILE * TILE).enumerate() {
-            for (y, row) in plane.chunks_exact_mut(TILE).enumerate() {
+        for (channel, plane) in tile.as_chunks_mut::<{ TILE * TILE }>().0.iter_mut().enumerate() {
+            for (y, row) in plane.as_chunks_mut::<TILE>().0.iter_mut().enumerate() {
                 let sy = reflect(top + (2 * y + channel / 2) as isize, self.height);
                 for (x, value) in row.iter_mut().enumerate() {
                     *value = self.pixels[sy * self.width + columns[2 * x + channel % 2]];
@@ -277,7 +277,7 @@ impl Mosaic {
             .chunks_exact_mut(self.width * 3)
             .zip(baseline.pixel_rows())
         {
-            for (pixel, original) in row.chunks_exact_mut(3).zip(originals) {
+            for (pixel, original) in row.as_chunks_mut::<3>().0.iter_mut().zip(originals) {
                 for (channel, value) in pixel.iter_mut().zip(original) {
                     let base = (value.clamp(0., 1.) * 65535.).round() as u32;
                     if let Some(reference) = reference.as_deref_mut() {
@@ -329,7 +329,7 @@ impl Mosaic {
         // Compare each original sensor sample with the same output color at that site.
         let mut output_sum = 0.;
         for (y, row) in rgb.chunks_exact(self.width * 3).enumerate() {
-            for (x, pixel) in row.chunks_exact(3).enumerate() {
+            for (x, pixel) in row.as_chunks::<3>().0.iter().enumerate() {
                 let channel = ((x + self.red[0] as usize) % 2) + ((y + self.red[1] as usize) % 2);
                 output_sum += f64::from(pixel[channel]);
             }
@@ -362,7 +362,7 @@ fn cached_inference(path: &Path, samples: usize) -> Option<Vec<u16>> {
     while pixels.len() < samples {
         let count = ((samples - pixels.len()) * 2).min(bytes.len());
         file.read_exact(&mut bytes[..count]).ok()?;
-        pixels.extend(bytes[..count].chunks_exact(2).map(|v| u16::from_ne_bytes([v[0], v[1]])));
+        pixels.extend(bytes[..count].as_chunks::<2>().0.iter().copied().map(u16::from_ne_bytes));
     }
     Some(pixels)
 }
@@ -389,7 +389,7 @@ pub(super) fn denoise(
         header
             .width
             .checked_mul(header.height)
-            .is_some_and(|n| n > 0 && n <= advanced_explorer_media::MAX_DEVELOP_PIXELS as usize),
+            .is_some_and(|n| n > 0 && n <= openroom_media::MAX_DEVELOP_PIXELS as usize),
         "Development input exceeds 120 megapixels or is empty"
     );
     ensure!(
@@ -441,7 +441,7 @@ pub(super) fn denoise(
     } else {
         let model = load_runtime()?;
         #[cfg(target_os = "linux")]
-        let provider = if provider == "auto" && !advanced_explorer_develop::has_vulkan_gpu() {
+        let provider = if provider == "auto" && !openroom_develop::has_vulkan_gpu() {
             "cpu"
         } else {
             provider
@@ -601,7 +601,7 @@ mod tests {
                     for (sample, value) in reference.iter().zip(values.into_iter().cycle()) {
                         assert!((f32::from(*sample) - value * 65535.).abs() <= 1.);
                     }
-                    for pixel in output.chunks_exact(3) {
+                    for pixel in output.as_chunks::<3>().0 {
                         for (value, channel) in pixel.iter().zip(values) {
                             let expected = channel + (1. - channel) * f32::from(amount) / 100.;
                             assert!((f32::from(*value) - expected * 65535.).abs() <= 1.);
@@ -629,7 +629,7 @@ mod tests {
                 -red[1] - BORDER as isize,
                 &mut tile,
             );
-            for (plane, values) in tile.chunks_exact(TILE * TILE).enumerate() {
+            for (plane, values) in tile.as_chunks::<{ TILE * TILE }>().0.iter().enumerate() {
                 assert!(values.iter().all(|&v| v == plane as f32));
             }
         }

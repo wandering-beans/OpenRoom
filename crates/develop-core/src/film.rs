@@ -79,7 +79,7 @@ impl FilmLook {
         let (width, height) = pixels.dimensions();
         let sw = info.source_width.max(1) as f32;
         let sh = info.source_height.max(1) as f32;
-        let (rw, rh) = if settings.quarter_turns % 2 == 0 {
+        let (rw, rh) = if settings.quarter_turns.is_multiple_of(2) {
             (sw, sh)
         } else {
             (sh, sw)
@@ -103,7 +103,7 @@ impl FilmLook {
             .enumerate()
             .try_for_each(|(y, row)| {
                 ensure!(!cancelled(), "Film look render cancelled");
-                for (x, rgba) in row.chunks_exact_mut(4).enumerate() {
+                for (x, rgba) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let [r, g, b] = [rgba[0], rgba[1], rgba[2]];
                     let l = p.luma[0] * r + p.luma[1] * g + p.luma[2] * b;
                     let pos = l.clamp(0., 1.) * 1024.;

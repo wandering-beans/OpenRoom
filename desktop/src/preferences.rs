@@ -16,9 +16,13 @@ pub enum Language {
 }
 
 pub(crate) fn directory(app: &tauri::AppHandle) -> tauri::Result<PathBuf> {
-    Ok(std::env::var_os("AE_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or(app.path().app_data_dir()?))
+    if let Some(selection) = app.try_state::<crate::catalogs::CatalogSelection>() {
+        return Ok(selection.data.clone());
+    }
+    if let Some(path) = std::env::var_os("AE_DATA_DIR") {
+        return Ok(path.into());
+    }
+    Ok(crate::profile::default_directory(app.path().app_data_dir()?))
 }
 fn read(data: &Path) -> Language {
     std::fs::read(data.join("language.json"))
@@ -125,6 +129,29 @@ pub fn set_auto_update(app: tauri::AppHandle, enabled: bool) -> Reply<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_profiles_use_the_bundle_id_and_existing_catalogs_stay_in_place() {
+        use crate::profile::{APP_ID, PREVIOUS_ID, default_directory};
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["identifier"], APP_ID);
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join(APP_ID);
+        let previous = root.path().join(PREVIOUS_ID);
+        std::fs::create_dir(&current).unwrap();
+        std::fs::create_dir(&previous).unwrap();
+        assert_eq!(default_directory(current.clone()), current);
+        let db = previous.join("catalog.db");
+        crate::Catalog::open(&db).unwrap();
+        let selected = default_directory(current.clone());
+        assert_eq!(selected, previous);
+        assert_eq!(crate::catalogs::startup_catalog(&selected).unwrap(), Some(db));
+        assert!(!current.join("catalog.db").exists());
+        std::fs::write(current.join("selected-catalog.json"), b"[]").unwrap();
+        assert_eq!(default_directory(current.clone()), current);
+        let custom = root.path().join("custom");
+        assert_eq!(default_directory(custom.clone()), custom);
+    }
+
     #[test]
     fn consent_requires_the_current_wording_and_survives_restart() {
         let dir = tempfile::tempdir().unwrap();

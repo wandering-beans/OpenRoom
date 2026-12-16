@@ -462,8 +462,9 @@ async function photoMenu(index: number, event: { preventDefault(): void; current
   if (photoExport.busy || !items[index]) return;
   const tile = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
   const rect = tile?.getBoundingClientRect();
-  if (!selectedPhotos.has(items[index].id) && !await selectPhoto(index)) return;
-  photoExport.menu({ kind: 'photos', ids: selectedIds() }, (event.clientX ?? 0) || rect?.left || 0, (event.clientY ?? 0) || rect?.bottom || 0, tile ?? grid);
+  const id = items[index].id;
+  if (!selectedPhotos.has(id) && !await selectPhoto(index)) return;
+  photoExport.menu({ kind: 'photos', id, ids: selectedIds() }, (event.clientX ?? 0) || rect?.left || 0, (event.clientY ?? 0) || rect?.bottom || 0, tile ?? grid);
 }
 $('viewer').addEventListener('contextmenu', event => {
   const image = $('full-image');
@@ -634,15 +635,13 @@ async function setModule(name: Module, throwErrors = false) {
 $('module-library').onclick = () => setModule('library');
 $('module-develop').onclick = () => setModule('develop');
 $('catalog-location').onclick = () => invoke('reveal_catalog').catch(showError);
-$('catalog-copy').onclick = async () => {
+async function saveCatalogCopy() {
   if (importBusy() || !await allowChange()) return;
-  $('catalog-copy').disabled = true;
   try {
     const path = await invoke('save_catalog_copy');
     if (path) $('status').textContent = t("カタログのコピーを保存しました：{0}", path);
   } catch (failure) { showError(failure); }
-  finally { $('catalog-copy').disabled = false; }
-};
+}
 
 async function switchCatalog(create: boolean) {
   if (importBusy() || document.body.dataset.catalogBusy) return;
@@ -2129,7 +2128,6 @@ try {
     $('catalog-setup').hidden = false;
   } else {
     const catalogPath = await invoke('catalog_path');
-    $('catalog-location').title = catalogPath;
     $('catalog-name').textContent = catalogPath.split(/[\\/]/).at(-1)!.replace(/\.(openroom|db)$/i, '');
     $('catalog-name').title = catalogPath;
     lastPhotoKey = 'openroom.lastPhoto:' + catalogPath;
@@ -2273,6 +2271,7 @@ async function mcpWorkspace(request: McpRequest, signal: AbortSignal) {
 }
 const preferences = createPreferences({
   error: showError,
+  saveCatalogCopy: catalogReady ? saveCatalogCopy : undefined,
   canAutoUpdate: () => (needsCatalog || !$('app-shell').inert) && !importBusy() && !saving && !rotating && !confirmingChange && !photoExport.busy
     && !metadataDirty && !develop.dirty && !develop.busy && !document.body.dataset.catalogBusy,
   async prepareUpdate() {

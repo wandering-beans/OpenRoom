@@ -22,7 +22,7 @@ assert list(privacy.findings(b'-----BEGIN ' + b'PRIVATE KEY-----'))
 assert list(privacy.findings(b'https://' + b'user:password@example.invalid'))
 assert list(privacy.findings(b'/Volumes/' + b'personal-share/photos/example.nef'))
 assert not list(privacy.findings(b'mask-type-mask-image-mask-border-mask-position'))
-assert not list(privacy.findings(b'/source/AdvancedExplorer/src/lib.rs\0/build/home/.cargo/lib.rs'))
+assert not list(privacy.findings(b'/source/OpenRoom/src/lib.rs\0/build/home/.cargo/lib.rs'))
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp)
     (root/'src').mkdir(); (root/'src'/'main.rs').write_text('fn main() {}')

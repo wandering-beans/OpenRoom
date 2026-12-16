@@ -6,7 +6,7 @@ import { AdjustmentSlider, type SliderHandle } from './components/AdjustmentSlid
 import { ColorGrading } from './components/ColorGrading';
 import type { ReactNode } from 'react';
 import type { Invoke } from './backend';
-import { filmLooks, isMonochromeFilm } from './models';
+import { filmLooks, isMonochromeFilm, rawExtensions } from './models';
 import type { Recipe, Settings, SettingsPatch, SettingKey, NumericSetting, Photo, PhotoMetadata, DevelopedPreview, PreviewRegion, RawInfo, HistoryRow, ErrorHandler } from './models';
 type SliderPath = [NumericSetting] | ['local', string] | ['curves' | 'mixer' | 'grading', number, number] | ['crop', number];
 import { element as $ } from './dom';
@@ -316,7 +316,7 @@ export function createDevelop({
     rawReset.hidden = !whiteBalanceReady;
     $('gray-picker').hidden = !whiteBalanceReady;
     $<HTMLButtonElement>('gray-picker').disabled = before || Boolean(tools.comparison());
-    rawProfile.hidden = !rawInfo;
+    rawProfile.hidden = whiteBalanceReady ? !rawInfo : !item || !rawExtensions.has(item.extension.toLowerCase());
     drawCurve();
     tools.sync();
     buttons();
@@ -771,6 +771,7 @@ export function createDevelop({
     autoCaSupported = false;
     rasterTemperature = null;
     whiteBalanceReady = false;
+    $('raw-profile-name').textContent = '—';
     placeholder(next ?? null, () => active && selection === epoch);
     pendingHistogram = null;
     $('develop-histogram').removeAttribute('title');

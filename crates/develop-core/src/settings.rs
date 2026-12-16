@@ -226,13 +226,15 @@ impl Settings {
     /// Version 1 defaults are part of the on-disk format; changing them requires a new version.
     pub fn catalog_recipe(&self) -> Result<String> {
         self.validate()?;
-        let defaults = serde_json::to_value(Self::default())?;
+        static DEFAULTS: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+            serde_json::to_value(Settings::default()).expect("default settings serialize")
+        });
         let mut recipe = serde_json::to_value(self)?;
         recipe
             .as_object_mut()
             .expect("Settings serializes as an object")
             .retain(|key, value| {
-                key == "version" || (key == "film_grain" && self.film_look.is_some()) || defaults.get(key) != Some(value)
+                key == "version" || (key == "film_grain" && self.film_look.is_some()) || DEFAULTS.get(key) != Some(value)
             });
         Ok(serde_json::to_string(&recipe)?)
     }

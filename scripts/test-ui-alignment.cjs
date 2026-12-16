@@ -1,10 +1,15 @@
 const assert = require('node:assert/strict');
 
 module.exports = async function testUiAlignment(page) {
-  await page.goto(new URL('/', page.url()).href);
+  const url = new URL('/', page.url());
+  const catalog = '/catalogs/2026年の撮影記録と作品展の候補写真.openroom';
+  url.searchParams.set('catalog', catalog);
+  await page.goto(url.href);
   await page.locator('.film-tile.active-photo').waitFor();
+  assert.equal(await page.getAttribute('#catalog-name', 'title'), catalog);
+  assert.ok(await page.locator('#catalog-name').evaluate(el => el.scrollWidth > el.clientWidth));
   const checkTools = async () => {
-    const clipped = await page.locator('.view-tools, .navigator h2, .develop-scroll, .develop-bottom').evaluateAll(
+    const clipped = await page.locator('.view-tools, .navigator h2, .catalog-identity, .develop-scroll, .develop-bottom').evaluateAll(
       rows => rows.filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className || node.tagName));
     assert.deepEqual(clipped, [], 'visible controls must fit without horizontal scrolling');
   };

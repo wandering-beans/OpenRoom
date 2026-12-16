@@ -1,5 +1,5 @@
 use super::{Images, Store, VERSION};
-use advanced_explorer::{
+use openroom_catalog::{
     Catalog,
     previews::PreviewRecord,
     relink::{FolderSelection, RelinkReport},
@@ -33,8 +33,8 @@ impl Binding {
 }
 
 fn fingerprint(id: String, info: &std::fs::Metadata) -> Option<String> {
-    let modified = advanced_explorer::unix_nanos(info.modified().ok()?);
-    let birth = info.created().ok().map(advanced_explorer::unix_nanos);
+    let modified = openroom_catalog::unix_nanos(info.modified().ok()?);
+    let birth = info.created().ok().map(openroom_catalog::unix_nanos);
     Some(format!("{id}:{}:{modified}:{birth:?}", info.len()))
 }
 
@@ -101,10 +101,10 @@ impl Store {
         {
             return None;
         }
-        let render = advanced_explorer_develop::RENDER_VERSION;
-        let raw = advanced_explorer_media::is_raw(path);
+        let render = openroom_develop::RENDER_VERSION;
+        let raw = openroom_media::is_raw(path);
         if raw {
-            if images.render_version != format!("{}-raw-library-v1", advanced_explorer_develop::RAW_RENDER_VERSION)
+            if images.render_version != format!("{}-raw-library-v1", openroom_develop::RAW_RENDER_VERSION)
                 || !(images.raw_developed || images.camera_fallback)
             {
                 return None;

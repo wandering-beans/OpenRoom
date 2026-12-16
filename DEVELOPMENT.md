@@ -118,9 +118,9 @@ cargo test --manifest-path crates/develop-core/Cargo.toml --locked --release --l
 
 ## データと検証
 
-アプリの識別子は既存の`local.advanced-explorer.desktop`を維持します。macOSの標準カタログは`~/Library/Application Support/local.advanced-explorer.desktop/catalog.db`、プレビューはカタログに隣接する`catalog.db.previews/`、現像用作業キャッシュはその中の`working/`です。テスト用カタログは`AE_DATA_DIR`で分離できます。
+新規インストール時のmacOSの標準カタログは`~/Library/Application Support/local.openroom.desktop/catalog.db`、プレビューはカタログに隣接する`catalog.db.previews/`、現像用作業キャッシュはその中の`working/`です。旧版のカタログや設定がある場合は元の保存先を引き続き使います。テスト用カタログは`AE_DATA_DIR`で分離できます。
 
-隠しファイル、シンボリックリンク、アプリや写真ライブラリの内部は走査しません。アクセスできないルートを空として扱わず、タグやメモを保護します。カタログ保守用CLIにはバックアップと整合性検査を残しています。
+隠しファイル、シンボリックリンク、アプリや写真ライブラリの内部は走査しません。アクセスできないルートを空として扱わず、タグやメモを保護します。バックアップと整合性検査はOpenRoom本体から利用できます。
 
 ```sh
 npm ci --prefix desktop
@@ -155,7 +155,7 @@ node scripts/test-desktop-ui.cjs
 
 開発ビルドでは最初に `python3 scripts/prepare-ai-denoise.py` を実行してください。パッケージ作成時にはこのスクリプトが自動で動きます。撮影データの読み込みから推論、プレビューの生成まで、すべて端末内で行います。
 
-Apple Silicon版は起動後に、`~/Library/Caches/local.advanced-explorer.desktop/coreml/` をバックグラウンドで整理します。ローカルの保存先からモデルがなくなった場合は、そのモデルのキャッシュを削除します。同じ場所でモデルを更新した場合は、新しいモデルのキャッシュを確認できてから旧版を削除します。AI処理で使用中のキャッシュ、`/Volumes/` 以下のモデルのキャッシュ、macOSが管理する推論用キャッシュは残します。
+Apple Silicon版は起動後に、`~/Library/Caches/local.openroom.desktop/coreml/` をバックグラウンドで整理します。ローカルの保存先からモデルがなくなった場合は、そのモデルのキャッシュを削除します。同じ場所でモデルを更新した場合は、新しいモデルのキャッシュを確認できてから旧版を削除します。AI処理で使用中のキャッシュ、`/Volumes/` 以下のモデルのキャッシュ、macOSが管理する推論用キャッシュは残します。
 
 RawNIND UtNet2のBayer版は、RGGB順にまとめた512×512画素の4チャンネル入力から、1024×1024画素のカメラRGBを生成します。各辺で128画素を重ね代として取り、中央の768×768画素を使います。外周はセンサーの配色を保つように折り返し、露出の倍率は画像全体で一度だけ求めます。対応する入力は1億2,000万画素までの2×2 Bayer RAWです。Core MLではML ProgramにCPUとGPUの使用を許可し、GPUの低精度積算を無効にしています。Apple SiliconではCore ML、Windows x64ではDirectML（DirectX 12）、Ubuntu x86_64ではWebGPU（Vulkan）を優先します。対応するGPUがない場合はCPUを使います。セッションの作成や推論に失敗した場合、または出力に無効な画素値が含まれる場合は、CPUで画像全体を自動的に再処理します。モデルの配布元も、低精度演算でのオーバーフローについて説明しています。[モデル仕様](https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind)
 
@@ -163,8 +163,8 @@ RawNIND UtNet2のBayer版は、RGGB順にまとめた512×512画素の4チャン
 
 ```sh
 mkdir trial-auto trial-cpu
-target/release/advanced-explorer-desktop --ai-denoise sample.nef trial-auto auto --crop
-target/release/advanced-explorer-desktop --ai-denoise sample.nef trial-cpu cpu --crop
+target/release/openroom-desktop --ai-denoise sample.nef trial-auto auto --crop
+target/release/openroom-desktop --ai-denoise sample.nef trial-cpu cpu --crop
 ```
 
 ワーカーが返すJSONの `provider` で実際に使った処理系を確認できます。GPU搭載機では `python3 scripts/test-ai-denoise-worker.py <実行ファイル> --require-gpu` で、自動選択の結果とCPU出力との差を検証できます。

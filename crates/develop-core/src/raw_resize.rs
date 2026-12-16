@@ -24,12 +24,13 @@ fn kernels(input: usize, output: usize) -> Vec<Kernel> {
     let inverse = 1. / scale;
     (0..output).map(|i| {
         let center = (i as f64 + 0.5) * scale;
-        let mut start = (center - radius).floor() as usize;
+        let first = (center - radius).floor() as usize;
+        let mut start = first;
         let end = input.min((center + radius).ceil() as usize);
         let mut weights = [0.; TAPS];
         let mut sum = 0.;
         let mut len = 0;
-        for p in start..end {
+        for p in first..end {
             let x = (p as f64 - (center - 0.5)) * inverse;
             if !(-3.0..3.0).contains(&x) {
                 if start == p { start += 1; }

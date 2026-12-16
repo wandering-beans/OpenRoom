@@ -1,4 +1,4 @@
-use advanced_explorer_develop::{self as engine, BaseInfo, Settings, WorkingImage};
+use openroom_develop::{self as engine, BaseInfo, Settings, WorkingImage};
 use std::time::Instant;
 fn measure(mut operation: impl FnMut(), count: usize) -> (f64, f64) {
     operation();

@@ -1,5 +1,5 @@
 //! Compare preview cache I/O and lossless PNG filters using one supplied photo.
-use advanced_explorer_develop as engine;
+use openroom_develop as engine;
 use image::{
     ImageEncoder,
     codecs::png::{CompressionType, FilterType, PngEncoder},

@@ -13,7 +13,7 @@ flags = env.get('CARGO_ENCODED_RUSTFLAGS', '').split('\x1f') if env.get('CARGO_E
 for source, target in [(Path.home(), '/build/home'),
                        (Path(env.get('CARGO_HOME', Path.home() / '.cargo')), '/build/cargo'),
                        (Path(env.get('RUSTUP_HOME', Path.home() / '.rustup')), '/build/rustup'),
-                       (root, '/source/AdvancedExplorer')]:
+                       (root, '/source/OpenRoom')]:
     flags.append(f'--remap-path-prefix={source.resolve()}={target}')
 env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(flags)
 env.pop('RUSTFLAGS', None)

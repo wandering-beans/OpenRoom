@@ -7,6 +7,7 @@ import { UpdateSettings } from './UpdateSettings';
 import licenseText from '../../../LICENSE?raw';
 
 interface PreferencesActions {
+  saveCatalogCopy?(): Promise<void>;
   changeLanguage(value: Language): Promise<void>;
   prepareUpdate(): Promise<void>;
   canAutoUpdate(): boolean;
@@ -17,7 +18,7 @@ export interface PreferencesHandle {
   showJobStatus(message: string): void;
 }
 
-function Preferences({ changeLanguage, prepareUpdate, canAutoUpdate, error, ref }: PreferencesActions & { ref: Ref<PreferencesHandle> }) {
+function Preferences({ changeLanguage, saveCatalogCopy, prepareUpdate, canAutoUpdate, error, ref }: PreferencesActions & { ref: Ref<PreferencesHandle> }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [page, setPage] = useState('general');
   const pages = { general: t('一般'), updates: t('アップデート'), ai: t('AI連携'), license: t('ライセンス') };
@@ -34,6 +35,7 @@ function Preferences({ changeLanguage, prepareUpdate, canAutoUpdate, error, ref 
   const [confirmRotate, setConfirmRotate] = useState(false);
   const [selectedLanguage, setSelectedLanguage] = useState<Language>(language);
   const [languagePending, setLanguagePending] = useState(false);
+  const [copyingCatalog, setCopyingCatalog] = useState(false);
   const [languageStatus, setLanguageStatus] = useState('');
   const [jobStatus, setJobStatus] = useState('');
   const [updating, setUpdating] = useState(false);
@@ -144,6 +146,14 @@ function Preferences({ changeLanguage, prepareUpdate, canAutoUpdate, error, ref 
             </select></label>
             <p className="panel-note">{t('言語を変更すると、編集を保存して画面を再読み込みします。')}</p>
             <p id="language-status" role="status">{languageStatus}</p>
+            {saveCatalogCopy && <button id="catalog-copy" disabled={languagePending || copyingCatalog}
+              title={t('カタログと付属プレビューをコピー。原本と現像用キャッシュは含めません')}
+              onClick={async () => {
+                dialog.current?.close();
+                setCopyingCatalog(true);
+                try { await saveCatalogCopy(); }
+                finally { setCopyingCatalog(false); }
+              }}>{t('カタログのコピーを保存')}</button>}
           </section>
           <div id="settings-updates" hidden={page !== 'updates'}>
             <UpdateSettings prepareUpdate={prepareUpdate} setUpdating={setUpdating} beginAutoUpdate={() => {

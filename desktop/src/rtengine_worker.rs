@@ -1,5 +1,5 @@
 //! Persistent, isolated native rendering. Drag frames share an already decoded RAW.
-use advanced_explorer_develop::{
+use openroom_develop::{
     self as engine, BaseInfo, RenderInfo, RenderedImage, Settings, WorkingImage,
 };
 use anyhow::{Context, Result, ensure};
@@ -148,7 +148,7 @@ fn read_frame(reader: &mut impl BufRead) -> Frame {
             .map(|base| Response::Prepared(Box::new(base)));
     };
     let pixels = u64::from(info.width) * u64::from(info.height);
-    ensure!(pixels > 0 && pixels <= advanced_explorer_media::MAX_DEVELOP_PIXELS, "Invalid rtengine frame dimensions");
+    ensure!(pixels > 0 && pixels <= openroom_media::MAX_DEVELOP_PIXELS, "Invalid rtengine frame dimensions");
     if header.bytes == 0 {
         return Ok(Response::Written(info, Box::new(base)));
     }
@@ -168,7 +168,7 @@ fn read_frame(reader: &mut impl BufRead) -> Frame {
 fn read_base(reader: &mut impl Read, info: BaseInfo, bytes: usize) -> Result<WorkingImage> {
     let count = u64::from(info.width) * u64::from(info.height);
     ensure!(
-        count > 0 && count <= advanced_explorer_media::MAX_DEVELOP_PIXELS && bytes as u64 == count * 16,
+        count > 0 && count <= openroom_media::MAX_DEVELOP_PIXELS && bytes as u64 == count * 16,
         "Invalid resident input dimensions"
     );
     let mut samples = vec![0.; count as usize * 4];
@@ -715,7 +715,7 @@ pub fn library(
             }
         }
         Ok((
-            image::DynamicImage::ImageRgba8(frame.image).into_rgb8(),
+            openroom_media::into_preview_rgb(frame.image)?,
             preview,
             base.camera_saturation,
         ))
@@ -859,7 +859,7 @@ pub fn run(import: bool) -> Result<()> {
                 let bytes = if let Some(path) = &request.display_file {
                     ensure!(!import && !request.prepare && request.region.is_none() && matches!(request.bound, 0 | 1601..=4096)
                         && base.raw.is_some(), "Invalid RAW display file request");
-                    advanced_explorer_media::write_display_preview(path, frame.image)?;
+                    openroom_media::write_display_preview(path, frame.image)?;
                     Vec::new()
                 } else {
                     frame.image.into_raw()

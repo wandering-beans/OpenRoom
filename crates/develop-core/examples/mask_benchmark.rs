@@ -1,5 +1,5 @@
 //! Deterministic mask workload: compare release builds, including output hashes.
-use advanced_explorer_develop::{
+use openroom_develop::{
     self as engine, BaseInfo, Settings, WorkingImage,
     masks::{Mask, Shape},
 };

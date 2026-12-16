@@ -81,7 +81,7 @@ impl ColorTransform {
     pub(crate) fn gpu_preview(&self, pixels: &Rgba32FImage, settings: &Settings)
         -> Option<(image::RgbaImage, [Vec<u32>; 3])> {
         let (width, height) = pixels.dimensions();
-        if u64::from(width) * u64::from(height) > advanced_explorer_media::MAX_DEVELOP_PIXELS || !self.gpu_supported(pixels)
+        if u64::from(width) * u64::from(height) > openroom_media::MAX_DEVELOP_PIXELS || !self.gpu_supported(pixels)
             || std::env::var_os("AE_BENCH_FLOAT_PREVIEW").is_some() { return None; }
         let _stage = crate::timing::start("gpu-packed-preview");
         let mut image = image::RgbaImage::from_raw(width, height, crate::frame_buffer(width, height))?;

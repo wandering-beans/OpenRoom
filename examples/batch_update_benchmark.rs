@@ -1,5 +1,5 @@
 //! Compare release builds using the same durable catalog and batch sizes.
-use advanced_explorer::{Annotation, Catalog, Query};
+use openroom_catalog::{Annotation, Catalog, Query};
 use anyhow::{Result, ensure};
 use serde_json::json;
 use std::{sync::atomic::AtomicBool, time::Instant};

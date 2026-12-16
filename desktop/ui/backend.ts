@@ -83,6 +83,7 @@ export interface Commands {
   invalidate_library_preview: { args: { id: number; bound: number }; result: void };
   photo_metadata: { args: { id: number }; result: PhotoMetadata };
   reveal: { args: { id: number }; result: void };
+  reveal_folder: { args: { selection: FolderSelection }; result: void };
   arm_close_guard: { args: undefined; result: void };
   close_window: { args: undefined; result: void };
   get_develop: { args: { id: number }; result: Recipe };

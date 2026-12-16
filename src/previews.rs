@@ -9,6 +9,24 @@ pub struct PreviewRecord {
     pub error: Option<String>,
 }
 
+/// One consistent view of an item, its edits and its stored preview pair.
+pub struct PreviewSnapshot {
+    pub id: i64,
+    pub stamp: String,
+    pub revision: Option<i64>,
+    pub raw: bool,
+    pub record: Option<PreviewRecord>,
+    pub update: Option<(i64, bool)>,
+}
+
+fn stamp(row: &rusqlite::Row<'_>) -> Result<String> {
+    Ok(serde_json::to_string(&(
+        row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?,
+        row.get::<_, i64>(2)?, row.get::<_, i64>(3)?,
+        row.get_ref(4)?.as_str()?, row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+    ))?)
+}
+
 pub struct RemovedPreview {
     pub id: i64,
     pub data: Option<String>,
@@ -32,13 +50,6 @@ impl Catalog {
         Ok(Some(records.collect::<rusqlite::Result<_>>()?))
     }
 
-    pub fn library_preview_records(&self) -> Result<Vec<PreviewRecord>> {
-        Ok(self.conn.prepare("SELECT stamp,data,error FROM library_previews")?
-            .query_map([], |row| Ok(PreviewRecord {
-                stamp: row.get(0)?, data: row.get(1)?, error: row.get(2)?,
-            }))?.collect::<rusqlite::Result<_>>()?)
-    }
-
     /// Visit cache bindings without materializing all preview metadata at once.
     pub fn visit_stored_previews(&self, mut visit: impl FnMut(&str, &str) -> Result<()>) -> Result<()> {
         let mut query = self.conn.prepare("SELECT stamp,data FROM library_previews WHERE data IS NOT NULL")?;
@@ -58,33 +69,37 @@ impl Catalog {
     }
 
     pub fn preview_update(&self, id: i64) -> Result<Option<(i64, bool)>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT revision,ready FROM develop_preview_updates WHERE item_id=?",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?)
+        let mut query = self.conn.prepare_cached(
+            "SELECT revision,ready FROM develop_preview_updates WHERE item_id=?",
+        )?;
+        Ok(query.query_row([id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
     }
     pub fn release_preview_updates(&self, active_id: i64) -> Result<()> {
-        self.conn.execute(
+        self.conn.prepare_cached(
             "UPDATE develop_preview_updates SET ready=(item_id!=?1) WHERE ready!=(item_id!=?1)",
-            [active_id],
-        )?;
+        )?.execute([active_id])?;
         Ok(())
     }
-    pub fn pending_preview_updates(&self) -> Result<Vec<(i64, i64)>> {
-        self.pending_preview_updates_after(0)
-    }
-    pub fn pending_preview_updates_after(&self, after: i64) -> Result<Vec<(i64, i64)>> {
-        // A rescan or relink makes a missing photo eligible again without losing its edit.
-        Ok(self.conn.prepare(
+
+    // A rescan or relink makes a missing photo eligible again without losing its edit.
+    fn pending_updates(&self) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
+        self.conn.prepare_cached(
             "SELECT u.item_id,u.revision FROM develop_preview_updates u
              JOIN items i ON i.id=u.item_id
              WHERE u.ready=1 AND u.item_id>? AND i.missing=0 ORDER BY u.item_id LIMIT 32",
-        )?.query_map([after], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+        )
     }
+
+    pub fn has_pending_preview_updates(&self) -> Result<bool> {
+        Ok(self.pending_updates()?.exists([0])?)
+    }
+
+    pub fn pending_preview_updates_after(&self, after: i64) -> Result<Vec<(i64, i64)>> {
+        Ok(self.pending_updates()?
+            .query_map([after], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn complete_preview_update(&self, id: i64, revision: i64) -> Result<bool> {
         Ok(self.conn.execute(
             "DELETE FROM develop_preview_updates WHERE item_id=? AND revision=? AND ready=1",
@@ -126,38 +141,55 @@ impl Catalog {
     }
 
     pub fn preview_stamp(&self, id: i64) -> Result<String> {
-        Ok(self.preview_stamp_with_revision(id)?.0)
+        let mut query = self.conn.prepare_cached(
+            "SELECT r.path,i.path,i.size,i.modified,i.identity,d.revision
+             FROM items i JOIN roots r ON r.id=i.root_id
+             LEFT JOIN develop_edits d ON d.item_id=i.id WHERE i.id=?",
+        )?;
+        let mut rows = query.query([id])?;
+        stamp(rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?)
     }
 
-    pub fn preview_stamp_with_revision(&self, id: i64) -> Result<(String, i64)> {
-        let values = self.conn.query_row(
-            "SELECT r.path,i.path,i.size,i.modified,i.identity,COALESCE(d.revision,0) FROM items i JOIN roots r ON r.id=i.root_id LEFT JOIN develop_edits d ON d.item_id=i.id WHERE i.id=?",
-            [id],
-            |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?)),
+    pub fn preview_snapshot(&self, id: i64) -> Result<Option<PreviewSnapshot>> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT r.path,i.path,i.size,i.modified,i.identity,d.revision,i.extension,
+                    p.stamp,p.data,p.error,u.revision,u.ready
+             FROM items i JOIN roots r ON r.id=i.root_id
+             LEFT JOIN develop_edits d ON d.item_id=i.id
+             LEFT JOIN library_previews p ON p.item_id=i.id
+             LEFT JOIN develop_preview_updates u ON u.item_id=i.id WHERE i.id=?",
         )?;
-        Ok((serde_json::to_string(&values)?, values.5))
+        let mut rows = query.query([id])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        Ok(Some(PreviewSnapshot {
+            id,
+            stamp: stamp(row)?,
+            revision: row.get(5)?,
+            raw: crate::RAW_EXTENSIONS.contains(&row.get_ref(6)?.as_str()?),
+            record: match row.get(7)? {
+                Some(stamp) => Some(PreviewRecord { stamp, data: row.get(8)?, error: row.get(9)? }),
+                None => None,
+            },
+            update: match row.get(10)? {
+                Some(revision) => Some((revision, row.get(11)?)),
+                None => None,
+            },
+        }))
     }
 
     pub fn is_raw_photo(&self, id: i64) -> Result<bool> {
-        let extension: String = self.conn.query_row("SELECT extension FROM items WHERE id=?", [id], |row| row.get(0))?;
+        let mut query = self.conn.prepare_cached("SELECT extension FROM items WHERE id=?")?;
+        let extension: String = query.query_row([id], |row| row.get(0))?;
         Ok(crate::RAW_EXTENSIONS.contains(&extension.as_str()))
     }
 
     pub fn library_preview(&self, id: i64) -> Result<Option<PreviewRecord>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT stamp,data,error FROM library_previews WHERE item_id=?",
-                [id],
-                |r| {
-                    Ok(PreviewRecord {
-                        stamp: r.get(0)?,
-                        data: r.get(1)?,
-                        error: r.get(2)?,
-                    })
-                },
-            )
-            .optional()?)
+        let mut query = self.conn.prepare_cached(
+            "SELECT stamp,data,error FROM library_previews WHERE item_id=?",
+        )?;
+        Ok(query.query_row([id], |row| Ok(PreviewRecord {
+            stamp: row.get(0)?, data: row.get(1)?, error: row.get(2)?,
+        })).optional()?)
     }
 
     /// Fill older preview metadata only while the originally inspected record is still current.
@@ -545,18 +577,19 @@ mod tests {
         let settings = r#"{"version":1,"exposure":1}"#;
         catalog.save_develop_recipe(id, settings, 0).unwrap();
         catalog.save_develop_recipe(id, settings, 1).unwrap();
-        assert!(catalog.pending_preview_updates().unwrap().is_empty());
+        assert!(!catalog.has_pending_preview_updates().unwrap());
         catalog.release_preview_updates(id).unwrap();
-        assert!(catalog.pending_preview_updates().unwrap().is_empty());
+        assert!(!catalog.has_pending_preview_updates().unwrap());
         catalog.release_preview_updates(id + 1).unwrap();
-        assert_eq!(catalog.pending_preview_updates().unwrap(), vec![(id, 2)]);
+        assert!(catalog.has_pending_preview_updates().unwrap());
+        assert_eq!(catalog.pending_preview_updates_after(0).unwrap(), vec![(id, 2)]);
         std::fs::rename(photos.join("a.jpg"), dir.path().join("away.jpg")).unwrap();
         catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
-        assert!(catalog.pending_preview_updates().unwrap().is_empty(), "skip missing originals until rescan");
+        assert!(!catalog.has_pending_preview_updates().unwrap(), "skip missing originals until rescan");
         assert_eq!(catalog.preview_update(id).unwrap(), Some((2, true)));
         std::fs::rename(dir.path().join("away.jpg"), photos.join("a.jpg")).unwrap();
         catalog.scan(&AtomicBool::new(false), |_| {}).unwrap();
-        assert_eq!(catalog.pending_preview_updates().unwrap(), vec![(id, 2)]);
+        assert_eq!(catalog.pending_preview_updates_after(0).unwrap(), vec![(id, 2)]);
         assert!(!catalog.complete_preview_update(id, 1).unwrap());
         assert_eq!(catalog.preview_update(id).unwrap(), Some((2, true)));
         catalog.save_develop_recipe(id, settings, 2).unwrap();

@@ -1,8 +1,10 @@
 import { filmLooks } from '../models';
+import { revealLabel, t } from '../i18n';
 import { WarningBanner } from './WarningBanner';
 import { PhotoRotationButtons } from './Library';
 
 export function Workspace() {
+  const switchHint = t('カタログを切り替えると、編集を保存して再起動します。');
   return <>
   <div id="app-shell" inert>
   <button id="toggle-modulebar" aria-label="モジュールバーを切り替え" aria-expanded="true" title="モジュールバー (F5)">▴</button>
@@ -24,19 +26,27 @@ export function Workspace() {
           <div id="navigator-resize" className="panel-resize" role="separator" tabIndex={0} aria-label="ナビゲーターの高さ" aria-orientation="horizontal" aria-controls="navigator-preview" title="ドラッグまたは上下キーで高さを調整。ダブルクリックまたはEnterで元に戻す"></div>
         </details>
         <div className="sidebar-scroll">
-          <details className="panel catalog-panel">
+          <details className="panel catalog-panel" open>
             <summary>カタログ</summary>
-            <div className="catalog-identity"><span className="catalog-icon" aria-hidden="true">▤</span><div><span className="catalog-caption">現在のカタログ</span><strong id="catalog-name"></strong></div></div>
-            <button id="all" className="folder-row active"><span>すべての写真</span><span id="catalog-count" className="folder-count"></span></button>
-            <details id="catalog-manage" className="catalog-manage">
-              <summary>カタログを管理</summary>
+            <div className="catalog-identity">
+              <svg className="ui-icon" viewBox="0 0 18 18" aria-hidden="true"><ellipse cx="9" cy="4" rx="6.5" ry="2.6" /><path d="M2.5 4v10c0 3.5 13 3.5 13 0V4M2.5 9c0 3.5 13 3.5 13 0" /></svg>
+              <strong id="catalog-name" />
               <div className="catalog-actions">
-                <button id="catalog-open">開く</button><button id="catalog-new">新規作成</button>
-                <button id="catalog-location" title="カタログの保存場所を開く">保存場所を表示</button>
-                <button id="catalog-copy" title="カタログと付属プレビューをコピー。原本と現像用キャッシュは含めません">コピーを保存</button>
+                <button id="catalog-open" aria-label="既存のカタログを開く" title={t('既存のカタログを開く') + '\n' + switchHint}>
+                  <svg className="ui-icon" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 14.5V3.5h5L9 6h6v2M2 14.5l2.5-6H17l-2.5 6H2Z" /></svg>
+                </button>
+                <button id="catalog-new" aria-label="カタログを作成" title={t('カタログを作成') + '\n' + switchHint}>
+                  <svg className="ui-icon" viewBox="0 0 18 18" aria-hidden="true"><path d="M2.5 9h13M9 2.5v13" /></svg>
+                </button>
+                <button id="catalog-location" aria-label={revealLabel} title={revealLabel}>
+                  <svg className="ui-icon" viewBox="0 0 18 18" aria-hidden="true"><path d="M9 16c2-2.4 5.5-5.8 5.5-9A5.5 5.5 0 0 0 3.5 7c0 3.2 3.5 6.6 5.5 9Z" /><circle cx="9" cy="7" r="1.9" /></svg>
+                </button>
               </div>
-              <p className="panel-note">カタログを切り替えると、編集を保存して再起動します。</p>
-            </details>
+            </div>
+            <button id="all" className="folder-row active">
+              <svg className="ui-icon" viewBox="0 0 18 18" aria-hidden="true"><rect x="2" y="3" width="14" height="12" rx="1.4" /><path d="m2 13 4-4 3 3 3-4 4 4" /><circle cx="6" cy="6.5" r=".85" fill="currentColor" stroke="none" /></svg>
+              <span>すべての写真</span><span id="catalog-count" className="folder-count" />
+            </button>
           </details>
           <details id="folder-panel" className="panel folder-panel" open>
             <summary className="panel-heading"><h2>フォルダー</h2>

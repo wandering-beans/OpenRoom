@@ -121,31 +121,47 @@ pub fn write_display_preview(destination: &Path, pixels: image::RgbaImage) -> Re
     Ok(())
 }
 
-/// A transient frame has no further consumers. Reuse its allocation when packing RGB.
+/// Drop alpha only for consumers that already require RGB. Preserve the color space.
+pub fn into_preview_rgb(pixels: image::RgbaImage) -> Result<image::RgbImage> {
+    use rayon::prelude::*;
+    let (width, height) = pixels.dimensions();
+    let color = pixels.color_space();
+    let mut bytes = pixels.into_raw();
+    // The first three pixels make room for one more RGB pixel. Each subsequent
+    // batch fits entirely before its unread RGBA source, so workers cannot overlap it.
+    let count = width as usize * height as usize;
+    let mut start = count.min(3);
+    for i in 1..start {
+        bytes.copy_within(i * 4..i * 4 + 3, i * 3);
+    }
+    while start < count {
+        let end = (start * 4 / 3).min(count);
+        let (written, unread) = bytes.split_at_mut(start * 4);
+        let rgb = written[start * 3..end * 3].as_chunks_mut::<3>().0;
+        let rgba = unread[..(end - start) * 4].as_chunks::<4>().0;
+        rgb.par_iter_mut().zip(rgba).with_min_len(128 * 1024).for_each(|(dst, src)| {
+            *dst = [src[0], src[1], src[2]];
+        });
+        start = end;
+    }
+    bytes.truncate(count * 3);
+    let mut rgb = image::RgbImage::from_raw(width, height, bytes).context("Invalid RGB frame")?;
+    rgb.set_color_space(color)?;
+    Ok(rgb)
+}
+
 pub fn encode_display_preview(output: impl std::io::Write, pixels: image::RgbaImage) -> Result<()> {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     use rayon::prelude::*;
     let encoder = PngEncoder::new_with_quality(output, CompressionType::Uncompressed, FilterType::NoFilter);
     let (width, height) = pixels.dimensions();
-    let mut bytes = pixels.into_raw();
-    if bytes.par_chunks(256 * 1024).all(|block| {
+    if pixels.as_raw().par_chunks(256 * 1024).all(|block| {
         block.as_chunks::<4>().0.iter().fold(true, |opaque, p| opaque & (p[3] == 255))
     }) {
-        // Pack forward in small blocks to avoid another 305 MB for a 102 MP photo.
-        const BLOCK: usize = 2048;
-        let mut rgb = [0; BLOCK * 3];
-        let count = bytes.len() / 4;
-        for start in (0..count).step_by(BLOCK) {
-            let end = (start + BLOCK).min(count);
-            let block = &mut rgb[..(end - start) * 3];
-            for (dst, src) in block.chunks_exact_mut(3).zip(bytes[start * 4..end * 4].chunks_exact(4)) {
-                dst.copy_from_slice(&src[..3]);
-            }
-            bytes[start * 3..end * 3].copy_from_slice(block);
-        }
-        encoder.write_image(&bytes[..count * 3], width, height, image::ExtendedColorType::Rgb8)?;
+        let rgb = into_preview_rgb(pixels)?;
+        encoder.write_image(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)?;
     } else {
-        encoder.write_image(&bytes, width, height, image::ExtendedColorType::Rgba8)?;
+        encoder.write_image(pixels.as_raw(), width, height, image::ExtendedColorType::Rgba8)?;
     }
     Ok(())
 }
@@ -424,6 +440,28 @@ fn heif(path: &Path, bound: u32, max_edge: Option<u32>) -> Result<DynamicImage> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_png_preserves_every_channel_across_in_place_pack_boundaries() {
+        for (w, h, alpha) in [(1, 1, 255), (2, 1, 255), (3, 1, 255), (4, 1, 255),
+                              (97, 67, 255), (1601, 997, 255), (1025, 65, 127), (7, 3, 0)] {
+            let mut image = image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([x as u8, y as u8, (x * 17 + y * 31) as u8, 255])
+            });
+            image.get_pixel_mut(w - 1, h - 1)[3] = alpha;
+            let mut png = Vec::new();
+            encode_display_preview(&mut png, image.clone()).unwrap();
+            let decoded = image::load_from_memory(&png).unwrap();
+            assert_eq!(decoded.color().has_alpha(), alpha != 255);
+            assert_eq!(decoded.into_rgba8(), image);
+            let reference = image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
+            let allocation = image.as_raw().as_ptr();
+            let rgb = into_preview_rgb(image).unwrap();
+            assert_eq!(rgb.as_raw().as_ptr(), allocation);
+            assert_eq!(rgb.color_space(), reference.color_space());
+            assert_eq!(rgb, reference);
+        }
+    }
 
     #[test]
     #[ignore = "requires AE_RAW_ASSETS containing the public camera fixtures"]

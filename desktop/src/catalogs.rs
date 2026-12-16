@@ -1,12 +1,56 @@
 //! Catalog selection is applied on restart so in-flight work cannot cross catalogs.
-use crate::{AppState, Catalog, CloseGuard, Reply, work};
+use crate::{AppState, Catalog, CloseGuard, Reply, library_previews, work};
 use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{Mutex, atomic::Ordering},
 };
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
+
+#[derive(Default)]
+pub(crate) struct Connections {
+    idle: Mutex<Vec<(String, Catalog)>>,
+    // The temporary color ranking is private to one SQLite connection.
+    pub(super) color: Mutex<Option<Catalog>>,
+}
+
+impl Connections {
+    // Hold the mutex only to take or return an idle connection. Each query still
+    // reads current paths and revisions, even when a different connection saved them.
+    fn run<T>(&self, db: &Path, job: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
+        let Some(identity) = library_previews::file_id(db) else {
+            return job(&mut Catalog::open(db)?);
+        };
+        let cached = self.idle.lock().unwrap().pop();
+        let mut catalog = match cached {
+            Some((key, catalog)) if key == identity => catalog,
+            _ => Catalog::open(db)?,
+        };
+        let result = job(&mut catalog);
+        if result.is_ok() {
+            let mut idle = self.idle.lock().unwrap();
+            if idle.len() < 4 {
+                idle.push((identity, catalog));
+            }
+        }
+        result
+    }
+}
+
+impl AppState {
+    pub(crate) fn with_catalog<T>(&self, job: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
+        self.catalogs.run(&self.db, job)
+    }
+
+    pub(crate) async fn catalog_work<T: Send + 'static>(
+        &self, job: impl FnOnce(&mut Catalog) -> Result<T> + Send + 'static,
+    ) -> Reply<T> {
+        let db = self.db.clone();
+        let connections = self.catalogs.clone();
+        work(move || connections.run(&db, job)).await
+    }
+}
 
 pub struct CatalogSelection {
     pub data: PathBuf,
@@ -189,7 +233,46 @@ pub async fn restart_catalog(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
     use super::*;
+    #[test]
+    fn idle_connections_are_bounded_and_see_external_writes() -> Result<()> {
+        fn nested(pool: &Connections, db: &Path, depth: usize) -> Result<()> {
+            pool.run(db, |catalog| {
+                assert!(catalog.roots()?.is_empty());
+                if depth > 0 { nested(pool, db, depth - 1)?; }
+                Ok(())
+            })
+        }
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("catalog.db");
+        let mut writer = Catalog::open(&db)?;
+        let pool = Connections::default();
+        nested(&pool, &db, 7)?;
+        let supported = library_previews::file_id(&db).is_some();
+        assert_eq!(pool.idle.lock().unwrap().len(), if supported { 4 } else { 0 });
+        let photos = dir.path().join("photos");
+        std::fs::create_dir(&photos)?;
+        std::fs::write(photos.join("test.nef"), b"raw")?;
+        writer.add_root(&photos)?;
+        writer.scan(&AtomicBool::new(false), |_| {})?;
+        let id = writer.preview_items(None, 0)?[0];
+        let first = pool.run(&db, |catalog| catalog.preview_snapshot(id))?.unwrap();
+        assert!(first.raw && first.revision.is_none() && first.record.is_none());
+        writer.save_library_preview(id, &first.stamp, Some("{}"), None)?;
+        writer.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0)?;
+        let next = pool.run(&db, |catalog| catalog.preview_snapshot(id))?.unwrap();
+        assert_eq!(next.revision, Some(1));
+        assert_eq!(next.update, Some((1, false)));
+        assert_eq!(next.record.unwrap().stamp, first.stamp);
+        assert_ne!(next.stamp, first.stamp);
+        assert_eq!(next.stamp, writer.preview_stamp(id)?);
+        let other = dir.path().join("other.db");
+        Catalog::open(&other)?;
+        assert!(pool.run(&other, |catalog| catalog.preview_snapshot(id))?.is_none());
+        Ok(())
+    }
+
     #[test]
     fn selection_survives_restart_and_rejects_foreign_or_existing_files() {
         let dir = tempfile::tempdir().unwrap();

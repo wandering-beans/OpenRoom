@@ -2,12 +2,9 @@ import { useEffect, useImperativeHandle, useMemo, useRef, useState, type CSSProp
 import { createRoot } from 'react-dom/client';
 import { createPortal, flushSync } from 'react-dom';
 import { command, listen, type CatalogRemoval, type ExportFormat, type ExportReport, type FolderSelection, type Unlisten } from '../backend';
-import { errorText, t } from '../i18n';
-import type { Photo } from '../models';
+import { errorText, revealLabel, t } from '../i18n';
+import { rawExtensions, type Photo } from '../models';
 import { ExportPreview, type ExportPreviewLoader } from './ExportPreview';
-
-// Keep the format picker in sync with advanced_explorer_media::RAW_EXTENSIONS.
-const rawExtensions = new Set('dng cr2 cr3 crw arw sr2 srf raf nef nrw rw2 orf pef rwl srw 3fr fff iiq'.split(' '));
 
 interface ExportActions {
   selectedItems(ids: number[]): Promise<Photo[]>;
@@ -18,10 +15,12 @@ interface ExportActions {
   relink(selection: FolderSelection): Promise<void>;
   remove(selection: CatalogRemoval, mode: 'catalog' | 'disk'): Promise<void>;
 }
+type MenuSelection = FolderSelection | { kind: 'photos'; id: number; ids: number[] };
+
 interface PhotoExportHandle {
   readonly busy: boolean;
   open(ids: number[], trigger: HTMLElement): Promise<void>;
-  menu(selection: CatalogRemoval, x: number, y: number, tile: HTMLElement): void;
+  menu(selection: MenuSelection, x: number, y: number, tile: HTMLElement): void;
 }
 type Phase = 'idle' | 'choosing' | 'running';
 const exportFolderKey = 'openroom.export.folder';
@@ -31,7 +30,7 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
   const menu = useRef<HTMLDivElement>(null);
   const browse = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
-  const [selection, setSelection] = useState<CatalogRemoval>({ kind: 'photos', ids: [] });
+  const [selection, setSelection] = useState<MenuSelection>({ kind: 'photos', id: 0, ids: [] });
   const opening = useRef(false);
   const phaseRef = useRef<Phase>('idle');
   const [phase, setPhase] = useState<Phase>('idle');
@@ -73,6 +72,11 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
   function closeMenu(restoreFocus = false) {
     setMenuOpen(false);
     if (restoreFocus) focusPhoto();
+  }
+  function removeSelection(mode: 'catalog' | 'disk') {
+    closeMenu();
+    const target = selection.kind === 'photos' ? { kind: selection.kind, ids: selection.ids } : selection;
+    void remove(target, mode).catch(error).finally(focusPhoto);
   }
   useImperativeHandle(ref, () => ({
     get busy() { return dialog.current?.open ?? false; },
@@ -201,9 +205,15 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
       {selection.kind !== 'photos' && <button id="catalog-relink" role="menuitem" onClick={() => {
         closeMenu();
         void relink(selection).catch(error).finally(focusPhoto);
-      }}>{t('見つからない原本を検索…')}</button>}
-      <button id="catalog-remove" role="menuitem" onClick={() => { closeMenu(); void remove(selection, 'catalog').catch(error).finally(focusPhoto); }}>{t('カタログから削除…')}</button>
-      <button id="disk-remove" role="menuitem" onClick={() => { closeMenu(); void remove(selection, 'disk').catch(error).finally(focusPhoto); }}>{t('ディスクから削除…')}</button>
+      }}>{t('見つからないファイルを検索')}</button>}
+      <button id="catalog-reveal" role="menuitem" onClick={() => {
+        closeMenu(true);
+        const request = selection.kind === 'photos' ? command('reveal', { id: selection.id }) : command('reveal_folder', { selection });
+        void request.catch(error);
+      }}>{revealLabel}</button>
+      <div role="separator" />
+      <button id="catalog-remove" role="menuitem" onClick={() => removeSelection('catalog')}>{t('カタログから削除')}</button>
+      <button id="disk-remove" role="menuitem" onClick={() => removeSelection('disk')}>{t('ディスクから削除')}</button>
     </div>
     <dialog id="export-dialog" ref={dialog} aria-labelledby="export-title" onClose={() => { setPhotos([]); focusPhoto(); }}
       onCancel={event => { if (phaseRef.current !== 'idle') event.preventDefault(); }}>

@@ -2,21 +2,31 @@ const assert = require('node:assert/strict');
 
 module.exports = async function testCatalogRemoval(page) {
   await page.goto(new URL(page.url()).origin);
-  async function checkMenuWidth() {
-    const excess = await page.locator('#photo-menu').evaluate(menu => {
+  async function checkMenuSize() {
+    const {excess, heights, height} = await page.locator('#photo-menu').evaluate(menu => {
       const rows = Array.from(menu.querySelectorAll('button')).filter(button => button.offsetWidth);
       const widths = rows.map(button => {
         const text = document.createRange();
         text.selectNodeContents(button);
         return text.getBoundingClientRect().width;
       });
-      return menu.offsetWidth - Math.max(...widths);
+      return {excess:menu.offsetWidth - Math.max(...widths), heights:rows.map(row => row.offsetHeight), height:menu.offsetHeight};
     });
     assert.ok(excess >= 0 && excess <= 32, `Menu exceeds its longest label by ${excess}px`);
+    assert.ok(heights.every(h => h >= 24) && height <= 112, `Menu height ${height}px, rows ${heights}`);
   }
   const first = page.locator('.film-tile[title="photo-0000.jpg"]');
   const second = page.locator('.film-tile[title="photo-0001.jpeg"]');
   await first.waitFor();
+  const revealLabel = await page.evaluate(() => /Mac/.test(navigator.platform) ? 'Finderで表示'
+    : /^Win/.test(navigator.platform) ? 'エクスプローラで表示' : 'ファイルマネージャーで表示');
+  assert.equal(await page.locator('#catalog-location').getAttribute('title'), revealLabel);
+  async function reveal(row, command, args) {
+    await row.click({button:'right'});
+    await page.getByRole('menuitem', {name:revealLabel, exact:true}).click();
+    await page.locator('#photo-menu').waitFor({state:'hidden'});
+    assert.deepEqual(await page.evaluate(name => calls.filter(c => c.command === name).at(-1)?.args, command), args);
+  }
   assert.equal(await page.locator('#search').evaluate(el =>
     ['c','v'].every(key => el.dispatchEvent(new KeyboardEvent('keydown',
       {key,ctrlKey:true,bubbles:true,cancelable:true})))),true);
@@ -42,6 +52,8 @@ module.exports = async function testCatalogRemoval(page) {
   await checkFolderOrder();
   await page.click('#module-develop');
   await checkFolderOrder();
+  await reveal(page.locator('.folder-row[data-folder="Trip/撮影2"] .folder-label'), 'reveal_folder',
+    {selection:{kind:'folder', root_id:1, path:'Trip/撮影2'}});
   await page.click('#module-library');
   for (const name of ['Trip\\Day', 'Trip/Day']) {
     const row = page.locator('.folder-row').filter({has:page.locator('.folder-label', {hasText:name === 'Trip/Day' ? /^Day$/ : /^Trip\\Day$/})});
@@ -72,17 +84,18 @@ module.exports = async function testCatalogRemoval(page) {
   await page.locator('.folder-row[data-root="2"][data-folder=""] .folder-label').click();
   await page.waitForFunction(() => document.querySelector('#result-count').textContent === '42枚の写真');
   await parent.click();
+  await reveal(parent, 'reveal_folder', {selection:{kind:'parent', path:'/albums', root_ids:[2,3]}});
   for (const key of ['Shift+F10','ContextMenu']) {
     await parent.press(key);
     await page.locator('#photo-menu').waitFor();
-    await checkMenuWidth();
+    await checkMenuSize();
     await page.keyboard.press('Escape');
     assert(await parent.evaluate(el => el === document.activeElement));
     assert.equal(await parent.getAttribute('aria-expanded'), 'false');
   }
   await page.evaluate(() => { window.relinkReport = {linked:2, not_found:1, conflicts:0, unreadable:0, first_id:6000}; });
   await parent.click({button:'right'});
-  await page.getByRole('menuitem', {name:'見つからない原本を検索…'}).click();
+  await page.getByRole('menuitem', {name:'見つからないファイルを検索', exact:true}).click();
   await page.waitForFunction(() => document.querySelector('#status').textContent === '再接続 2枚・見つからない原本 1枚・候補の競合 0枚');
   assert.equal(await page.locator('#title').textContent(), 'すべての写真');
   assert.deepEqual(await page.evaluate(() => calls.filter(c => c.command === 'relink_folder').map(c => c.args.selection)),
@@ -126,7 +139,7 @@ module.exports = async function testCatalogRemoval(page) {
   await page.keyboard.press('ContextMenu');
   await page.locator('#photo-menu').waitFor();
   assert.equal(await page.locator('#catalog-relink').isVisible(), false);
-  await checkMenuWidth();
+  await checkMenuSize();
   await page.keyboard.press('Escape');
   await first.click({button:'right'});
   await page.click('#disk-remove');
@@ -138,6 +151,8 @@ module.exports = async function testCatalogRemoval(page) {
   assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'trash_photos').length), 0);
 
   await first.click(); await second.click({modifiers:['Shift']});
+  await reveal(second, 'reveal', {id:2});
+  await reveal(first, 'reveal', {id:1});
   await first.click({button:'right'}); await page.click('#disk-remove');
   await page.locator('#discard-dialog[open]').waitFor();
   assert.match(await page.locator('#discard-message').textContent(), /2枚の写真/);

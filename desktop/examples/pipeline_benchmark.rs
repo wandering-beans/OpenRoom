@@ -1,5 +1,5 @@
 //! Compare complete preview stages on the same real input before/after changes.
-use advanced_explorer_develop::{self as engine, Settings};
+use openroom_develop::{self as engine, Settings};
 use image::{
     ImageEncoder,
     codecs::png::{CompressionType, FilterType, PngEncoder},

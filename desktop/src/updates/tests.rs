@@ -343,7 +343,7 @@ async fn packaged_release_verifies_and_installs_with_the_production_public_key()
 #[test]
 fn installed_update_guard_rejects_development_folders_and_other_platforms() {
     let temp = tempfile::tempdir().unwrap();
-    let executable = temp.path().join("advanced-explorer-desktop.exe");
+    let executable = temp.path().join("openroom-desktop.exe");
     std::fs::write(&executable, b"fixture").unwrap();
     assert!(!installed_application(&executable, "windows-x86_64"));
     std::fs::write(temp.path().join("uninstall.exe"), b"fixture").unwrap();
@@ -355,7 +355,7 @@ fn installed_update_guard_rejects_development_folders_and_other_platforms() {
     assert!(!installed_application(&executable, "windows-x86_64"));
     std::fs::write(
         temp.path().join("openroom-install-target"),
-        "local.advanced-explorer.desktop/windows-x86_64/nsis\n",
+        "local.openroom.desktop/windows-x86_64/nsis\n",
     )
     .unwrap();
     assert!(installed_application(&executable, "windows-x86_64"));

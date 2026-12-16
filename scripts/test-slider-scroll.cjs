@@ -6,6 +6,18 @@ module.exports = async function testSliderScroll(page, url) {
   await page.waitForFunction(() => document.querySelector('#full-image').src.includes('develop-'));
   const panel = page.locator('.develop-scroll');
   const slider = page.locator('#develop-exposure');
+  // Metadata can arrive between moving onto the ticks and pressing the mouse.
+  assert.equal(await page.evaluate(() => {
+    const info = document.querySelector('#develop-photo-info span:last-child');
+    const input = document.querySelector('#develop-exposure');
+    const original = info.textContent;
+    try {
+      info.textContent = '—';
+      const top = input.getBoundingClientRect().top;
+      info.textContent = '1/250 秒';
+      return input.getBoundingClientRect().top - top;
+    } finally { info.textContent = original; }
+  }), 0, 'loading camera metadata must not move the sliders');
   await slider.scrollIntoViewIfNeeded();
   const box = await slider.boundingBox();
   const scrollTop = () => panel.evaluate(node => node.scrollTop);

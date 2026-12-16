@@ -180,6 +180,13 @@ pub struct AnnotationPatch {
 pub struct Catalog {
     conn: Connection,
 }
+pub struct DevelopSnapshot<T> {
+    pub settings: T,
+    pub revision: i64,
+    pub raw: bool,
+    pub undo: Vec<T>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct HistoryEntry {
     pub id: i64,
@@ -395,12 +402,41 @@ PRAGMA user_version=9; COMMIT;")?;
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn develop_recipe(&self, id: i64) -> Result<(Option<String>, i64)> {
-        Ok(self.conn.query_row(
+        let mut query = self.conn.prepare_cached(
             "SELECT d.recipe,coalesce(d.revision,0) FROM items i LEFT JOIN develop_edits d ON d.item_id=i.id WHERE i.id=?",
-            [id],
-            |row| {let value=row.get_ref(0)?;Ok((if value==rusqlite::types::ValueRef::Null {None}else{Some(workflow::decode_recipe(value)?)},row.get(1)?))},
-        )?)
+        )?;
+        Ok(query.query_row([id], |row| {
+            let recipe = match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Null => None,
+                value => Some(workflow::decode_recipe(value)?),
+            };
+            Ok((recipe, row.get(1)?))
+        })?)
     }
+    /// A concurrent save must not mix the current recipe with another revision's undo stack.
+    pub fn develop_snapshot<T>(
+        &self, id: i64, mut parse: impl FnMut(&str) -> Result<T>,
+    ) -> Result<DevelopSnapshot<T>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (recipe, revision) = self.develop_recipe(id)?;
+        let raw = self.is_raw_photo(id)?;
+        let settings = parse(recipe.as_deref().unwrap_or("{}"))?;
+        let mut undo = Vec::new();
+        if recipe.is_some() {
+            // The newest history entry is the current recipe.
+            let mut query = tx.prepare_cached(
+                "SELECT recipe FROM develop_history WHERE item_id=? ORDER BY id DESC LIMIT 10 OFFSET 1",
+            )?;
+            let mut rows = query.query([id])?;
+            while let Some(row) = rows.next()? {
+                undo.push(parse(&workflow::decode_recipe(row.get_ref(0)?)?)?);
+            }
+            undo.reverse();
+        }
+        tx.commit()?;
+        Ok(DevelopSnapshot { settings, revision, raw, undo })
+    }
+
     pub fn save_develop_recipe(
         &mut self,
         id: i64,
@@ -451,8 +487,7 @@ PRAGMA user_version=9; COMMIT;")?;
     }
     fn write_develop_steps(&mut self, id: i64, steps: &[HistoryEdit], expected_revision: i64, replace: bool) -> Result<i64> {
         // Check outside the savepoint so its first statement can acquire the writer lock.
-        ensure!(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM items WHERE id=?)", [id], |r| r.get::<_, bool>(0))?,
-            "Photo is not in this catalog");
+        self.require_photo(id)?;
         Self::store_develop_steps(self.conn.savepoint()?, id, steps, expected_revision, replace)
     }
     fn store_develop_steps(
@@ -512,23 +547,25 @@ PRAGMA user_version=9; COMMIT;")?;
         } else {
             Vec::new()
         };
-        let mut retained = Vec::new();
-        for step in steps {
+        let mut retained = Vec::with_capacity(steps.len());
+        for (index, step) in steps.iter().enumerate() {
             if let Some((history_id, _)) = existing.iter().find(|(history_id, recipe)| {
                 *history_id > retained.last().copied().unwrap_or(0) && *recipe == step.recipe
             }) {
                 retained.push(*history_id);
                 continue;
             }
-            transaction.execute(
+            // The final step and develop_edits store identical bytes, including compressed masks.
+            let encoded;
+            let value = if index + 1 == steps.len() {
+                &recipe
+            } else {
+                encoded = workflow::encode_recipe(&step.recipe)?;
+                &encoded
+            };
+            transaction.prepare_cached(
                 "INSERT INTO develop_history(item_id,recipe,label,created) VALUES(?,?,?,?)",
-                params![
-                    id,
-                    workflow::encode_recipe(&step.recipe)?,
-                    step.label,
-                    now()
-                ],
-            )?;
+            )?.execute(params![id, value, step.label, now()])?;
             retained.push(transaction.last_insert_rowid());
         }
         for (history_id, _) in existing {
@@ -539,17 +576,12 @@ PRAGMA user_version=9; COMMIT;")?;
                 )?;
             }
         }
-        transaction.execute("DELETE FROM develop_history WHERE item_id=? AND id NOT IN (SELECT id FROM develop_history WHERE item_id=? ORDER BY id DESC LIMIT 11)", params![id,id])?;
+        if !replace {
+            transaction.execute("DELETE FROM develop_history WHERE item_id=? AND id NOT IN (SELECT id FROM develop_history WHERE item_id=? ORDER BY id DESC LIMIT 11)", params![id,id])?;
+        }
         transaction.execute("INSERT INTO develop_preview_updates(item_id,revision,ready) VALUES(?,?,0) ON CONFLICT(item_id) DO UPDATE SET revision=excluded.revision,ready=0", params![id,expected_revision+1])?;
         transaction.commit()?;
         Ok(expected_revision + 1)
-    }
-    pub fn remove_root(&mut self, id: i64) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        removal::remove_root(&tx, id)?;
-        tx.execute("UPDATE state SET generation=generation+1", [])?;
-        tx.commit()?;
-        Ok(())
     }
     pub fn scan(
         &mut self,
@@ -796,10 +828,11 @@ PRAGMA user_version=9; COMMIT;")?;
     }
     /// Resolve only the location columns; large notes/tags must never delay image requests.
     pub fn source_path(&self, id: i64) -> Result<PathBuf> {
-        let (root, relative, missing, extension): (String, String, bool, String) = self.conn.query_row(
+        let mut query = self.conn.prepare_cached(
             "SELECT r.path,i.path,i.missing,i.extension FROM items i JOIN roots r ON r.id=i.root_id WHERE i.id=?",
-            [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
+        let (root, relative, missing, extension): (String, String, bool, String) =
+            query.query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
         Self::resolve_source(&root, &relative, missing, &extension)
     }
 
@@ -823,6 +856,12 @@ PRAGMA user_version=9; COMMIT;")?;
         );
         Ok(path)
     }
+    pub fn require_photo(&self, id: i64) -> Result<()> {
+        let mut query = self.conn.prepare_cached("SELECT 1 FROM items WHERE id=?")?;
+        ensure!(query.exists([id])?, "Photo is not in this catalog");
+        Ok(())
+    }
+
     pub fn detail(&self, id: i64) -> Result<Detail> {
         Ok(self.conn.query_row(
             &format!("SELECT {COLUMNS},tags,memo FROM items WHERE id=?"),
@@ -1284,9 +1323,6 @@ fn file_stamp(p: &Path) -> Result<FileStamp> {
     }
     Ok((m.len() as i64, modified, identity))
 }
-pub fn absolute_path(root: &Root, item: &Item) -> PathBuf {
-    Path::new(&root.path).join(&item.path)
-}
 
 #[cfg(test)]
 mod development_tests {
@@ -1446,6 +1482,37 @@ mod development_tests {
     }
 
     #[test]
+    fn editor_reads_one_revision_even_if_another_connection_saves_during_load() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("catalog.db");
+        let raw = dir.path().join("test.nef");
+        std::fs::write(&raw, b"raw")?;
+        let mut writer = Catalog::open(&path)?;
+        writer.import_photos(&[raw])?;
+        let id = writer.preview_items(None, 0)?[0];
+        let reader = Catalog::open(&path)?;
+        let empty = reader.develop_snapshot(id, |recipe| Ok(recipe.to_owned()))?;
+        assert!(empty.raw && empty.revision == 0 && empty.undo.is_empty());
+        let before = r#"{"version":1,"exposure":1}"#;
+        let after = r#"{"version":1,"exposure":2}"#;
+        writer.save_develop_recipe(id, before, 0)?;
+        let snapshot = reader.develop_snapshot(id, |recipe| {
+            if recipe == before {
+                writer.save_develop_recipe(id, after, 1)?;
+            }
+            Ok(recipe.to_owned())
+        })?;
+        assert_eq!(snapshot.settings, before);
+        assert_eq!(snapshot.revision, 1);
+        assert_eq!(snapshot.undo, [r#"{"version":1}"#]);
+        let next = reader.develop_snapshot(id, |recipe| Ok(recipe.to_owned()))?;
+        assert_eq!(next.settings, after);
+        assert_eq!(next.revision, 2);
+        assert_eq!(next.undo, [r#"{"version":1}"#, before]);
+        Ok(())
+    }
+
+    #[test]
     fn history_migration_backs_up_and_keeps_ten_undo_states() {
         let dir = tempfile::tempdir().unwrap();
         let photos = dir.path().join("photos");
@@ -1495,6 +1562,8 @@ mod development_tests {
             serde_json::from_str::<serde_json::Value>(&chain[0].recipe).unwrap()["exposure"],
             1.
         );
+        let snapshot = catalog.develop_snapshot(id, |json| Ok(json.to_owned())).unwrap();
+        assert_eq!(snapshot.undo, chain[..10].iter().map(|step| step.recipe.as_str()).collect::<Vec<_>>());
         // Undo removes the current state instead of appending a new "undo" operation.
         catalog.save_develop_undo(id, &chain[..10], 1).unwrap();
         assert_eq!(catalog.develop_history(id, None).unwrap().len(), 10);

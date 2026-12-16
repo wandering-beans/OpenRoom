@@ -1,5 +1,5 @@
 use super::*;
-use advanced_explorer::{Annotation, AnnotationPatch, Catalog, HistoryEdit, Query};
+use openroom_catalog::{Annotation, AnnotationPatch, Catalog, HistoryEdit, Query};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn fixture() -> (tempfile::TempDir, Operations, Vec<i64>) {
@@ -34,7 +34,7 @@ fn fixture() -> (tempfile::TempDir, Operations, Vec<i64>) {
         thumbs: Arc::new(tokio::sync::Semaphore::new(1)),
         previews: Arc::new(tokio::sync::Semaphore::new(1)),
         preview_version: Arc::new(AtomicUsize::new(0)),
-        color_reader: Default::default(),
+        catalogs: Default::default(),
         metadata_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
         metadata_version: Arc::new(AtomicUsize::new(0)),
     };
@@ -366,7 +366,7 @@ async fn cancelling_a_client_request_invalidates_its_local_approval() {
 fn catalog_folder_removal_rejects_a_selection_changed_since_approval() {
     let (directory, operations, ids) = fixture();
     let mut catalog = Catalog::open(&operations.state.db).unwrap();
-    let folder = advanced_explorer::removal::Removal::Folder {
+    let folder = openroom_catalog::removal::Removal::Folder {
         root_id: catalog.roots().unwrap()[0].id, path: String::new()
     };
     let approved = catalog.plan_trash(&folder).unwrap();
@@ -444,6 +444,18 @@ async fn scan_prepares_library_images_and_comparison_loads_both_cold_photos() {
         }
     }
 }
+#[tokio::test]
+async fn job_controls_do_not_require_an_accessible_catalog() {
+    let (directory, mut operations, _) = fixture();
+    Arc::get_mut(&mut operations.state).unwrap().db = directory.path().to_owned();
+    let job = operations.jobs.start("test", None, |_, _| Ok(Value::Null)).unwrap();
+    for name in ["get_job", "cancel_job"] {
+        let reply = operations.execute(name.into(), json!({"job_id": job.id})).await.unwrap();
+        assert_eq!(reply["id"], job.id);
+    }
+    assert!(job.cancel.load(Ordering::SeqCst));
+}
+
 #[tokio::test]
 async fn cancellation_and_duplicate_jobs_are_reported() {
     let jobs = Arc::new(Jobs::default());
