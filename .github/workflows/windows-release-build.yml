@@ -22,6 +22,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_ref || github.sha }}
+      - name: Fetch the legacy installer for the upgrade test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = 'OpenRoom-0.7.35-windows-x64-setup.exe'
+          gh release download v0.7.35 --repo wandering-beans/OpenRoom --pattern $name --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash (Join-Path $env:RUNNER_TEMP $name) -Algorithm SHA256).Hash
+          if ($hash -ne 'f514c0120147c6d2166bd4bf7a781b10a4c19e8d36246a6047571084170cb603') { throw 'Unexpected 0.7.35 installer' }
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -78,21 +87,12 @@ jobs:
           done | sort -u | xargs -r pacman -Q > dist/MSYS2-RUNTIME.txt
           test -s dist/MSYS2-RUNTIME.txt
           git rev-parse HEAD > dist/SOURCE-COMMIT.txt
-      - name: Fetch the pre-AI installer for the upgrade test
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $name = 'OpenRoom-0.7.19-windows-x64-setup.exe'
-          gh release download v0.7.19 --repo wandering-beans/OpenRoom --pattern $name --dir $env:RUNNER_TEMP
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $hash = (Get-FileHash (Join-Path $env:RUNNER_TEMP $name) -Algorithm SHA256).Hash
-          if ($hash -ne 'fb99533708f3d0e6217b8f59dea2d941d66bbc3f5e44ee0519be9d9831ed802b') { throw 'Unexpected 0.7.19 installer' }
-      - name: Verify in-place update from 0.7.19 and automatic restart
+      - name: Verify in-place update from 0.7.35 and automatic restart
         run: |
           $installer = @(Get-ChildItem 'dist/*-windows-x64-setup.exe')
           if ($installer.Count -ne 1) { throw 'Expected one NSIS installer' }
           $dir = Join-Path $env:RUNNER_TEMP 'OpenRoom Smoke'
-          $old = Join-Path $env:RUNNER_TEMP 'OpenRoom-0.7.19-windows-x64-setup.exe'
+          $old = Join-Path $env:RUNNER_TEMP 'OpenRoom-0.7.35-windows-x64-setup.exe'
           $setup = Start-Process $old -ArgumentList '/S', "/D=$dir" -PassThru -Wait
           if ($setup.ExitCode -ne 0) { throw "NSIS exited with $($setup.ExitCode)" }
           $oldExe = Join-Path $dir 'advanced-explorer-desktop.exe'
@@ -110,11 +110,11 @@ jobs:
           $env:AE_DATA_DIR = Join-Path $env:RUNNER_TEMP 'openroom-smoke-catalog'
           New-Item -Type Directory -Force $env:AE_DATA_DIR | Out-Null
           Set-Content (Join-Path $env:AE_DATA_DIR 'auto-update.json') 'false' -Encoding ascii
-          # Also reproduce the runtime layout of the AI-enabled 0.7.35 installer.
           $runtime = 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
           $ai = Join-Path $dir 'ai-denoise'
-          New-Item -Type Directory -Force $ai | Out-Null
-          foreach ($dll in $runtime) { Set-Content (Join-Path $ai $dll) 'old runtime' }
+          foreach ($dll in $runtime) {
+            if (-not (Test-Path (Join-Path $ai $dll) -PathType Leaf)) { throw "Legacy runtime missing: $dll" }
+          }
           Set-Content (Join-Path $ai 'keep.txt') 'untouched'
           foreach ($fromLegacy in $true, $false) {
             $updateArgs = @('/P', '/UPDATE', '/R', '/ARGS')
