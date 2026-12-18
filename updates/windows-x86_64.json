@@ -1,10 +1,10 @@
 {
-  "version": "0.7.36",
-  "notes": "Windowsで、更新後に必要なDLLが見つからず、OpenRoomが起動しない問題を修正しました。旧版と同じ場所にインストールし、スタートメニューのショートカットも更新します。\n\n0.7.36以降は、自動更新が途中で止まっても、次の起動時に同じ更新を繰り返しません。再試行するには「環境設定」で「更新を確認」→「更新して再起動」を選んでください。\n\nライブラリでは、写真を拡大したときに原寸画像を読み込みます。比較画面で左の写真をクリックしてから下の列で別の写真を選ぶと、左の写真が切り替わります。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が変わります。以前のバージョンでも同じカタログを使う場合は、更新前にカタログのコピーを保存してください。",
+  "version": "0.7.37",
+  "notes": "ライブラリと現像で、RAW写真を等倍（100%）に拡大したときの待ち時間を短くしました。画面に見える範囲から先に現像し、写真をドラッグして同じ場所に戻るときは、読み込み済みの部分を再利用します。\n\n拡大したままスライダーを続けて動かすときは、画面外の先読みよりも調整結果の表示を優先します。色域マスクで色を選ぶときも、拡大表示中の画素から色を取得するようにしました。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が変わります。以前のバージョンでも同じカタログを使う場合は、更新前にカタログのコピーを保存してください。",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.36/OpenRoom-0.7.36-windows-x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbWxwaUdaWTRaNm1wUXdtOTlJd0RycG16NlFTaC81RnJFNWUxak5kVUVKa1Bqc3VQY1A4eTVma1FMTHFSVytPUGpFTGJ6LzRFc1BGMkRrUnpjVDlSK1FzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NDI1OTEwCWZpbGU6T3BlblJvb20tMC43LjM2LXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zNgpoSC81VURWR0lEdXFuWUhGZUNxWjcybVU2bnFlRDdvOThMK3VkODNhMVllSVF0czZBVkphbW80MmV6b29yOElVUEI5d0dzV250bnlFNlkzVVY2RnRCQT09Cg=="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.37/OpenRoom-0.7.37-windows-x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVURGNDSTRWQUZKbXJueVlzTHJXUFBMWFRPN3JWSnltZnZxTUFneGd3QjBIUCtySkg2RWpEOW9neno0SGUzSjlKU0l2Tkp3TGFFa1oxRVdQR09XWGNTMkFhVmQ1V0RJN3dzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTkyOTYwCWZpbGU6T3BlblJvb20tMC43LjM3LXdpbmRvd3MteDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuNy4zNwo5OElaNHJYc0NEUVhjeHd4VHJoYWEzbWY3akR2ZThDdHJLQ0xiZ0wvdmI4Z1BNd1VwYzAzekUwZVNqdHI0QVdXQzcrQnVYKzVGaUJiQUxSN0tkRXREUT09Cg=="
     }
   }
 }
