@@ -181,6 +181,12 @@ impl Settings {
         if self.quarter_turns % 2 == 1 { (height, width) } else { (width, height) }
     }
 
+    /// Oriented crop in native pixels, before any display downsampling.
+    pub fn native_crop(&self, width: u32, height: u32) -> [u32; 4] {
+        let (w, h) = self.canvas_size(width, height);
+        crate::crop_rect(self, w, h)
+    }
+
     /// Undo the integer transforms on a rectangle already validated against the canvas.
     pub(crate) fn source_rect(&self, [x, y, w, h]: [u32; 4], sw: u32, sh: u32) -> [u32; 4] {
         let (cw, ch) = self.canvas_size(sw, sh);
@@ -197,6 +203,15 @@ impl Settings {
     /// Finding an opaque constrained crop requires the full image's alpha.
     pub fn can_render_region(&self) -> bool {
         !self.constrain_crop
+    }
+
+    pub(crate) fn needs_native_detail(&self) -> bool {
+        self.sharpen > 0. || self.noise_luma > 0. || self.noise_color > 0.
+            || self.ca_red != 0. || self.ca_blue != 0. || self.defringe
+    }
+
+    pub fn can_render_raster_region(&self) -> bool {
+        self.can_render_region() && !self.needs_native_detail()
     }
 
     /// A draft can be subsampled. Repairs and warps need a consistent sampling

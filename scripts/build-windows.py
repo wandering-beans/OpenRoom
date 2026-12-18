@@ -62,7 +62,8 @@ def main():
                      'preview-region.patch', 'lens-map.patch', 'lens-batch.patch', 'denoise-region.patch',
                      'decoded-thumbnail.patch', 'mosaic-prepare.patch', 'amaze-tiles.patch',
                      'lens-rgb.patch', 'portrait-preview.patch', 'nikon-he.patch', 'linear-preview.patch',
-                     'fit-preview.patch', 'COPYING.GPL-3.0']:
+                     'fit-preview.patch', 'sensor-preview.patch', 'zoom-preview.patch',
+                     'COPYING.GPL-3.0']:
             shutil.copy2(root / 'native/rtengine' / name, notices / name)
         prefix = Path(os.environ['OPENROOM_MSYS2_PREFIX'])
         shutil.copytree(prefix / 'share/licenses', notices / 'msys2')

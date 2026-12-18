@@ -88,6 +88,26 @@ runs are recomputed with Lensfun. The patch also specializes common sampling
 strides, vectorizes the logarithmic lens input on ARM64 and shortens AMaZE's
 interpolation dependency chain without changing the order of the pixel sums.
 `native/rtengine/preview-region.patch` limits projections to the requested viewport.
+`native/rtengine/sensor-preview.patch` batches Bayer and X-Trans white balance
+samples and decodes pairs of 12-bit or 14-bit lossless Nikon samples using the
+engine's Huffman tables. The 14-bit lossless X-Trans path reads bounded strips
+directly from the mapped RAF and reuses the engine's predictors. LibRaw still
+identifies the file and handles unsupported layouts, non-identity curves and
+failed decodes.
+`native/rtengine/zoom-preview.patch` computes full-quality AMaZE and three-pass
+X-Trans tiles on demand for native zoom. Panning and returning to Fit reuse
+completed tiles on the original sensor grid. X-Trans scaling reuses the
+coefficients for each six-column pattern. The X-Trans homogeneity filters
+sum rows and columns separately and keep the original direction order
+when averaging samples. Shortened AMaZE tiles reset the
+interpolation buffers that would otherwise expose samples from a preceding
+tile at the bottom and right edges. The patch also batches DCP
+conversions and passes mapped Lensfun coordinates directly to the sampler.
+The Lensfun database loads alongside the first sensor decode and finishes
+before any profile lookup. The bridge reads the histogram reference in parallel.
+Luminance denoising uses a fixed 64×64 FFTW plan so timing noise cannot
+select different transforms for preview and export. It reuses the overlap
+weights, including the right edge, and skips transforms for discarded blocks.
 `native/rtengine/linear-preview.patch` excludes upstream scheduling, display,
 profile management and export jobs from the engine target. For compatible
 single-frame mosaics it reads LibRaw samples directly, avoiding the four-channel

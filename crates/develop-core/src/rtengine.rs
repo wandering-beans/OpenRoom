@@ -211,11 +211,16 @@ impl RawPreviewStage {
 
     fn pan(&mut self, next: [u32; 4], project: impl Fn([u32; 4]) -> Result<WorkingImage>) -> Result<bool> {
         use image::{GenericImage, math::Rect};
-        let Some([ox, oy, ow, oh]) = self.region else { return Ok(false) };
+        let Some([left, top, ow, oh]) = self.region else { return Ok(false) };
         let [x, y, w, h] = next;
+        if w > ow || h > oh { return Ok(false); }
+        // The first pan can leave a larger prefetched frame. Select its
+        // closest same-size window so we only project newly exposed pixels.
+        let ox = x.clamp(left, left + ow - w);
+        let oy = y.clamp(top, top + oh - h);
         let dx = x.abs_diff(ox);
         let dy = y.abs_diff(oy);
-        if (w, h) != (ow, oh) || (dx == 0 && dy == 0) || dx > w / 2 || dy > h / 2
+        if (dx == 0 && dy == 0) || dx > w / 2 || dy > h / 2
             || u64::from(w - dx) * u64::from(h - dy) * 2 < u64::from(w) * u64::from(h) {
             return Ok(false);
         }
@@ -231,6 +236,11 @@ impl RawPreviewStage {
             let edge = project(strip)?;
             ensure!(edge.pixels.dimensions() == (strip[2], strip[3]), "Invalid RAW pan dimensions");
             edges.push((edge.pixels, strip[0] - x, strip[1] - y));
+        }
+        if (w, h) != (ow, oh) {
+            self.base.pixels = crate::crop_pixels(&self.base.pixels, [ox - left, oy - top, w, h]);
+            (self.info.width, self.info.height) = (w, h);
+            (self.base.info.width, self.base.info.height) = (w, h);
         }
         let overlap = Rect { x: x.saturating_sub(ox), y: y.saturating_sub(oy), width: w - dx, height: h - dy };
         self.base.pixels.copy_within(overlap, ox.saturating_sub(x), oy.saturating_sub(y));
@@ -270,24 +280,8 @@ impl RawPreviewStage {
             && settings.can_render_region();
         let mut requested = region;
         let draft_tile = requested.is_some() && bound == 384;
-        let halo = u32::from(settings.texture != 0.) * crate::blur_halo(crate::TEXTURE_SIGMA)
-            + u32::from(settings.clarity != 0.) * crate::blur_halo(crate::CLARITY_SIGMA);
-        // Masks run in sequence, so each local filter can read the preceding
-        // filter's output. Keep their combined support until the last mask.
-        let mut margin = halo;
-        if requested.is_some() && !draft_tile {
-            for mask in settings.masks.iter().filter(|m| m.affects_pixels()) {
-                let local = mask.settings()?;
-                margin += u32::from(local.texture != 0.) * crate::blur_halo(crate::TEXTURE_SIGMA)
-                    + u32::from(local.clarity != 0.) * crate::blur_halo(crate::CLARITY_SIGMA)
-                    + u32::from(local.sharpen != 0.) * crate::blur_halo(local.sharpen_radius)
-                    + u32::from(local.noise_luma > 0. || local.noise_color > 0.) * crate::blur_halo(1.2);
-            }
-        }
-        let crop_for = |sw, sh| {
-            let (w, h) = settings.canvas_size(sw, sh);
-            crate::crop_rect(settings, w, h)
-        };
+        let halo = texture_halo(settings);
+        let margin = if requested.is_some() && !draft_tile { viewport_margin(settings)? } else { halo };
         let mut source_size = None;
         let region = if project_crop || (requested.is_some() &&
             (settings.has_orientation() || !settings.can_render_draft_region() || (margin > 0 && !draft_tile))) {
@@ -310,14 +304,9 @@ impl RawPreviewStage {
                 }
             };
             source_size = Some((width, height));
-            let [cx, cy, cw, ch] = crop_for(width, height);
+            let [cx, cy, cw, ch] = settings.native_crop(width, height);
             let rect = *requested.get_or_insert([cx, cy, cw, ch]);
-            validate_region(rect, [cx, cy, cw, ch])?;
-            let [x, y, w, h] = rect;
-            let pad = if draft_tile { 0 } else { margin };
-            let left = x.saturating_sub(pad).max(cx);
-            let top = y.saturating_sub(pad).max(cy);
-            Some([left, top, (x + w + pad).min(cx + cw) - left, (y + h + pad).min(cy + ch) - top])
+            Some(padded_region(rect, [cx,cy,cw,ch], if draft_tile { 0 } else { margin })?)
         } else { requested };
         let output_region = requested.zip(region).map(|(r, padded)| (r, crate::MaskSpace::from(settings), padded));
         // Reprojecting the same RAW (including both strips of a pan) needs no file sample for grain.
@@ -331,25 +320,24 @@ impl RawPreviewStage {
         let new_generation = || NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // A slice of the same full projection also has stable pixels until the view moves.
         let repairs = if requested.is_some() { settings.repairs.as_slice() } else { &[] };
-        if let Some(stage) = cached.as_mut()
-            && (stage.output_region != output_region || stage.projected_repairs != repairs)
+        if let Some(stage) = cached.as_ref() && stage.region.is_some()
+            && (stage.output_region.map(|r| r.1) != output_region.map(|r| r.1) || stage.projected_repairs != repairs)
         {
-            if stage.region.is_some() && (stage.output_region.map(|r| r.1) != output_region.map(|r| r.1)
-                || stage.projected_repairs != repairs)
-            {
-                *cached = None;
-            } else {
-                stage.scratch = PreviewScratch::default();
-                stage.output_region = output_region;
-                stage.projected_repairs = repairs.to_vec();
-                stage.generation = new_generation();
-            }
+            *cached = None;
         }
         let projection = projection_key(adjustments);
         let mut matching = cached.as_mut().filter(|stage| stage.key == key && stage.adjustments == projection
             && stage.shared_draft == shared_draft && gain.is_none_or(|g| stage.info.camera_saturation == Some(g)));
         let finish = |stage: &mut Self| -> Result<_> {
             use std::borrow::Cow;
+            // Invalidate only the stage we actually render. A temporary border
+            // must leave the center's local edits and blur cache intact.
+            if stage.output_region != output_region || stage.projected_repairs != repairs {
+                stage.scratch = PreviewScratch::default();
+                stage.output_region = output_region;
+                stage.projected_repairs = repairs.to_vec();
+                stage.generation = new_generation();
+            }
             let (base, info, scratch) = (&stage.base, stage.info.clone(), &mut stage.scratch);
             let mut downstream = remaining(settings, true);
             let mut view = None;
@@ -376,7 +364,7 @@ impl RawPreviewStage {
             // changing retain the blur. On a repeated input retain the finished pixels.
             let share_slot = prefilter && samples > 8 * 1024 * 1024;
             if let Some(rect @ [x, y, w, h]) = requested {
-                let crop = crop_for(info.source_width, info.source_height);
+                let crop = settings.native_crop(info.source_width, info.source_height);
                 validate_region(rect, crop)?;
                 let [left, top, _, _] = region.unwrap();
                 let mut skip = if draft_tile { w.max(h).div_ceil(384) } else { 1 };
@@ -428,27 +416,82 @@ impl RawPreviewStage {
         {
             return finish(stage);
         }
-        let mut reuse = matching.as_ref().is_some_and(|s| s.region == region);
-        if !reuse && bound == 0 && let Some(next) = region && let Some(stage) = matching {
+        if let Some(stage) = matching.as_deref_mut() && stage.region == region { return finish(stage); }
+        let mut keep_center = false;
+        if bound == 0 && let Some(next) = region && let Some(stage) = matching {
             let (w, h) = settings.canvas_size(stage.info.source_width, stage.info.source_height);
             validate_region(next, [0, 0, w, h])?;
-            reuse = stage.pan(next, |strip| project(strip).map(|(base, _)| base))?;
-            if reuse { stage.generation = new_generation(); }
+            // A narrow border sent to the loupe should not evict the working
+            // pixels under the sliders. Bound its temporary float buffer to 32 MiB.
+            if let Some([_, _, ow, oh]) = stage.region {
+                let [_, _, pw, ph] = next;
+                keep_center = u64::from(pw) * u64::from(ph) <= 2 * 1024 * 1024
+                    && ((pw <= ow / 2 && ph >= oh) || (ph <= oh / 2 && pw >= ow));
+            }
+            if !keep_center && stage.pan(next, |strip| project(strip).map(|(base, _)| base))? {
+                return finish(stage);
+            }
         }
-        if !reuse {
-            *cached = None;
-            let (mut base, matched) = if let Some(rect) = region {
-                project(rect)?
-            } else {
-                prepare_raw_view(source, bound, &adjustments, gain, None, shared_draft, grain_seed)?
-            };
-            let info = base.info.clone();
-            finish_raw_stage(&mut base, matched);
-            *cached = Some(Self { generation: new_generation(), scratch: PreviewScratch::default(), output_region,
-                projected_repairs: repairs.to_vec(), key, adjustments: projection, base, info, region, shared_draft });
-        }
-        finish(cached.as_mut().unwrap())
+        if !keep_center { *cached = None; }
+        let (mut base, matched) = if let Some(rect) = region {
+            project(rect)?
+        } else {
+            prepare_raw_view(source, bound, &adjustments, gain, None, shared_draft, grain_seed)?
+        };
+        let info = base.info.clone();
+        finish_raw_stage(&mut base, matched);
+        let mut stage = Self { generation: new_generation(), scratch: PreviewScratch::default(), output_region,
+            projected_repairs: repairs.to_vec(), key, adjustments: projection, base, info, region, shared_draft };
+        if keep_center { return finish(&mut stage); }
+        finish(cached.insert(stage))
     }
+}
+
+fn texture_halo(settings: &Settings) -> u32 {
+    u32::from(settings.texture != 0.) * crate::blur_halo(crate::TEXTURE_SIGMA)
+        + u32::from(settings.clarity != 0.) * crate::blur_halo(crate::CLARITY_SIGMA)
+}
+
+fn viewport_margin(settings: &Settings) -> Result<u32> {
+    // Each mask may sample the preceding filter's output.
+    let mut margin = texture_halo(settings);
+    for mask in settings.masks.iter().filter(|m| m.affects_pixels()) {
+        let local = mask.settings()?;
+        margin += texture_halo(&local)
+            + u32::from(local.sharpen != 0.) * crate::blur_halo(local.sharpen_radius)
+            + u32::from(local.noise_luma > 0. || local.noise_color > 0.) * crate::blur_halo(1.2);
+    }
+    Ok(margin)
+}
+
+fn padded_region(rect: [u32;4], crop: [u32;4], pad: u32) -> Result<[u32;4]> {
+    validate_region(rect, crop)?;
+    let [x,y,w,h] = rect;
+    let [cx,cy,cw,ch] = crop;
+    let left = x.saturating_sub(pad).max(cx);
+    let top = y.saturating_sub(pad).max(cy);
+    Ok([left, top, (x + w + pad).min(cx + cw) - left, (y + h + pad).min(cy + ch) - top])
+}
+
+// The raster decoder has already oriented and colour-managed the original.
+// Reuse the RAW viewport's crop, warp, repair, filter and mask coordinates.
+pub fn render_raster_region(base: &WorkingImage, settings: &Settings, rect: [u32;4]) -> Result<crate::RenderedImage> {
+    settings.validate()?;
+    let size = (base.info.source_width, base.info.source_height);
+    ensure!(base.info.raw.is_none() && base.pixels.dimensions() == size && settings.can_render_raster_region(),
+        "Invalid raster viewport");
+    let crop @ [cx,cy,cw,ch] = settings.native_crop(size.0, size.1);
+    let padded @ [left,top,..] = padded_region(rect, crop, viewport_margin(settings)?)?;
+    let mut tile = viewport::slice(base, None, settings, Some(size), padded)?;
+    let mut downstream = settings.clone();
+    if texture_halo(settings) > 0 {
+        tile.pixels = crate::detail(tile.pixels, settings, 1., &|| false)?;
+        downstream.texture = 0.;
+        downstream.clarity = 0.;
+    }
+    let [x,y,w,h] = rect;
+    let view = crate::PreviewTile { view: [left-cx, top-cy, cw, ch], output: [x-left, y-top, w, h], scale: 1. };
+    crate::render_working(std::borrow::Cow::Owned(tile), &downstream, &|| false, Some(view), 0, None)
 }
 
 fn validate_region([x, y, w, h]: [u32; 4], [left, top, width, height]: [u32; 4]) -> Result<()> {
@@ -609,13 +652,7 @@ pub fn render(working: &WorkingImage, settings: &Settings) -> Result<WorkingImag
 
 pub(crate) fn required(working: &WorkingImage, settings: &Settings) -> bool {
     working.info.native_source.is_some()
-        && (working.info.raw.is_some()
-            || settings.sharpen > 0.
-            || settings.noise_luma > 0.
-            || settings.noise_color > 0.
-            || settings.ca_red != 0.
-            || settings.ca_blue != 0.
-            || settings.defringe)
+        && (working.info.raw.is_some() || settings.needs_native_detail())
 }
 
 pub(crate) fn preview_adjustments(working: &WorkingImage, settings: &Settings) -> Adjustments {
@@ -793,11 +830,40 @@ mod tests {
 
     #[test]
     #[ignore = "requires AE_PREVIEW_PHOTO pointing to a supported RAW"]
+    fn border_requests_preserve_the_zoomed_working_image() {
+        let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
+        let center = [400, 300, 900, 700];
+        let mut stage = None;
+        let settings = Settings { vignette: -42., texture: 12., ..Default::default() };
+        let render = |stage: &mut Option<RawPreviewStage>, rect, settings: &Settings| {
+            RawPreviewStage::render_view(stage, &source, 0, settings, Some(1.), Some(rect), false).unwrap().0
+        };
+        let _ = render(&mut stage, center, &settings);
+        let identity = |s: &RawPreviewStage| (s.generation, s.base.pixels.as_ptr(), s.scratch.local.as_ref().unwrap().generation);
+        let original = identity(stage.as_ref().unwrap());
+        for rect in [[1298,300,386,700], [400,998,1284,130], [16,300,386,828], [16,172,1668,130], center] {
+            let edit = Settings { shadows: if rect == center { 25. } else { 0. }, ..settings.clone() };
+            let actual = render(&mut stage, rect, &edit);
+            assert_eq!(identity(stage.as_ref().unwrap()), original);
+            let fresh = render(&mut None, rect, &edit);
+            assert!(actual.image == fresh.image, "edge mismatch at {rect:?}");
+            assert_eq!(actual.info.histogram, fresh.info.histogram);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires AE_PREVIEW_PHOTO pointing to a supported RAW"]
     fn overlapping_pans_and_detail_changes_match_fresh_regions() {
         let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
         let mut stage = None;
         let mut reference = None;
         let settings = Settings { vignette: -42., ..Default::default() };
+        for rect in [[400, 300, 900, 700], [846, 612, 505, 411], [805, 601, 445, 357]] {
+            let (frame, _) = RawPreviewStage::render_view(&mut stage, &source, 0, &settings, Some(1.), Some(rect), false).unwrap();
+            let (fresh, _) = RawPreviewStage::render_view(&mut None, &source, 0, &settings, Some(1.), Some(rect), false).unwrap();
+            assert!(frame.image == fresh.image, "resized pan mismatch at {rect:?}");
+            assert_eq!(frame.info.histogram, fresh.info.histogram);
+        }
         let mut storage = None;
         for (x, y, clarity) in [(150, 150, 11.), (180, 150, 25.), (180, 170, 25.), (100, 170, 35.),
                                   (100, 120, 21.), (100, 120, -21.), (131, 153, 20.), (112, 166, 12.),

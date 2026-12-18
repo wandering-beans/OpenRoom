@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Check DCP exposure ownership and RAW detail scale through the shipped C ABI."""
 from contextlib import contextmanager
+import array
 import ctypes as c
 from importlib import import_module
 import json
 import math
 import os
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
@@ -34,6 +36,10 @@ def profile(path, offset):
     entries = [
         (50721, 10, 9, b''.join(struct.pack('<ii', round(v * 1000000), 1000000) for v in matrix)),
         (50778, 3, 1, struct.pack('<H', 21)),
+        # A single value plane exercises the four-pixel DCP interpolation path.
+        (50937, 4, 3, struct.pack('<3I', 6, 3, 1)),
+        (50938, 11, 54, b''.join(struct.pack('<3f', (h - 2) * s, 1 + h*s*.01, 1 - s*.02)
+                                 for h in range(6) for s in range(3))),
         (51109, 10, 1, struct.pack('<ii', offset, 1)),
     ]
     start = 8 + 2 + len(entries) * 12 + 4
@@ -54,6 +60,7 @@ def load_engine(library):
         'open': ([c.c_char_p, c.POINTER(c.c_float), c.c_uint32, c.c_uint32, c.c_uint32], c.c_void_p),
         'reopen': ([c.c_void_p, c.c_uint32], c.c_void_p),
         'render': ([c.c_void_p, c.POINTER(Adjustments), c.POINTER(Frame)], c.c_int),
+        'render_view': ([c.c_void_p, c.POINTER(Adjustments), c.c_uint32, c.POINTER(c.c_uint32), c.POINTER(Frame)], c.c_int),
         'copy': ([c.c_void_p, c.POINTER(c.c_float), c.c_size_t], c.c_int),
         'copy_view': ([c.c_void_p, c.POINTER(c.c_float), c.c_size_t, c.c_uint32, c.c_uint32], c.c_int),
         'close': ([c.c_void_p], None),
@@ -134,6 +141,51 @@ def measure(library, offset):
                     yield handle
                 finally:
                     engine.openroom_rt_close(handle)
+
+            width_px, height_px = 1552, 584
+            # Low-light texture at a shortened AMaZE tile exposes interpolation
+            # buffers inherited from another tile on the same worker thread.
+            data = random.Random(0).randbytes(width_px * height_px * 2)
+            samples = array.array('H', (135 + ((v >> 4) & 255) for v, in struct.iter_unpack('<H', data)))
+            if sys.byteorder != 'little':
+                samples.byteswap()
+
+            def view(handle, bound, rect=None):
+                frame = Frame()
+                area = (c.c_uint32 * 4)(*rect) if rect else None
+                assert not engine.openroom_rt_render_view(handle, c.byref(settings), bound, area, c.byref(frame)), engine.openroom_rt_error()
+                pixels = (c.c_float * (frame.width * frame.height * 4))()
+                assert not engine.openroom_rt_copy(handle, pixels, len(pixels))
+                return frame.width, frame.height, bytes(pixels)
+
+            # Keep the sensor grid fixed across rotation, pans, WB changes
+            # and the return to Fit, including partial tiles at both edges.
+            xtrans = tuple(map(int, '110112112110201021112110110112021201'))
+            for model, cfa in [('Synthetic Bayer', (0, 1, 1, 2)), ('X-Trans', xtrans)]:
+                tiled = directory / f'portrait-{model}.dng'
+                import_module('test-highlight-recovery').neutral_dng(
+                    tiled, model=model, cfa=cfa, width=width_px, height=height_px, orientation=6)
+                with tiled.open('r+b') as stream:
+                    stream.seek(-len(data), 2)
+                    samples.tofile(stream)
+
+                reference, partial = [engine.openroom_rt_open(str(tiled).encode('utf-8'), None, 0, 0, 0) for _ in range(2)]
+                try:
+                    assert reference and partial, engine.openroom_rt_error()
+                    for temperature, luma in [(0, 0), (4800, 0), (4800, 15)]:
+                        settings.raw_temperature, settings.noise_luma = temperature, luma
+                        fw, fh, full = view(reference, 0)
+                        # Three columns force scalar color conversion on a fresh area.
+                        for x, y, w, h in [(127, 313, 3, 155), (0, 1155, 54, 55), (113, 131, 155, 121), (114, 130, 155, 121),
+                                           (fw-33, fh-47, 33, 47), (0, 0, 17, 137), (9, 650, fw-9, 222)]:
+                            expected = b''.join(full[(row*fw+x)*16:(row*fw+x+w)*16] for row in range(y,y+h))
+                            assert view(partial, 0, (x, y, w, h)) == (w, h, expected), (temperature, luma, x, y)
+                    assert view(partial, 192) == view(reference, 192)
+                    assert view(partial, 0) == view(reference, 0)
+                finally:
+                    settings.raw_temperature, settings.noise_luma = 0, 0
+                    engine.openroom_rt_close(reference)
+                    engine.openroom_rt_close(partial)
 
             # Opening a draft must not switch a pending full-quality session to FAST.
             with preview(128) as pending, preview(384) as draft:

@@ -96,6 +96,8 @@ jobs:
       - run: OPENROOM_TEST_CLI="$PWD/target/debug/openroomctl" cargo test -p openroom-desktop -p openroomctl --locked
       - name: Frontend regression tests
         run: node scripts/test-desktop-ui.cjs
+      - name: Full-resolution zoom and pan
+        run: node scripts/test-desktop-ui.cjs --native-zoom
       - name: Startup update regression tests
         run: node scripts/test-desktop-ui.cjs --updates
 
@@ -177,5 +179,7 @@ jobs:
         run: npx playwright install chromium
       - name: Windows frontend regression tests
         run: node scripts/test-desktop-ui.cjs
+      - name: Windows full-resolution zoom and pan
+        run: node scripts/test-desktop-ui.cjs --native-zoom
       - name: Startup update regression tests
         run: node scripts/test-desktop-ui.cjs --updates

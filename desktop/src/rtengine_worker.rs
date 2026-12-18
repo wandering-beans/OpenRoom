@@ -931,7 +931,10 @@ pub fn run(import: bool) -> Result<()> {
             }
             let _render = engine::timing::start("develop");
             let renderer = &mut resident.as_mut().unwrap().1;
-            let frame = if import {
+            let frame = if let Some(rect) = request.region {
+                ensure!(!import && request.bound == 0 && !openroom_media::is_raw(&request.source), "Invalid viewport");
+                engine::render_raster_region(renderer.working(), &request.settings, rect)?
+            } else if import {
                 engine::render(renderer.working(), &request.settings, &|| false)?
             } else {
                 renderer.render(&request.settings, &|| false)?

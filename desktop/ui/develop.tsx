@@ -1,4 +1,6 @@
 import { rotatePhotoSettings, flipPhotoSettings, anchorMasks, maskSpace } from './mask-space';
+import type { EdgeRequest } from './viewport-edges';
+import { covers } from './viewport';
 import { createAiDenoise } from "./components/AiDenoise";
 import { flushSync } from 'react-dom';
 import { createView } from './components/view';
@@ -51,12 +53,15 @@ const fields: Record<string, [NumericSetting, string, number, number, number?][]
   ],
 };
 export function createDevelop({
-  invoke, show, viewport, showRegion, clearRegion, restoreRegion, placeholder, showStored, selectedKey, compare, saved, synced, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
+  invoke, show, viewport, zoomTarget, showRegion, extendRegion, checkCoverage, clearRegion, restoreRegion, placeholder, showStored, selectedKey, compare, saved, synced, error, selectedIds, photoInfo, fitPreviewBound, addedPhoto,
 }: {
   invoke: Invoke;
-  show(result: DevelopedPreview, interactive: boolean, current: () => boolean, recipe: Settings, keepTile?: boolean): Promise<boolean>;
-  viewport(): PreviewRegion | undefined;
-  showRegion(result: DevelopedPreview, current: () => boolean, draft: boolean): Promise<boolean>;
+  show(result: DevelopedPreview, interactive: boolean, current: () => boolean, recipe: Settings, mode: 'replace' | 'overview' | 'upgrade'): Promise<boolean>;
+  viewport(visibleOnly?: boolean): PreviewRegion | undefined;
+  zoomTarget(idle: boolean): PreviewRegion | undefined;
+  showRegion(result: DevelopedPreview, current: () => boolean, mode: 'warm' | 'pan' | 'draft' | 'sharp', request?: EdgeRequest): Promise<boolean>;
+  extendRegion(): boolean | Promise<boolean>;
+  checkCoverage(): void;
   clearRegion(): void;
   restoreRegion(): boolean;
   placeholder(item: Photo | null, current: () => boolean): void;
@@ -84,6 +89,7 @@ export function createDevelop({
   let interacting = false, refiningGesture = false;
   let refineTimer: ReturnType<typeof setTimeout> | undefined;
   let interactivePrepared = false, showingDraft = false;
+  let warming: {region: PreviewRegion; recipe: Settings; result: Promise<DevelopedPreview | null>} | undefined;
   let requestWhole = false;
   let lastDraft: {recipe: Settings; result: Promise<DevelopedPreview>} | null = null;
   let overviewRecipe: Settings | null = null, tiled = false;
@@ -580,6 +586,27 @@ export function createDevelop({
     const message = String(failure).replace(/^Error: /, '');
     return message === 'Preview cancelled' || message === t('現像対象が変更されました。');
   }
+  function edgeRequest(id: number, recipe: Settings): EdgeRequest | undefined {
+    if (!rawInfo) return;
+    return (region, idle) => {
+      if (!active || !tiled || interacting || before || pending || (idle && running) || item?.id !== id)
+        return Promise.reject(Error('Preview cancelled'));
+      return invoke('develop_preview', {id, settings:recipe, bound:0, region, idle});
+    };
+  }
+  function prepareZoom(idleTime = false) {
+    if (!active || !item || !settings || !overviewRecipe || !rawInfo || before || interacting || running || pending
+        || showingDraft || tools.comparison() || !equal(tools.previewSettings({...settings}), overviewRecipe)) return;
+    const region = zoomTarget(idleTime);
+    if (!region || (warming && covers(warming.region, region) && equal(overviewRecipe, warming.recipe))) return;
+    const recipe = overviewRecipe, token = renderToken, id = item.id;
+    const result = invoke('develop_preview', {id:item.id, settings:recipe, bound:0, region, idle:true}).catch(() => null);
+    const job = warming = {region, recipe, result};
+    const idle = () => warming === job && active && renderToken === token && !interacting && !running && !pending;
+    void result.then(frame => frame && idle() && showRegion(frame, idle, 'warm', edgeRequest(id, recipe))).catch(() => {}).finally(() => {
+      if (warming === job) warming = undefined;
+    });
+  }
   function schedule(continuous = false) {
     pending = true;
     if (!continuous) { ++renderToken; clearRegion(); }
@@ -589,7 +616,7 @@ export function createDevelop({
     queueMicrotask(render);
   }
   let comparisonFrame: {settings: Settings; requested: number; size: number; result: DevelopedPreview} | null = null;
-  async function render() {
+  async function render(pan = false) {
     if (!active || !item || !settings || running || !pending) return;
     const gestureRender = interacting && !refiningGesture;
     // Drafts need no layout measurement. Open new photos quickly and size later edits to the display.
@@ -599,6 +626,10 @@ export function createDevelop({
     }
     const whole = requestWhole;
     requestWhole = false;
+    // An early click can supersede Fit before it publishes the sensor size.
+    // Establish the oriented crop before choosing the 1:1 viewport.
+    if (!whole && previewBound === 0 && !whiteBalanceReady && !before && !settings.constrain_crop
+        && rawExtensions.has(item.extension.toLowerCase())) previewBound = 1600;
     const flight: Flight = {bound: previewBound};
     running = flight; pending = false;
     const token = renderToken, selection = epoch, key = selectedKey(), id = item.id, showingBefore = before;
@@ -626,7 +657,9 @@ export function createDevelop({
     }
     async function display(recipe: Settings, result: DevelopedPreview, size: number, preserveSize = false, keepTile = false) {
       const valid = keepTile ? () => sameEdit() && tiled : current;
-      if (!valid() || !await show(result, gestureRender || preserveSize, valid, recipe, keepTile) || !valid()) return false;
+      if (!valid()) return false;
+      const mode = keepTile ? 'overview' : size === 0 && overviewRecipe && equal(recipe, overviewRecipe) ? 'upgrade' : 'replace';
+      if (!await show(result, gestureRender || preserveSize, valid, recipe, mode) || !valid()) return false;
       overviewRecipe = recipe;
       // A draft of the same crop has different rounding. Keep the last measured
       // input/output ratio for the next high-quality request.
@@ -654,7 +687,7 @@ export function createDevelop({
     }
     async function previewOnce(recipe: Settings, size: number, main: boolean) {
       const args = {id, settings: recipe, bound: size};
-      let region = main && (size === 0 || gestureRender) && !whole && rawInfo && !recipe.constrain_crop
+      let region = main && (size === 0 || (gestureRender && rawInfo)) && !whole && !recipe.constrain_crop
         && !showingBefore && !tools.comparison() && (!gestureRender || tools.matchesDisplayedGeometry(recipe))
         ? viewport() : undefined;
       let result: DevelopedPreview;
@@ -671,10 +704,16 @@ export function createDevelop({
           flight.viewport = region;
         }
         if (region) {
-          const first = await invoke('develop_preview', {...args, region}).catch(() => null);
+          const warm = warming;
+          warming = undefined;
+          const visible = warm && size === 0 && equal(warm.recipe, recipe) && viewport(true);
+          const ready = warm && visible && covers(warm.region, visible) ? await warm.result : null;
+          if (!current()) throw new Error('Preview cancelled');
+          const first = ready ?? await invoke('develop_preview', {...args, region}).catch(() => null);
           if (!current()) throw new Error('Preview cancelled');
           if (first && !first.region) return {result:first, size};
-          if (first && await showRegion(first, current, gestureRender).catch(() => false)) {
+          if (first && await showRegion(first, current, gestureRender ? 'draft' : pan ? 'pan' : 'sharp',
+            gestureRender ? undefined : edgeRequest(id, recipe)).catch(() => false)) {
             tiled = true;
             if (!gestureRender && (!overviewRecipe || !equal(recipe, overviewRecipe))) {
               // A slow whole-photo draft must never delay sharp pixels or the next pan.
@@ -707,8 +746,13 @@ export function createDevelop({
       }
       return {result, size};
     }
-    if (!saveFailed) status(interacting ? t("編集中") : t("原本を読み込み・現像中…"));
+    let extended = false;
     try {
+      if (pan) {
+        extended = await extendRegion();
+        if (extended || !current()) return;
+      }
+      if (!saveFailed) status(interacting ? t("編集中") : t("原本を読み込み・現像中…"));
       // Reuse the immutable pre-drag snapshot for fields this control cannot edit.
       // Each in-flight preview still owns the values its slider can change.
       let snapshot: Settings;
@@ -734,7 +778,14 @@ export function createDevelop({
       if (await display(recipe, result, frame.size) && current()) {
         if (!interactivePrepared) {
           interactivePrepared = true;
-          if (!gestureRender) void invoke('warm_develop_preview', {id, settings:recipe}).catch(() => {});
+          if (!gestureRender && !whole && !before && !tools.comparison() && frame.size >= 1600 && viewport()) {
+            // Navigation preserves zoom. Fit supplies the histogram, the tile supplies detail.
+            bound = 0;
+            schedule(true);
+          } else if (!gestureRender) {
+            void invoke('warm_develop_preview', {id, settings:recipe}).catch(() => {});
+            if (rawInfo && frame.size >= 1600 && !before && !whole) setTimeout(() => { if (sameEdit()) prepareZoom(true); }, 350);
+          }
         }
         const comparison=tools.comparison();
         if (comparison && !gestureRender) {
@@ -767,10 +818,12 @@ export function createDevelop({
       if (running === flight) {
         running = false;
         if (pending) queueMicrotask(render);
+        else if (extended && sameEdit()) checkCoverage();
       }
     }
   }
   async function select(next: Photo | null | undefined) {
+    warming = undefined;
     setGrayMode('off');
     clearRegion();
     clearTimeout(refineTimer);
@@ -1107,6 +1160,7 @@ export function createDevelop({
       try { return await save(); }
       finally { leaving = false; buttons(); }
     },
+    prepareZoom,
     highQuality(whole = false, covered = false) {
       if (!active || !settings) return;
       bound = 0;
@@ -1118,10 +1172,15 @@ export function createDevelop({
         }
       }
       requestWhole = whole;
-      schedule();
+      // Keep the current 1:1 pixels until their whole-photo replacement is decoded.
+      if (whole && tiled) requestSettledFrame();
+      else schedule();
     },
     refreshViewport() {
-      if (active && settings && tiled && !interacting && !running) schedule(true);
+      if (active && settings && tiled && !interacting && !running && !pending) {
+        pending = true;
+        void render(true);
+      }
     },
     fitToView() {
       const zoomFlight = running && (running.viewport || running.bound === 0);

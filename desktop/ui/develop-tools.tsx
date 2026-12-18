@@ -275,7 +275,7 @@ export function createDevelopTools({
     $('rotation-options').hidden = mode !== 'crop' && mode !== 'straighten';
     $('straighten-help').hidden = mode !== 'straighten';
     const overlay: ReactNode[] = [];
-    svg.style.display = state?.settings && mode ? "block" : "none";
+    svg.classList.toggle('active', Boolean(state?.settings && mode));
     const image = $("full-image");
     if (!state?.settings || !cropping) photoOffset = [0, 0];
     if (photoOffset.some(value => value !== 0)) {
@@ -563,15 +563,20 @@ export function createDevelopTools({
     return true;
   }
   function colorAt(p: Point): [number, number, number] {
-    const full = $("full-image"), tile = $("develop-region");
-    const bounds = full.getBoundingClientRect(), region = tile.getBoundingClientRect();
+    let image = $("full-image"), [u,v] = p;
+    const bounds = image.getBoundingClientRect();
     const x = bounds.left + p[0]*bounds.width, y = bounds.top + p[1]*bounds.height;
-    const useTile = !tile.hidden && tile.complete && tile.naturalWidth > 0 &&
-      x >= region.left && x < region.right && y >= region.top && y < region.bottom;
-    const image = useTile ? tile : full;
-    const position = useTile ? [(x-region.left)/region.width, (y-region.top)/region.height] : p;
-    const sx = Math.min(image.naturalWidth-1, Math.max(0, Math.floor(position[0]*image.naturalWidth)));
-    const sy = Math.min(image.naturalHeight-1, Math.max(0, Math.floor(position[1]*image.naturalHeight)));
+    for (const tile of $("image-area").querySelectorAll<HTMLImageElement>("#develop-region, .develop-edge")) {
+      if (tile.hidden || !tile.complete || !tile.naturalWidth) continue;
+      const region = tile.getBoundingClientRect();
+      if (x < region.left || x >= region.right || y < region.top || y >= region.bottom) continue;
+      image = tile;
+      u = (x-region.left)/region.width;
+      v = (y-region.top)/region.height;
+      break;
+    }
+    const sx = Math.min(image.naturalWidth-1, Math.max(0, Math.floor(u*image.naturalWidth)));
+    const sy = Math.min(image.naturalHeight-1, Math.max(0, Math.floor(v*image.naturalHeight)));
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 1;
     const ctx = context2d(canvas);

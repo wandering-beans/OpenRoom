@@ -61,12 +61,12 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
     if (mode !== 'compare' || !card.fit) return;
     const [w, h] = librarySize(card.fit);
     const enlarged = card.zoom > Math.min(card.area.clientWidth / w, card.area.clientHeight / h);
-    card.original.update(card.photo.id, card.fit, enlarged, frame => {
+    card.original.update(card.photo, card.fit, card.image, enlarged, frame => {
       card.message.hidden = true;
       display(card, frame);
     }, message => {
       card.message.textContent = message;
-      card.message.hidden = false;
+      card.message.hidden = !message;
     });
   }
   async function load(card: Card, retry = false) {

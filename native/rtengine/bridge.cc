@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <map>
@@ -168,6 +169,7 @@ public:
     InitialImage* initial;
     std::unique_ptr<Imagefloat> projection;
     PreviewProps area{0, 0, 0, 0, 1};
+    RawImageSource::PreviewTiles sensor_tiles{};
     const Imagefloat* linear = nullptr;
     std::unique_ptr<Imagefloat> denoised;
     std::unique_ptr<PreviewSharpen> display_sharp, drag_sharp;
@@ -204,6 +206,9 @@ public:
     std::unique_ptr<Imagefloat> fit_projection;
     int fit_skip = 0;
     std::array<float, 2> fit_ca{};
+    std::unique_ptr<Imagefloat> zoom_projection;
+    std::array<int, 4> zoom_rect{};
+    std::array<float, 2> zoom_ca{};
     const Profile* overview_profile = nullptr;
     std::array<float, 12> overview_key{};
     LensProfParams profile_params;
@@ -280,7 +285,30 @@ public:
         : decoded(shared ? shared->decoded : std::make_shared<Decoded>()), raw(!rgba), original_bound(bound) {
         int code = 0;
         if (!shared) {
+            // Camera tone matching reads a separate embedded preview. Let that
+            // decoder run alongside sensor unpacking.
+            std::future<RawImageSource::CameraPreview> camera;
+            if (raw && path && cache_wb) {
+                camera = std::async(std::launch::async | std::launch::deferred, [path] {
+#ifdef _WIN32
+                    Utf8FileLocale locale;
+#endif
+                    return RawImageSource::readCameraPreview(path);
+                });
+            }
+#ifdef _OPENMP
+            PreviewThreads threads;
+#endif
             decoded->image.reset(rgba ? static_cast<InitialImage*>(new LinearSource(rgba, width, height)) : InitialImage::load(path, true, &code));
+            if (camera.valid() && decoded->image) {
+                if (auto* sensor = dynamic_cast<RawImageSource*>(decoded->image->getImageSource())) {
+                    try {
+                        sensor->cameraPreview.reset(new RawImageSource::CameraPreview(camera.get()));
+                    } catch (const std::exception&) {
+                        // The normal histogram path can still read the preview.
+                    }
+                }
+            }
         }
         initial = decoded->image.get();
         if (!initial || code) throw std::runtime_error("rtengine cannot decode the photo (" + std::to_string(code) + ")");
@@ -345,6 +373,9 @@ public:
         const bool bayer = type == ST_BAYER;
         if (bayer) source.setBorder(rp.bayersensor.border);
         else if (type == ST_FUJI_XTRANS) source.setBorder(rp.xtranssensor.border);
+        sensor_tiles.done.clear();
+        if (eligible && !fast && sensor->supportsPreviewRegion() && area.getWidth() && area.getSkip() == 1
+                && sensor->demosaicPreview(rp, area, sensor_tiles)) return;
         const bool automatic = bayer ? rp.bayersensor.dualDemosaicAutoContrast : rp.xtranssensor.dualDemosaicAutoContrast;
         double contrast = bayer ? rp.bayersensor.dualDemosaicContrast : rp.xtranssensor.dualDemosaicContrast;
         source.demosaic(rp, automatic, contrast);
@@ -359,7 +390,12 @@ public:
 #ifdef _OPENMP
         PreviewThreads threads;
 #endif
-        if (preprocess) prepareSensor(source);
+        if (preprocess) {
+            prepareSensor(source);
+        } else if (!sensor_tiles.done.empty() &&
+                !static_cast<RawImageSource&>(source).demosaicPreview(params.raw, area, sensor_tiles)) {
+            prepareSensor(source);
+        }
         const auto& wb = params.wb;
         const ColorTemp balance = wb.enabled
             ? ColorTemp(wb.temperature, wb.green, wb.equal, wb.method, wb.observer) : ColorTemp();
@@ -618,6 +654,48 @@ public:
             source_width >= 32 && source_height >= 32;
         std::array<int, 4> requested{};
         if (region) requested = {int(region[0]), int(region[1]), int(region[2]), int(region[3])};
+        // Exposure and the camera curve are applied at copy time. Keep the
+        // pre-gain viewport while projecting narrow borders for a pan.
+        const bool same_zoom = same_params && selected == detail_profile && (geometry_only || !needs_detail);
+        const bool border = can_project && !bound && same_zoom && uint64_t(region[2]) * region[3] <= 2 * 1024 * 1024;
+        const auto release_zoom = [&] {
+            if (output == zoom_projection.get()) output = nullptr;
+            if (draft_source == zoom_projection.get()) draft_source = nullptr;
+            zoom_projection.reset();
+        };
+        if (zoom_projection && (!same_zoom || ca != zoom_ca || (!region && bound != 384))) release_zoom();
+        if (can_project && same_zoom) {
+            const auto reuse = [&](const Imagefloat* pixels, const std::array<int, 4>& rect) {
+                const int x = requested[0] - rect[0], y = requested[1] - rect[1];
+                if (x < 0 || y < 0 || x + requested[2] > rect[2] || y + requested[3] > rect[3]) return false;
+                const std::array<int,4> slice{x, y, requested[2], requested[3]};
+                if (draft_region) {
+                    makeDraft(pixels, slice, true);
+                    use_projection(draft.get());
+                } else use_projection(pixels, slice);
+                return true;
+            };
+            if (zoom_projection && reuse(zoom_projection.get(), zoom_rect)) return;
+            if (zoom_projection && !bound && !border) release_zoom();
+            if (!zoom_projection && !bound && linear && area.getWidth() && area.getSkip() == 1) {
+                auto& pixels = geometry ? detailed : projection;
+                const auto rect = geometry ? detail_rect : std::array<int,4>{area.getX(),area.getY(),area.getWidth(),area.getHeight()};
+                const float scale = float(std::max(linear->getWidth(), linear->getHeight())) / source_edge;
+                if (pixels && pixels->getWidth() == rect[2] && pixels->getHeight() == rect[3] &&
+                    (!geometry || detail_key == detailKey(a, scale))) {
+                    if (reuse(pixels.get(), rect)) return;
+                    if (border && uint64_t(rect[2]) * rect[3] <= 8 * 1024 * 1024 &&
+                        ((requested[2] <= rect[2]/2 && requested[3] >= rect[3]) ||
+                         (requested[3] <= rect[3]/2 && requested[2] >= rect[2]))) {
+                        zoom_rect = rect;
+                        zoom_ca = ca;
+                        zoom_projection = std::move(pixels);
+                        if (!geometry) linear = nullptr;
+                        draft_source = nullptr;
+                    }
+                }
+            }
+        }
         if (local_noise && !first && same_params && area.getSkip() == 1 &&
             detailed && detail_profile == selected && detail_key == detailKey(a, 1.f)) {
             // A small pan often exposes only a strip of the tiles already processed.
@@ -770,14 +848,29 @@ public:
             (!needs_detail || (!draft_region && (geometry_only || tiled_noise) && retry < 2));
         int x = 0, y = 0, w = 0, h = 0;
         if (project_region) {
-            // Learn the required margin from the transform instead of projecting a wide
-            // border on every pan. Retain a full-frame fallback for unusual sensors.
-            const int pad_x = geometry ? std::max(4 + source_width / 64, lens_margin[0]) : 0;
-            const int pad_y = geometry ? std::max(4 + source_height / 64, lens_margin[1]) : 0;
-            x = std::max(0, input[0] - pad_x);
-            y = std::max(0, input[1] - pad_y);
-            w = std::min(source_width, input[0] + input[2] + pad_x) - x;
-            h = std::min(source_height, input[1] + input[3] + pad_y) - y;
+            auto footprint = input;
+            const bool estimate = geometry && !retry && !lens_margin[0] && !lens_margin[1];
+            if (estimate) {
+                // A narrow pan strip may be much smaller than the displacement
+                // at the edge of a wide-angle lens. Project its border first.
+                auto& detail = detailParams();
+                configure_lens(detail);
+                ImProcFunctions functions(&detail, true);
+                functions.setScale(1.);
+                const auto modifier = lens_geometry ? LFDatabase::getInstance()->findModifier(
+                    correction, initial->getMetaData(), source_width, source_height,
+                    detail.coarse, initial->getImageSource()->getRotateDegree()) : nullptr;
+                functions.transCoord(source_width, source_height, input[0], input[1], input[2], input[3],
+                    footprint[0], footprint[1], footprint[2], footprint[3], -1, modifier.get());
+            }
+            // Keep the cubic footprint and a small TCA margin. Transform checks
+            // every actual sample and retries with the measured displacement.
+            const int pad_x = estimate ? 8 : geometry ? std::max(4 + source_width / 64, lens_margin[0]) : 0;
+            const int pad_y = estimate ? 8 : geometry ? std::max(4 + source_height / 64, lens_margin[1]) : 0;
+            x = std::max(0, footprint[0] - pad_x);
+            y = std::max(0, footprint[1] - pad_y);
+            w = std::min(source_width, footprint[0] + footprint[2] + pad_x) - x;
+            h = std::min(source_height, footprint[1] + footprint[3] + pad_y) - y;
         }
         const bool view_changed = !reuse_sharp && ((!first && !linear) || area.getSkip() != skip || x != area.getX() || y != area.getY() ||
             w != area.getWidth() || h != area.getHeight());
@@ -888,7 +981,8 @@ public:
                         auto& map = small_draft ? draft_map : display_map;
                         const std::array<int, 6> view{fw, fh, detail_area[0], detail_area[1], detail_area[2], detail_area[3]};
                         const bool same_map = map.profile == selected && map.area == view && map.ca == ca;
-                        if (!same_map) {
+                        // A one-off pan strip must not evict the center's white-balance map.
+                        if (!same_map && !(border && zoom_projection)) {
                             map.coords.xy.reset();
                             map.profile = selected;
                             map.area = view;

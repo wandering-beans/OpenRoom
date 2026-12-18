@@ -217,6 +217,7 @@ async function run() {
   let browser;
   try {
     browser = await (process.env.AE_WEBKIT ? webkit : chromium).launch({ headless: true,
+      ignoreDefaultArgs: process.argv.includes('--review') && !process.env.AE_WEBKIT ? ['--hide-scrollbars'] : undefined,
       executablePath: process.env.AE_WEBKIT ? undefined : process.env.AE_CHROMIUM_EXECUTABLE });
     const page = await browser.newPage({ viewport: { width: 2048, height: 1012 } });
     let discardResponse;
@@ -237,6 +238,9 @@ async function run() {
     }), `http://127.0.0.1:${server.address().port}/test-photo.png`) : null;
     await page.addInitScript(({usePhoto, developEndpoint, saveBenchmark}) => {
       const previewSize = (id, bound) => {
+        // The renderer reduces the source to 1600 before applying the saved crop.
+        if (id === window.croppedLibraryPhoto && bound === 1600) return {width:880,height:834};
+        if (id === window.croppedLibraryPhoto && bound === 6000) return {width:3299,height:3126};
         const size = usePhoto || (id % 2 ? {width:2,height:3} : {width:3,height:2});
         const scale = bound / Math.max(size.width,size.height);
         return {width:Math.round(size.width*scale), height:Math.round(size.height*scale)};
@@ -308,10 +312,7 @@ async function run() {
             }
             if (rejectedPreviews.has(preview)) return '/missing-preview.png';
             const match = /^preview-(\d+)-(\d+)/.exec(preview.replace(/^original-(\d+)$/, 'preview-$1-6000'));
-            const portrait = !match || Number(match[1]) % 2 === 1;
-            const bound = match ? Number(match[2]) : 720;
-            const width = portrait ? Math.round(bound * 2 / 3) : bound;
-            const height = portrait ? bound : Math.round(bound * 2 / 3);
+            const {width,height} = match ? previewSize(Number(match[1]), Number(match[2])) : {width:480,height:720};
             return usePhoto ? `/test-photo.png?${preview}` : 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 480 720"><rect width="480" height="720" fill="#8995a0"/><path d="M0 650L170 280L480 650V720H0" fill="#354439"/></svg>`) + `#${preview}`;
           },
           invoke: async (command, args = {}) => {
@@ -560,6 +561,20 @@ async function run() {
               if (version !== photoVersion) throw Error('Obsolete metadata');
               return { 'カメラ': `Camera ${args.id}`, 'ISO': '400', '絞り': 'f/2.8', ...(args.id === 1 ? {'焦点距離':'24 mm', 'シャッター速度':'1/250 秒'} : {}) };
             }
+            if (command === 'library_region' || (command === 'develop_preview' && window.tileFixture && args.region)) {
+              if (!window.tileFixture && !['raf','cr2'].includes(items[args.id-1]?.extension)) throw Error('No viewport');
+              if (window.skipIdleEdges && args.idle && document.querySelector('#full-image.can-pan')) {
+                call.skipped = true;
+                throw Error('idle skipped');
+              }
+              if (window.holdTile === args.id || (window.holdIdleEdge && args.idle && document.querySelector('#full-image.can-pan')))
+                await new Promise(resolve => { window.releaseTile = resolve; });
+              if (window.failTile === args.id) throw Error('No viewport');
+              const [x,y,width,height] = args.region;
+              return {region:args.region, crop_size:window.tileSize ?? args.sourceSize, info:{width,height},
+                source_version: window.tileVersion ?? String(args.id),
+                path:`tile-${args.id}-${x}-${y}-${width}-${height}${window.tileVersion ?? ''}`};
+            }
             if (command === 'preview') {
               if (args.large && args.bound === 0) {
                 if (window.holdLibraryOriginal === args.id) await new Promise(resolve => { window.releaseLibraryOriginal = resolve; });
@@ -651,8 +666,9 @@ async function run() {
               const inline_image = [384, 1600].includes(args.bound) ? window.__TAURI__.core.convertFileSrc(path) : undefined;
               if (held) window.originalLoadFinished = true;
               window.completedDevelopPreviews.push({id:args.id, bound:args.bound});
-              const fixtureBound = args.bound > 1600 ? Math.round(args.bound * 720 / 1600) : args.bound === 384 ? 384 : 720;
               const sourceBound = window.smallDevelopSource ? 720 : 6000;
+              const fixtureBound = window.tileFixture && args.bound === 0 ? sourceBound :
+                args.bound > 1600 ? Math.round(args.bound * 720 / 1600) : args.bound === 384 ? 384 : 720;
               const source = previewSize(1, sourceBound);
               return {
                 path: inline_image ? '' : path, source_version: window.developSourceVersion ?? String(args.id), inline_image,
@@ -752,6 +768,7 @@ async function run() {
     }
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     await page.locator('#full-image:not([hidden])').waitFor();
+    if (process.argv.includes('--native-zoom')) { await require('./test-native-zoom.cjs')(page); assert.deepEqual(failures, []); return; }
     if (process.argv.includes('--review')) { await require('./test-review-ui.cjs')(page); assert.deepEqual(failures, []); return; }
     if (process.argv.includes('--mcp-settings')) {
       await page.evaluate(() => window.listeners['open-preferences']({payload:null}));

@@ -62,10 +62,21 @@ module.exports={measure};
 async function checkViewportRace(page) {
   const zoomStart = await page.evaluate(() => {
     const native = window.__TAURI__.core.invoke;
+    let center;
+    // A background strip can overlap the center by two pixels for filtering.
+    // Count every foreground request and every repeat of the center itself.
+    window.zoomFrames = start => calls.slice(start).filter(({command,args}) => {
+      if (command !== 'develop_preview') return false;
+      if (!center || !args.idle || !args.region) return true;
+      const [x,y,w,h] = args.region, [cx,cy,cw,ch] = center;
+      return x+w > cx+2 && y+h > cy+2 && x < cx+cw-2 && y < cy+ch-2;
+    });
     window.__TAURI__.core.invoke = async (name, args) => {
       const result = await native(name, args);
-      if (name === 'develop_preview' && args.bound === 0 && args.region && !window.releaseZoom)
+      if (name === 'develop_preview' && args.bound === 0 && args.region && !window.releaseZoom) {
+        center = args.region;
         await new Promise(resolve => { window.releaseZoom = resolve; });
+      }
       return result;
     };
     return calls.length;
@@ -87,24 +98,24 @@ async function checkViewportRace(page) {
   }), 'navigator zoom must center the photo, not its top left corner');
   assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'
     && c.args.bound === 0 && !c.args.region), zoomStart), 'zoom must settle without a full-image render');
-  assert.equal(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'develop_preview'
-    && c.args.bound === 0 && c.args.region).length, zoomStart), 1, 'repeat zoom should share the pending region');
+  assert.equal(await page.evaluate(start => zoomFrames(start).filter(c => c.args.bound === 0 && c.args.region).length, zoomStart),
+    1, 'repeat zoom should share the pending region');
   const ready = await page.evaluate(() => calls.length);
   await page.click('#navigator-100');
   await page.waitForTimeout(100);
-  assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'), ready),
+  assert.ok(await page.evaluate(start => !zoomFrames(start).length, ready),
     'an already sharp viewport must not render again');
   await page.click('#navigator-fit');
   await page.waitForTimeout(100);
   assert.ok(await page.locator('#develop-region').isHidden());
-  assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'), ready),
+  assert.ok(await page.evaluate(start => !zoomFrames(start).length, ready),
     'the unchanged Fit image should still be displayed underneath the tile');
   await page.click('#navigator-100');
   await page.waitForFunction(() => {
     const image = document.getElementById('develop-region');
     return !image.hidden && image.complete && image.naturalWidth > 0;
   });
-  assert.ok(await page.evaluate(start => !calls.slice(start).some(c => c.command === 'develop_preview'), ready),
+  assert.ok(await page.evaluate(start => !zoomFrames(start).length, ready),
     'returning to an unchanged sharp region should reuse the decoded tile');
   // Hold a zoomed slider, then release it. The draft covers the same sensor pixels as
   // the sharp tile but carries at most 384 pixels on its longest edge.
@@ -131,8 +142,8 @@ async function checkViewportRace(page) {
     const tile = document.getElementById('develop-region');
     return !realPreviewPending && !tile.hidden && tile.complete && Math.max(tile.naturalWidth, tile.naturalHeight) > 384;
   });
-  const zoomRegions = await page.evaluate(start => calls.slice(start)
-    .filter(c => c.command === 'develop_preview' && c.args.region)
+  const zoomRegions = await page.evaluate(start => zoomFrames(start)
+    .filter(c => c.args.region)
     .map(c => c.args.region), zoomStart);
   assert.ok(zoomRegions.length >= 3);
   for (const area of zoomRegions.slice(1)) {
@@ -172,7 +183,8 @@ async function checkViewportRace(page) {
   await page.evaluate(() => window.releaseViewport());
   await page.waitForFunction(start => {
     const fit = calls.slice(start).filter(c => c.command === 'develop_preview' && c.args.bound >= 1600).at(-1);
-    return fit?.end && document.getElementById('full-image').naturalWidth === fit.width;
+    const image = document.getElementById('full-image');
+    return fit?.end && image.complete && image.naturalWidth === fit.width;
   }, start);
   assert.equal(await page.evaluate(start => calls.slice(start)
     .filter(c => c.command === 'develop_preview' && c.args.bound >= 1600).length, start), 1,
@@ -201,14 +213,24 @@ async function checkViewportRace(page) {
     });
   });
   const wholeStart = await page.evaluate(() => calls.length);
+  const requests = [];
+  const track = request => { if (request.resourceType() === 'image') requests.push(request.url()); };
+  page.on('request', track);
   await page.click('#high-quality');
   await page.waitForFunction(start => {
     const full = calls.slice(start).find(c => c.command === 'develop_preview' && c.args.bound === 0 && !c.args.region);
-    return full?.end && document.getElementById('full-image').naturalWidth === full.width &&
+    const image = document.getElementById('full-image');
+    return full?.end && image.complete && image.naturalWidth === full.width &&
       document.getElementById('develop-region').hidden;
   }, wholeStart, {timeout:120000});
-  assert.ok(await page.evaluate(samples => {
+  page.off('request', track);
+  const original = await page.locator('#full-image').evaluate(image => image.src);
+  if (original.startsWith('http')) {
+    assert.equal(requests.filter(src => src === original).length, 1, 'the viewer and navigator only need one original transfer');
+  }
+  assert.ok(await page.evaluate(async samples => {
     const image = document.getElementById('full-image'), canvas = document.createElement('canvas');
+    await image.decode();
     canvas.width = canvas.height = 1;
     const ctx = canvas.getContext('2d', {willReadFrequently:true});
     return samples.every(({u,v,rgba}) => {

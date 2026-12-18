@@ -21,6 +21,8 @@ import { createPreferences } from "./components/Preferences";
 import { initSidebar } from "./sidebar";
 import { createReview } from "./review";
 import { LibraryZoom, librarySize } from './library-zoom';
+import { ViewportEdges } from './viewport-edges';
+import { covers, paddedRect, placeRegion, reusableTile, visibleRect, zoomTarget } from './viewport';
 import { invoke as nativeInvoke, convertFileSrc, listen, PreviewSource, setWindowTitle } from './backend';
 function invoke<K extends keyof Commands>(name: K, ...args: Commands[K]['args'] extends undefined ? [] : [Commands[K]['args']]): Promise<Commands[K]['result']> {
   return nativeInvoke(name, ...args).catch(error => Promise.reject(errorText(error)));
@@ -46,7 +48,7 @@ const selectedPhotos = new Set<number>();
 const adjustedPhotos = new Set<number>();
 let libraryImageKey: string | null = null;
 const libraryZoom = new LibraryZoom();
-let viewMode: ViewMode = 'loupe', zoom = 0, currentPreview: Preview | null = null;
+let viewMode: ViewMode = 'loupe', zoom = 0, currentPreview: (Preview & {navigatorSrc?: string; version?: string}) | null = null;
 let zoomAnchor: Anchor | null = null;
 let pendingPhotoAnchor: Anchor | null = null;
 // Each module keeps its own panel layout during the session.
@@ -106,9 +108,11 @@ let coveredTile: PreviewRegion | null = null;
 let fitLongEdge = 0;
 let parkedTile: PreviewRegion | null = null;
 let sharpTile = false;
+let developEdges: ViewportEdges | undefined;
+let createEdges: (() => ViewportEdges) | undefined;
 let panTimer: ReturnType<typeof setTimeout> | undefined;
 function previewCrop(result: DevelopedPreview, recipe: Settings): PreviewRegion | null {
-  if (!result.base.raw || recipe.constrain_crop) return null;
+  if (recipe.constrain_crop || !(result.base.raw || result.base.source_kind?.startsWith('raster-'))) return null;
   const {source_width, source_height} = result.base;
   const [w,h] = recipe.quarter_turns % 2 ? [source_height,source_width] : [source_width,source_height];
   // Match the RAW renderer's f32 crop rounding at exact pixel boundaries.
@@ -126,72 +130,43 @@ function previewCrop(result: DevelopedPreview, recipe: Settings): PreviewRegion 
   const [x, width] = axis(0, w), [y, height] = axis(1, h);
   return [x, y, width, height];
 }
-// At 50% a 4K viewport can span over 20 MP. Keep the uncompressed
-// tile below 128 MiB, including when a transparency channel is required.
-const maxViewportPixels = 32_000_000;
 function visibleSourceRect(padded = false): PreviewRegion | undefined {
   if (!zoom || !nativeCrop || $('full-image').hidden) return;
   // Scroll, zoom and resize recheck coverage. Color-only edits can start
   // without forcing layout of the entire control panel on every input.
   if (padded && visibleTile && coveredTile === visibleTile) return visibleTile;
-  const [cx,cy,w,h] = nativeCrop;
-  const photo = $('full-image').getBoundingClientRect(), area = $('image-area'), view = area.getBoundingClientRect();
-  if (!photo.width || !photo.height) return;
-  const left = Math.max(0, Math.floor((view.left + area.clientLeft - photo.left) * w / photo.width));
-  const top = Math.max(0, Math.floor((view.top + area.clientTop - photo.top) * h / photo.height));
-  const right = Math.min(w, Math.ceil((view.left + area.clientLeft + area.clientWidth - photo.left) * w / photo.width));
-  const bottom = Math.min(h, Math.ceil((view.top + area.clientTop + area.clientHeight - photo.top) * h / photo.height));
-  const width = right-left, height = bottom-top;
-  // Even the entire crop can be a small fraction of the RAW sensor.
-  if (width <= 0 || height <= 0 || width*height > maxViewportPixels || width*height >= sourcePixels/2) return;
-  const viewRect: PreviewRegion = [cx+left,cy+top,width,height];
-  if (padded) {
-    if (visibleTile && reusableTile(visibleTile, viewRect)) return visibleTile;
-    const pad = tilePadding(viewRect);
-    const x = Math.max(0,left-pad), y = Math.max(0,top-pad);
-    const pw = Math.min(w,right+pad)-x, ph = Math.min(h,bottom+pad)-y;
-    if (pw*ph <= maxViewportPixels) return [cx+x,cy+y,pw,ph];
-  }
-  return viewRect;
+  const view = visibleRect($('full-image'), nativeCrop);
+  if (!view || view[2] * view[3] >= sourcePixels) return;
+  if (!padded) return view;
+  if (visibleTile && reusableTile(visibleTile, view)) return visibleTile;
+  return paddedRect(view, nativeCrop, visibleTile);
 }
 function placeTile(rect: PreviewRegion) {
-  if (!nativeCrop) return;
-  const area = $('image-area'), photo = $('full-image').getBoundingClientRect(), view = area.getBoundingClientRect();
-  const [cx,cy,w,h] = nativeCrop;
-  Object.assign($('develop-region').style, {
-    left: `${area.scrollLeft + photo.left - view.left - area.clientLeft + (rect[0]-cx)*photo.width/w}px`,
-    top: `${area.scrollTop + photo.top - view.top - area.clientTop + (rect[1]-cy)*photo.height/h}px`,
-    width: `${rect[2]*photo.width/w}px`, height: `${rect[3]*photo.height/h}px`,
-  });
+  if (nativeCrop) placeRegion($('full-image'), $('develop-region'), nativeCrop, rect);
+  developEdges?.place();
 }
-function covers([x,y,w,h]: PreviewRegion, [left,top,width,height]: PreviewRegion) {
-  return left >= x && top >= y && left+width <= x+w && top+height <= y+h;
-}
-function tilePadding([,,width,height]: PreviewRegion) {
-  return Math.min(192, Math.ceil(Math.max(width,height)/8));
-}
-function reusableTile(tile: PreviewRegion, view: PreviewRegion) {
-  // Allow for one pixel of scroll rounding on each edge, but release
-  // oversized projections when the user zooms in.
-  const margin = 2 * tilePadding(view) + 2;
-  return covers(tile, view) && tile[2] <= view[2] + margin && tile[3] <= view[3] + margin;
-}
-function tileCoversView(tile = visibleTile) {
+function tileCoversView(tile = visibleTile, follow = false) {
   const rect = tile && visibleSourceRect();
   coveredTile = tile && rect && reusableTile(tile, rect) ? tile : null;
-  return !!tile && !!rect && covers(tile, rect);
+  if (!tile || !rect) return false;
+  if (!developEdges) return covers(tile, rect);
+  if (!developEdges.covers(rect)) return false;
+  if (follow) developEdges.follow(rect);
+  return true;
 }
 function checkTileCoverage() {
   if (!visibleTile || !zoom) return;
-  if (tileCoversView()) {
+  if (tileCoversView(visibleTile, true)) {
     clearTimeout(panTimer);
     panTimer = undefined;
   } else if (!panTimer) {
-    panTimer = setTimeout(() => { panTimer = undefined; develop.refreshViewport(); }, 16);
+    panTimer = setTimeout(() => { panTimer = undefined; develop.refreshViewport(); }, 0);
   }
 }
 function clearDevelopRegion() {
   if (!visibleTile && !parkedTile && panTimer === undefined) return;
+  developEdges?.clear();
+  developEdges = createEdges = undefined;
   visibleTile = coveredTile = null;
   parkedTile = null;
   sharpTile = false;
@@ -217,10 +192,21 @@ const develop = createDevelop({
     sharpTile = true;
     placeTile(visibleTile);
     $('develop-region').hidden = false;
+    developEdges = createEdges?.();
+    developEdges?.prepare();
     return true;
   },
-  viewport: () => visibleSourceRect(true),
-  async showRegion(result, current, draft) {
+  viewport: visibleOnly => visibleSourceRect(!visibleOnly),
+  zoomTarget: idle => !zoom && nativeCrop && !document.hidden
+    ? zoomTarget($('full-image'), nativeCrop, loupePointer, parkedTile, idle ? 'idle' : undefined) : undefined,
+  extendRegion() {
+    const view = developEdges && visibleSourceRect();
+    if (!view || !developEdges) return false;
+    return developEdges.extend(view);
+  },
+  checkCoverage: checkTileCoverage,
+  async showRegion(result, current, mode, request) {
+    const draft = mode === 'draft', park = mode === 'warm';
     const rect = result.region;
     if (!rect) return false;
     if (draft && Math.max(result.info.width, result.info.height) > 384) return false;
@@ -228,17 +214,34 @@ const develop = createDevelop({
     if (result.info.width !== Math.ceil(rect[2] / skip) || result.info.height !== Math.ceil(rect[3] / skip)) return false;
     const candidate = new PreviewSource();
     try {
+      // A pan can reverse while the worker or decoder is busy. Only a pan
+      // keeps the same edits, so never suppress a new slider result here.
+      if (mode === 'pan' && sharpTile && tileCoversView()) return true;
       const decoded = new Image();
       decoded.src = candidate.get(result);
       await decoded.decode();
-      if (!current() || !zoom || !nativeCrop || $('full-image').hidden) return false;
+      if (!current() || (park ? zoom : !zoom) || !nativeCrop || $('full-image').hidden) return false;
+      if (mode === 'pan' && sharpTile && tileCoversView()) return true;
       const image = $('develop-region');
+      const replacing = !!visibleTile;
       clearDevelopRegion();
-      visibleTile = rect;
-      sharpTile = !draft;
-      placeTile(rect);
+      if (request) {
+        const crop = nativeCrop, version = result.source_version;
+        createEdges = () => new ViewportEdges($('full-image'), image, rect, crop, version, request);
+      }
       regionSource = candidate;
       image.src = decoded.src;
+      if (park) {
+        parkedTile = rect;
+        image.hidden = true;
+        return true;
+      }
+      visibleTile = rect;
+      sharpTile = !draft;
+      developEdges = createEdges?.();
+      // Give consecutive slider edits priority over fetching offscreen pixels.
+      if (mode === 'sharp') developEdges?.prepare(replacing ? 400 : undefined);
+      placeTile(rect);
       image.hidden = false;
       checkTileCoverage();
       return true;
@@ -332,27 +335,45 @@ const develop = createDevelop({
     image.alt = item.name;
     $('view-message').hidden = true;
   },
-  async show(result, interactive, current, recipe, keepTile) {
+  async show(result, interactive, current, recipe, mode) {
     const candidate = new PreviewSource();
     const src = candidate.get(result);
-    const decoded = new Image();
-    decoded.crossOrigin = 'anonymous';
-    decoded.src = src;
-    try { await decoded.decode(); } catch (error) { candidate.clear(); throw error; }
-    if (!current()) { candidate.clear(); return false; }
-    if (!keepTile) clearDevelopRegion();
+    const image = $('full-image');
+    // WebKit can evict a large disk preview between decode and display. For an
+    // unchanged edit, upgrade in place and keep the fitted image for the navigator.
+    const previous = mode === 'upgrade' && !result.blob && !image.hidden && currentPreview?.inline_image &&
+      result.source_version && currentPreview.version === result.source_version &&
+      (currentPreview.navigatorSrc || currentPreview.width < result.info.width) ? currentPreview : null;
+    const decoded = previous ? image : new Image();
+    if (!previous) decoded.crossOrigin = 'anonymous';
+    if (decoded.getAttribute('src') !== src) decoded.src = src;
+    let ready = false;
+    try {
+      await decoded.decode();
+      ready = current();
+    } finally {
+      if (!ready) {
+        candidate.clear();
+        if (previous && previous === currentPreview && image.getAttribute('src') === src && previous.inline_image)
+          image.src = previous.inline_image;
+      }
+    }
+    if (!ready) return false;
+    if (mode !== 'overview') clearDevelopRegion();
     nativeCrop = previewCrop(result, recipe);
     sourcePixels = result.base.source_width * result.base.source_height;
-    visibleDevelopSource.clear();
-    visibleDevelopSource = candidate;
+    if (!previous) {
+      visibleDevelopSource.clear();
+      visibleDevelopSource = candidate;
+    }
     // Fit and zoom share the exact RAW crop. Rounded preview pixels would shift the frame on upgrade.
     const displayScale = !nativeCrop && interactive && currentPreview
       ? Math.max(currentPreview.render_width, currentPreview.render_height) / Math.max(result.info.width, result.info.height) : 1;
     const sameAspect = !nativeCrop && interactive && currentPreview && Math.abs(result.info.height - result.info.width * currentPreview.render_height / currentPreview.render_width) <= 1;
     currentPreview = { path: result.path, inline_image: src, width: result.info.width, height: result.info.height,
+      version: result.source_version, navigatorSrc: previous?.navigatorSrc ?? previous?.inline_image,
       render_width: nativeCrop?.[2] ?? Math.round(result.info.width * displayScale),
       render_height: nativeCrop?.[3] ?? (sameAspect ? currentPreview!.render_height : Math.round(result.info.height * displayScale)), bound: 1600 };
-    const image = $('full-image');
     image.alt = items[selected]?.name || t("現像プレビュー");
     $('view-message').hidden = true;
     image.onload = () => { $('view-message').hidden = true; };
@@ -1388,7 +1409,7 @@ function showLibraryNavigator(item: Photo) {
 function showDevelopNavigator() {
   if (!navigatorVisible()) return;
   const image = $('full-image'), navigator = $('navigator-image');
-  const src = image.getAttribute('src');
+  const src = currentPreview?.navigatorSrc ?? image.getAttribute('src');
   if (image.hidden || !src) return;
   navigator.onload = navigator.onerror = null;
   if (navigator.getAttribute('src') !== src) navigator.src = src;
@@ -1512,7 +1533,7 @@ async function largeJob(item: Photo, bound: number, retry = false, viewVersion?:
     largePreviews.delete(key);
     await invoke('invalidate_library_preview', { id: item.id, bound });
   }
-  const result = await invoke('preview', { id: item.id, large: true, bound, viewVersion });
+  const result = { ...await invoke('preview', { id: item.id, large: true, bound, viewVersion }), bound };
   if (token === epoch && !result.inline_image) remember(largePreviews, key, result, 32);
   return result;
 }
@@ -1551,7 +1572,7 @@ async function showLarge(item: Photo, bound: number, token: number, viewVersion:
   const quality = ++qualityEpoch;
   const result = await largeJob(item, bound, false, viewVersion);
   if (token !== viewEpoch || quality !== qualityEpoch) return;
-  currentPreview = { ...result, bound };
+  currentPreview = result;
   const image = $('full-image');
   image.onload = () => { if (token === viewEpoch) $('view-message').hidden = true; };
   image.onerror = () => {
@@ -1565,6 +1586,7 @@ async function showLarge(item: Photo, bound: number, token: number, viewVersion:
   };
   setPreviewImage(result, itemKey(item));
   syncLibraryZoom();
+  if (!zoom && viewMode === 'loupe' && !develop.active) libraryZoom.prepare(item, result, image, () => loupePointer);
 }
 function syncLibraryZoom() {
   const item = items[selected], fit = currentPreview;
@@ -1573,14 +1595,14 @@ function syncLibraryZoom() {
   const {width, height} = loupeViewport();
   const [w, h] = librarySize(fit);
   const enlarged = zoom > 0 && zoom > Math.min(width / w, height / h);
-  libraryZoom.update(item.id, fit, enlarged, frame => {
+  libraryZoom.update(item, fit, $('full-image'), enlarged, frame => {
     if (token !== viewEpoch) return;
     $('view-message').hidden = true;
     setPreviewImage(frame, itemKey(item));
   }, message => {
     if (token !== viewEpoch) return;
     $('view-message').textContent = message;
-    $('view-message').hidden = false;
+    $('view-message').hidden = !message;
   });
 }
 async function highQuality(whole = false) {
@@ -1595,6 +1617,7 @@ function setPreviewImage(preview: Preview, libraryKey: string | null = null) {
     && Number(image.getAttribute('width')) === preview.render_width
     && Number(image.getAttribute('height')) === preview.render_height;
   const anchor = sameBox ? null : pendingPhotoAnchor || capturePhotoAnchor(zoomAnchor);
+  const pan = photoPan && { left: loupeArea.scrollLeft, top: loupeArea.scrollTop };
   if (!sameBox) {
     pendingPhotoAnchor = null;
     if (develop.active) {
@@ -1610,6 +1633,11 @@ function setPreviewImage(preview: Preview, libraryKey: string | null = null) {
   applyZoom();
   image.hidden = false;
   if (zoom && anchor) positionZoomAnchor(anchor);
+  // Keep an in-progress drag relative to the new frame's scroll position.
+  if (pan && photoPan) {
+    photoPan.left += loupeArea.scrollLeft - pan.left;
+    photoPan.top += loupeArea.scrollTop - pan.top;
+  }
 }
 function updateNavigatorViewport() {
   const frame = $('navigator-viewport');
@@ -1665,6 +1693,8 @@ function applyZoom() {
     if (sharpTile && develop.active) {
       clearTimeout(panTimer);
       panTimer = undefined;
+      developEdges?.clear();
+      developEdges = undefined;
       parkedTile = visibleTile;
       visibleTile = null;
       sharpTile = false;
@@ -1946,17 +1976,35 @@ $('photo-rotate-left').onclick = () => rotatePhoto(-1);
 $('photo-rotate-right').onclick = () => rotatePhoto(1);
 $('photo-label').onchange=()=>setPhotoAttributes({label:$('photo-label').value});
 const loupeImage = $('full-image'), loupeArea = $('image-area');
+let loupePointer: [number,number] | undefined;
+loupeImage.addEventListener('pointerleave', () => { loupePointer = undefined; });
+// Start rendering on press. Only the click changes zoom, so a cancelled
+// press leaves the current view in place. The buttons always center the photo.
+function primeOriginal(pointer?: [number,number]) {
+  if (zoom || viewMode !== 'loupe' || loupeImage.hidden) return;
+  loupePointer = pointer;
+  if (develop.active) develop.prepareZoom();
+  else if (currentPreview && items[selected]) libraryZoom.prime(items[selected], currentPreview, loupeImage, pointer);
+}
+for (const button of [$('navigator-100'), $('zoom-in')]) button.onpointerdown = event => {
+  if (event.button === 0 && event.isPrimary) primeOriginal();
+};
 let photoPan: { pointer: number; x: number; y: number; left: number; top: number; view: number } | null = null;
 let draggedPhoto = false;
 loupeImage.onpointerdown = event => {
   if (event.button !== 0 || !event.isPrimary) return;
   draggedPhoto = false;
   if (develop.grayPicking) return;
-  if (event.pointerType === 'touch' || !zoom || viewMode !== 'loupe') return;
+  if (event.pointerType === 'touch' || viewMode !== 'loupe') return;
+  if (!zoom) {
+    primeOriginal([event.clientX, event.clientY]);
+    return;
+  }
   photoPan = { pointer:event.pointerId, x:event.clientX, y:event.clientY, left:loupeArea.scrollLeft, top:loupeArea.scrollTop, view:viewEpoch };
   loupeImage.setPointerCapture(event.pointerId);
 };
 loupeImage.onpointermove = event => {
+  loupePointer = [event.clientX,event.clientY];
   if (!photoPan || event.pointerId !== photoPan.pointer || photoPan.view !== viewEpoch) return;
   const dx = event.clientX - photoPan.x, dy = event.clientY - photoPan.y;
   if (!draggedPhoto && Math.hypot(dx,dy) < 3) return;
@@ -1964,6 +2012,8 @@ loupeImage.onpointermove = event => {
   loupeImage.classList.add('panning');
   loupeArea.scrollLeft = photoPan.left - dx;
   loupeArea.scrollTop = photoPan.top - dy;
+  if (develop.active) checkTileCoverage();
+  else libraryZoom.pan();
   event.preventDefault();
 };
 loupeImage.onlostpointercapture = () => {

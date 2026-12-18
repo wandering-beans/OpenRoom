@@ -90,7 +90,8 @@ export interface Commands {
   save_develop: { args: { id: number; settings: Settings; expectedRevision: number; steps: { settings: Settings; label: string }[]; undo?: Settings[] }; result: number };
   develop_history: { args: { id: number; before: number | null }; result: HistoryRow[] };
   history_settings: { args: { id: number; historyId: number }; result: Settings };
-  develop_preview: { args: { id: number; settings: Settings; bound: number; region?: PreviewRegion }; result: DevelopedPreview };
+  develop_preview: { args: { id: number; settings: Settings; bound: number; region?: PreviewRegion; idle?: boolean }; result: DevelopedPreview };
+  library_region: { args: { id: number; sourceSize: [number, number]; region: PreviewRegion; idle?: boolean }; result: DevelopedPreview };
   gray_point_balance: { args: { id: number; settings: Settings; point: [number, number] }; result: [number, number] };
   gray_point_patch: { args: { id: number; settings: Settings; point: [number, number] }; result: SettingsPatch };
   recipe_thumbnail: { args: { id: number; settings: Settings; bound?: number }; result: DevelopedPreview };
@@ -142,8 +143,9 @@ export function command<K extends keyof Commands>(
   name: K,
   ...args: Commands[K]['args'] extends undefined ? [] : [Commands[K]['args']]
 ): Promise<Commands[K]['result']> {
-  if (name === 'develop_preview' || name === 'recipe_thumbnail') {
-    return window.__TAURI__.core.invoke<DevelopedPreview | ArrayBuffer | number[]>(name, {...args[0], binary:true, acceptsBitmap:name === 'develop_preview'})
+  if (name === 'develop_preview' || name === 'recipe_thumbnail' || name === 'library_region') {
+    const params = name === 'library_region' ? args[0] : {...args[0], binary:true, acceptsBitmap:name === 'develop_preview'};
+    return window.__TAURI__.core.invoke<DevelopedPreview | ArrayBuffer | number[]>(name, params)
       .then(decodePreview) as Promise<Commands[K]['result']>;
   }
   return window.__TAURI__.core.invoke(name, args[0]);

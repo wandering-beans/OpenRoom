@@ -765,6 +765,7 @@ fn main() {
             catalogs::catalog_needs_creation,
             catalogs::restart_catalog,
             develop::develop_preview,
+            develop::library_region,
             develop::recipe_thumbnail,
             develop::gray_point::gray_point_balance,
             develop::gray_point::gray_point_patch,

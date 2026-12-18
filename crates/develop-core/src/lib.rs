@@ -51,7 +51,7 @@ pub const RENDER_VERSION: &str = "develop-rtengine-5.13-19241791-v14";
 pub const RENDER_VERSION: &str = "develop-v11";
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub const RAW_RENDER_VERSION: &str = concat!("develop-rtengine-5.13-19241791-v18-", env!("OPENROOM_LENS_DB_VERSION"));
+pub const RAW_RENDER_VERSION: &str = concat!("develop-rtengine-5.13-19241791-v19-", env!("OPENROOM_LENS_DB_VERSION"));
 #[cfg(not(all(desktop_rtengine, feature = "rtengine")))]
 pub const RAW_RENDER_VERSION: &str = RENDER_VERSION;
 
@@ -184,7 +184,7 @@ pub fn is_native_raw(source: &Path) -> bool {
 }
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub use rtengine::{RawPreviewStage, release_raw_source, render_raw_display};
+pub use rtengine::{RawPreviewStage, release_raw_source, render_raster_region, render_raw_display};
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
 pub use openroom_rtengine::set_preview_limits;
 
@@ -1610,6 +1610,11 @@ mod regressions {
             let full = render(&source, &settings, &|| false).unwrap();
             let (cw, ch) = settings.canvas_size(931, 647);
             let [cx, cy, w, h] = crop_rect(&settings, cw, ch);
+            #[cfg(all(desktop_rtengine, feature = "rtengine"))]
+            {
+                let tile = render_raster_region(&source, &settings, [cx+97,cy+51,307,201]).unwrap();
+                assert!(tile.image == imageops::crop_imm(&full.image, 97,51,307,201).to_image(), "{kind}");
+            }
             let [x, y, tw, th] = settings.source_rect([cx + 97, cy + 51, 307, 201], 931, 647);
             let raw = imageops::crop_imm(&source.pixels, x, y, tw, th).to_image();
             let tile = WorkingImage {

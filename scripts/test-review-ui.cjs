@@ -120,6 +120,37 @@ module.exports = async function testReview(page) {
   await page.evaluate(() => { window.holdLibraryOriginal = null; window.releaseLibraryOriginal(); });
   await page.waitForFunction(() => document.querySelector('#view-message').hidden);
   assert.match(await page.getAttribute('#full-image','src'), /preview-2-1600/, 'a cancelled full image cannot replace the fit preview');
+  await page.evaluate(() => { window.croppedLibraryPhoto = window.holdLibraryOriginal = 6; window.releaseLibraryOriginal = null; });
+  await film.nth(5).click();
+  const image = page.locator('#full-image');
+  await page.waitForFunction(() => document.querySelector('#full-image').src.includes('preview-6-1600') && document.querySelector('#full-image').complete);
+  const fit = await image.boundingBox();
+  const x = Math.floor(fit.x + fit.width * .72), y = Math.floor(fit.y + fit.height * .33);
+  await page.mouse.click(x, y);
+  await page.waitForFunction(() => window.releaseLibraryOriginal);
+  const focus = () => image.evaluate(img => {
+    const area = img.parentElement, view = area.getBoundingClientRect(), box = img.getBoundingClientRect();
+    return {width:box.width, height:box.height,
+      x:(view.left + area.clientLeft + area.clientWidth/2 - box.left)/box.width,
+      y:(view.top + area.clientTop + area.clientHeight/2 - box.top)/box.height};
+  });
+  const preview = await focus();
+  assert.ok(Math.abs(preview.width - 3299) <= 2 && Math.abs(preview.height - 3126) <= 2, 'zoom must use the cropped photo size while loading');
+  assert.ok(Math.abs(preview.x - (x-fit.x)/fit.width)*preview.width <= 1 && Math.abs(preview.y - (y-fit.y)/fit.height)*preview.height <= 1,
+    'the zoomed preview must center the clicked point after scrollbars appear');
+  await page.mouse.down();
+  await page.mouse.move(x-40, y+30);
+  const panned = await focus();
+  await page.evaluate(() => { window.holdLibraryOriginal = null; window.releaseLibraryOriginal(); });
+  await page.waitForFunction(() => document.querySelector('#full-image').src.includes('original-6') && document.querySelector('#full-image').complete);
+  const full = await focus();
+  assert.ok(Math.abs(full.x-panned.x)*full.width <= 1 && Math.abs(full.y-panned.y)*full.height <= 1, 'the full image must keep the latest pan');
+  await page.mouse.move(x-43, y+33);
+  await page.mouse.up();
+  const dragged = await focus();
+  assert.ok(Math.abs((dragged.x-full.x)*full.width-3) < 1 && Math.abs((dragged.y-full.y)*full.height+3) < 1, 'continuing the drag must not restore the preview scroll offset');
+  await page.click('#navigator-fit');
+  await page.evaluate(() => { window.croppedLibraryPhoto = null; });
   await film.first().click();
   await page.locator('.film-tile').nth(4).click({modifiers:['Shift']});
   await page.keyboard.press('n'); await loaded();

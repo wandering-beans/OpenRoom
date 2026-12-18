@@ -331,6 +331,7 @@ fn write_frame(directory: &Path, rendered: engine::RenderedImage, mut info: Base
     engine::refresh_raw_profile(&mut info);
     Ok(DevelopedPreview {
         region: None,
+        crop_size: None,
         source_version: String::new(), // The parent attaches its validated source key on delivery.
         path: output.to_string_lossy().into_owned(),
         encoded: Vec::new(),

@@ -15,7 +15,7 @@ resident = import_module("test-preview-equivalence")
 
 
 def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None, *,
-                width=256, height=128, orientation=1, stagger=False):
+                width=256, height=128, orientation=1, stagger=False, cfa=(0, 1, 1, 2)):
     assert width >= 4 and width % 2 == 0 and height > 0 and height % 2 == 0
     entries = []
 
@@ -41,8 +41,10 @@ def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None, *,
     if orientation != 1:
         tag(274, 3, [orientation])
     tag(50708, 2, f'{maker} {model}')
-    tag(33421, 3, [2, 2])
-    tag(33422, 1, [0, 1, 1, 2])
+    period = math.isqrt(len(cfa))
+    assert period ** 2 == len(cfa)
+    tag(33421, 3, [period, period])
+    tag(33422, 1, cfa)
     tag(50706, 1, [1, 4, 0, 0])
     tag(50707, 1, [1, 1, 0, 0])
     tag(50728, 5, [.5, 1, .65])

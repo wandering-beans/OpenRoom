@@ -235,6 +235,8 @@ pub struct DevelopedPreview {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     region: Option<[u32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crop_size: Option<[u32; 2]>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     source_version: String,
     #[serde(skip)]
@@ -573,7 +575,7 @@ fn ready_frame(
     _interrupt: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(engine::RenderedImage, BaseInfo)>> {
     #[cfg(desktop_rtengine)]
-    if uses_raw_worker(&request.source) {
+    if region.is_some() || uses_raw_worker(&request.source) {
         if bound == 1600 && !crate::rtengine_worker::display_ready(&request.source, cancelled)? {
             return Ok(None);
         }
@@ -588,20 +590,34 @@ fn ready_frame(
 enum PreviewTarget {
     Display(u32),
     Viewport(u32, [u32; 4]),
+    WarmViewport([u32; 4]),
     RecipePreview(u32),
-    LibraryOriginal(usize),
+    LibraryOriginal(usize, Option<[u32; 4]>),
 }
 
 impl PreviewTarget {
     // Matches maxViewportPixels in the UI. Leave room for metadata within 128 MiB.
     const MAX_VIEWPORT_PIXELS: u64 = 32_000_000;
 
-    fn display(bound: u32, region: Option<[u32; 4]>) -> Self {
-        if matches!(bound, 0 | 384) && let Some(rect) = region && rect[2] != 0 && rect[3] != 0
-            && u64::from(rect[2]) * u64::from(rect[3]) <= Self::MAX_VIEWPORT_PIXELS {
-            return Self::Viewport(bound, rect);
+    fn valid_region([_, _, w, h]: [u32; 4]) -> bool {
+        w != 0 && h != 0 && u64::from(w) * u64::from(h) <= Self::MAX_VIEWPORT_PIXELS
+    }
+
+    fn display(
+        state: &AppState, id: i64, settings: &Settings, bound: u32, region: Option<[u32; 4]>, idle: bool,
+    ) -> Reply<Self> {
+        let region = region.filter(|&rect| Self::valid_region(rect));
+        if idle {
+            let (0, Some(rect)) = (bound, region) else { return Err("Invalid viewport".into()) };
+            if !can_warm_viewport(state, id, true, settings, rect) {
+                return Err("Viewport prefetch skipped".into());
+            }
+            return Ok(Self::WarmViewport(rect));
         }
-        Self::Display(bound)
+        Ok(match (bound, region) {
+            (0 | 384, Some(rect)) => Self::Viewport(bound, rect),
+            _ => Self::Display(bound),
+        })
     }
 }
 
@@ -618,13 +634,13 @@ async fn render_preview(
     // Releasing a slider can start the final frame while its last draft is still rendering.
     let bound = match target {
         PreviewTarget::Display(bound) | PreviewTarget::RecipePreview(bound) | PreviewTarget::Viewport(bound, _) => bound,
-        PreviewTarget::LibraryOriginal(_) => 0,
+        PreviewTarget::LibraryOriginal(..) | PreviewTarget::WarmViewport(_) => 0,
     };
-    let library_original = matches!(target, PreviewTarget::LibraryOriginal(_));
+    let library_original = matches!(target, PreviewTarget::LibraryOriginal(..));
     let selection = develop.selection_generation.clone();
     let selected_version = selection.load(Ordering::SeqCst);
     let generation = match target {
-        PreviewTarget::LibraryOriginal(_) => &state.preview_version,
+        PreviewTarget::LibraryOriginal(..) => &state.preview_version,
         PreviewTarget::RecipePreview(1600) => &develop.reference_generation,
         _ if bound == 384 => &develop.draft_generation,
         _ => &develop.generation,
@@ -632,11 +648,11 @@ async fn render_preview(
     // A thumbnail yields to the next slider draft without superseding one already in flight.
     let version = match target {
         // The two linked Compare panes share a view. Neither supersedes the other.
-        PreviewTarget::LibraryOriginal(version) => version,
-        PreviewTarget::RecipePreview(384) => generation.load(Ordering::SeqCst),
+        PreviewTarget::LibraryOriginal(version, _) => version,
+        PreviewTarget::RecipePreview(384) | PreviewTarget::WarmViewport(_) => generation.load(Ordering::SeqCst),
         _ => generation.fetch_add(1, Ordering::SeqCst) + 1,
     };
-    let viewport_request = matches!(target, PreviewTarget::Viewport(..));
+    let viewport_request = matches!(target, PreviewTarget::Viewport(..) | PreviewTarget::WarmViewport(_) | PreviewTarget::LibraryOriginal(_, Some(_)));
     let (request, hit) = work({
         let settings = settings.clone();
         let state = state.clone();
@@ -722,15 +738,24 @@ async fn render_preview(
     }
     #[cfg(desktop_rtengine)]
     let region = match target {
-        PreviewTarget::Viewport(0, rect) if uses_raw_worker(&request.source) && settings.can_render_region() => Some(rect),
+        PreviewTarget::WarmViewport(rect) if uses_raw_worker(&request.source)
+            && crate::rtengine_worker::display_loaded(&request.source) => Some(rect),
+        PreviewTarget::Viewport(0, rect) | PreviewTarget::LibraryOriginal(_, Some(rect))
+            if (uses_raw_worker(&request.source) && settings.can_render_region())
+                || (!openroom_media::is_raw(&request.source) && settings.can_render_raster_region()
+                    && (!cfg!(test) || std::env::var_os("AE_TEST_EXECUTABLE").is_some())) => Some(rect),
         PreviewTarget::Viewport(384, rect) if uses_raw_worker(&request.source) && settings.can_render_draft_region() => Some(rect),
         _ => None,
     };
     #[cfg(not(desktop_rtengine))]
     let region = None;
+    if (library_original && viewport_request || matches!(target, PreviewTarget::WarmViewport(_))) && region.is_none() {
+        return Err("Viewport unavailable".into());
+    }
     // An obsolete small display frame can finish in its worker, keeping the decoded RAW
     // for the next edit. Full-image and reference renders still yield immediately.
-    let (interrupt_generation, interrupt_version) = if matches!(target, PreviewTarget::Display(384 | 1600..=4096)) || region.is_some() {
+    let (interrupt_generation, interrupt_version) = if matches!(target, PreviewTarget::Display(384 | 1600..=4096))
+        || (region.is_some() && !library_original) {
         (selection, selected_version)
     } else {
         (generation.clone(), version)
@@ -796,6 +821,7 @@ async fn render_preview(
                 }
                 Ok(Some(DevelopedPreview {
                     region,
+                    crop_size: None,
                     path: String::new(),
                     source_version,
                     image_bytes: encoded.len() as u64,
@@ -875,6 +901,7 @@ async fn render_preview(
                 engine::refresh_raw_profile(&mut info);
                 let frame = DevelopedPreview {
                     region: None,
+                    crop_size: None,
                     path: request.image.to_string_lossy().into_owned(),
                     source_version: request.source_version(),
                     encoded: Vec::new(),
@@ -900,18 +927,70 @@ async fn render_preview(
     })
     .await
 }
-pub(super) async fn library_original(
-    state: &AppState, develop: &DevelopState, id: i64, view_version: Option<usize>,
-) -> Reply<Preview> {
-    let current = || state.preview_version.load(Ordering::SeqCst);
-    let version = view_version.unwrap_or_else(current);
+async fn library_settings(state: &AppState, id: i64, version: usize) -> Reply<Settings> {
     let settings = state.catalog_work(move |catalog| {
         let (recipe, _) = catalog.develop_recipe(id)?;
         Settings::for_edit(recipe.as_deref().unwrap_or("{}"))
     }).await?;
-    if current() != version { return Err("表示対象が変更されました。".into()); }
+    if state.preview_version.load(Ordering::SeqCst) != version { return Err("表示対象が変更されました。".into()); }
+    Ok(settings)
+}
+
+fn can_warm_viewport(state: &AppState, id: i64, editor: bool, settings: &Settings, rect: [u32; 4]) -> bool {
+    let updates = &state.library.updates;
+    updates.active.load(Ordering::SeqCst) == id && updates.editor.load(Ordering::SeqCst) == if editor { id } else { 0 }
+        && !updates.rendering() && state.library.batch.try_lock().is_ok() && settings.can_render_region()
+        && !settings.ca_auto && settings.sharpen == 0. && !settings.defringe && settings.noise_luma == 0. && settings.noise_color == 0.
+        // A single selected viewport can fill a 4K screen.
+        && u64::from(rect[2]) * u64::from(rect[3]) <= 8_000_000
+}
+
+// The loupe only knows the rounded dimensions of a reduced preview. Resolve
+// its coordinates against the saved crop, including rotations and reversed edges.
+async fn library_tile(
+    state: &AppState, develop: &DevelopState, id: i64, source_size: [u32; 2], region: [u32; 4], idle: bool,
+) -> Reply<DevelopedPreview> {
+    let version = state.preview_version.load(Ordering::SeqCst);
+    let settings = library_settings(state, id, version).await?;
+    if idle && !can_warm_viewport(state, id, false, &settings, region) {
+        return Err("Viewport prefetch skipped".into());
+    }
+    let [sw, sh] = source_size;
+    if sw == 0 || sh == 0 || u64::from(sw) * u64::from(sh) > openroom_media::MAX_DEVELOP_PIXELS
+        || !settings.can_render_region() {
+        return Err("Viewport unavailable".into());
+    }
+    let [cx, cy, cw, ch] = settings.native_crop(sw, sh);
+    let [x, y, w, h] = region;
+    if x >= cw || y >= ch || !PreviewTarget::valid_region(region) {
+        return Err("Invalid viewport".into());
+    }
+    let rect = [cx + x, cy + y, w.min(cw - x), h.min(ch - y)];
+    let mut frame = render_preview(state, develop, id, settings,
+        PreviewTarget::LibraryOriginal(version, Some(rect)), PreviewEncoding::display(true, true)).await?;
+    if [frame.base.source_width, frame.base.source_height] != source_size || frame.region != Some(rect) {
+        return Err("Viewport dimensions changed".into());
+    }
+    frame.region = Some([x, y, rect[2], rect[3]]);
+    frame.crop_size = Some([cw, ch]);
+    Ok(frame)
+}
+
+#[tauri::command]
+pub async fn library_region(
+    state: State<'_, AppState>, develop: State<'_, DevelopState>, id: i64, source_size: [u32; 2], region: [u32; 4],
+    idle: Option<bool>,
+) -> Reply<tauri::ipc::InvokeResponseBody> {
+    library_tile(&state, &develop, id, source_size, region, idle.unwrap_or(false)).await?.response(true).map_err(|e| e.to_string())
+}
+
+pub(super) async fn library_original(
+    state: &AppState, develop: &DevelopState, id: i64, view_version: Option<usize>,
+) -> Reply<Preview> {
+    let version = view_version.unwrap_or_else(|| state.preview_version.load(Ordering::SeqCst));
+    let settings = library_settings(state, id, version).await?;
     let frame = render_preview(state, develop, id, settings,
-        PreviewTarget::LibraryOriginal(version), PreviewEncoding::Png).await?;
+        PreviewTarget::LibraryOriginal(version, None), PreviewEncoding::Png).await?;
     Ok(Preview {
         path: frame.path,
         width: frame.base.source_width as usize,
@@ -973,10 +1052,12 @@ pub async fn develop_preview(
     binary: Option<bool>,
     accepts_bitmap: Option<bool>,
     region: Option<[u32; 4]>,
+    idle: Option<bool>,
 ) -> Reply<tauri::ipc::InvokeResponseBody> {
     let binary = binary.unwrap_or(false);
     let encoding = PreviewEncoding::display(binary, accepts_bitmap.unwrap_or(false));
-    render_preview(&state, &develop, id, settings, PreviewTarget::display(bound, region), encoding)
+    let target = PreviewTarget::display(&state, id, &settings, bound, region, idle.unwrap_or(false))?;
+    render_preview(&state, &develop, id, settings, target, encoding)
         .await?
         .response(binary)
         .map_err(|e| e.to_string())
@@ -1780,6 +1861,45 @@ mod tests {
 
     #[test]
     #[ignore = "requires AE_PREVIEW_PHOTO and packaged AE_TEST_EXECUTABLE"]
+    fn library_tiles_match_saved_full_resolution_edits() -> Result<()> {
+        let (_directory, state, _) = fixture();
+        let (mut catalog, _, id) = import_preview_photo(&state);
+        state.library.generate_explicit(&state, id)?;
+        let fit = state.library.lookup(&catalog, id, 1600)?.unwrap();
+        let size = [fit.width as u32, fit.height as u32];
+        let settings = Settings {
+            exposure: 0.45, raw_temperature: Some(5050.), quarter_turns: 1, flip_h: true,
+            crop: [0.12331, 0.17411, 0.6, 0.55], crop_from_end: [true, true], ..Default::default()
+        };
+        catalog.save_develop_recipe(id, &settings.catalog_recipe()?, 0)?;
+        let request = catalog_request(&state, &catalog, id, &settings, 0)?;
+        let develop = DevelopState::new()?;
+        let [_, _, w, h] = settings.native_crop(size[0], size[1]);
+        let tile = |rect, idle| tauri::async_runtime::block_on(library_tile(&state, &develop, id, size, rect, idle));
+        assert!(tile([0,0,320,240], true).is_err(), "never prefetch an unselected photo");
+        state.library.updates.active.store(id, Ordering::SeqCst);
+        assert!(tile([u32::MAX,0,320,240], false).is_err());
+        assert!(tile([0,0,u32::MAX,u32::MAX], false).is_err());
+        let mut tiles = Vec::new();
+        for (i, rect) in [[0,0,511,373], [128,9,511,373], [w-377,h-327,380,330]].into_iter().enumerate() {
+            let frame = tile(rect, i == 0).unwrap();
+            assert_eq!(frame.crop_size, Some([w,h]));
+            assert!(frame.path.is_empty());
+            tiles.push((frame.region.unwrap(), image::load_from_memory(&frame.encoded)?.into_rgba8()));
+        }
+        assert!(!request.image.exists() && !request.base.exists());
+        assert_eq!(develop.generation.load(Ordering::SeqCst), 0);
+        let full = tauri::async_runtime::block_on(library_original(&state, &develop, id, None)).unwrap();
+        let original = image::open(full.path)?.into_rgba8();
+        assert_eq!(original.dimensions(), (w,h));
+        for ([x,y,w,h], pixels) in tiles {
+            assert!(image::imageops::crop_imm(&original, x,y,w,h).to_image() == pixels, "tile at {x},{y}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires AE_PREVIEW_PHOTO and packaged AE_TEST_EXECUTABLE"]
     fn library_original_loads_full_photo_on_demand() {
         let (_directory, state, _) = fixture();
         let (catalog, _, id) = import_preview_photo(&state);
@@ -2249,6 +2369,24 @@ mod tests {
                 .1,
             0
         );
+    }
+
+    #[test]
+    fn idle_viewports_only_run_for_the_active_editor_and_yield_to_visible_work() {
+        let (_directory, state, id) = fixture();
+        let updates = &state.library.updates;
+        updates.active.store(id, Ordering::SeqCst);
+        let settings = Settings::default();
+        let target = |rect, idle| PreviewTarget::display(&state, id, &settings, 0, rect, idle);
+        let strip = Some([1500, 180, 386, 1922]);
+        assert!(target(strip, true).is_err());
+        updates.editor.store(id, Ordering::SeqCst);
+        assert!(matches!(target(strip, true), Ok(PreviewTarget::WarmViewport(_))));
+        assert!(target(None, true).is_err());
+        assert!(target(Some([0, 0, 4000, 2001]), true).is_err());
+        let _guard = updates.foreground();
+        assert!(target(strip, true).is_err());
+        assert!(matches!(target(strip, false), Ok(PreviewTarget::Viewport(0, _))));
     }
 
     #[test]

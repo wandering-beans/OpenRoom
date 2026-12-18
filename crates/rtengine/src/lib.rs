@@ -695,6 +695,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires AE_RAW_PHOTO pointing to a supported RAW"]
+    fn exposure_after_border_requests_matches_an_uninterrupted_view() {
+        let source = std::path::PathBuf::from(std::env::var_os("AE_RAW_PHOTO").unwrap());
+        let mut zoom = Session::open(&source, None, 1600).unwrap();
+        let mut reference = Session::open(&source, None, 1600).unwrap();
+        let center = [400,300,900,700];
+        for lens_profile in [1,0] {
+            let original = Adjustments { lens_profile, ..Default::default() };
+            for edit in [
+                Adjustments { exposure: 0.75, ..original },
+                Adjustments { raw_temperature: 4540., raw_tint: 12., ..original },
+                Adjustments { ca_blue: -4., exposure: -1., ..original },
+                Adjustments { lens_profile: 1-lens_profile, ..original },
+            ] {
+                for rect in [center, [1298,300,386,700], [400,998,1284,130], [16,300,386,828]] {
+                    zoom.render_view(&original, 0, Some(rect)).unwrap();
+                }
+                // A pan prefetch must not change the first frame of a drag.
+                reference.render_view(&original, 0, Some(center)).unwrap();
+                let draft = zoom.render_view(&edit, 384, Some(center)).unwrap();
+                let expected = reference.render_view(&edit, 384, Some(center)).unwrap();
+                assert!(draft.pixels == expected.pixels, "different zoom draft after prefetch with {edit:?}");
+                for rect in [center, [528,413,407,215]] {
+                    let actual = zoom.render_view(&edit, 0, Some(rect)).unwrap();
+                    let expected = reference.render_view(&edit, 0, Some(rect)).unwrap();
+                    assert!(actual.pixels == expected.pixels, "stale zoom pixels at {rect:?} with {edit:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires AE_RAW_PHOTO with a matching Lensfun distortion or CA profile"]
     fn fit_exposure_after_zoom_matches_uninterrupted_edits() {
         let source = std::path::PathBuf::from(std::env::var_os("AE_RAW_PHOTO").unwrap());
@@ -822,13 +854,16 @@ mod tests {
     fn batched_lens_interpolation_matches_scalar_strips() {
         let source = std::path::PathBuf::from(std::env::var_os("AE_RAW_PHOTO").unwrap());
         let mut session = Session::open(&source, None, 0).unwrap();
+        // A strip rendered by the same session can be a slice of the cached wide result.
+        let mut scalar = Session::open(&source, None, 0).unwrap();
         let (w, h) = session.source_size();
         assert!(w >= 63 && h >= 127);
-        for (x, y) in [(0, 0), (w / 2 - 31, h / 2 - 63), (w - 63, h - 127)] {
+        for (x, y, lens_profile) in [(0, 0, 1), (w / 2 - 31, h / 2 - 63, 1), (w - 63, h - 127, 1),
+                                      (w / 2 - 31, h / 2 - 63, 0)] {
             // Exercise first use, map construction and reuse. Three-pixel tiles
             // cannot enter the four-pixel sampler or the four-pixel tone curve.
             let rect = Some([x, y, 63, 127]);
-            let mut edit = Adjustments { lens_profile: 1, ..Default::default() };
+            let mut edit = Adjustments { lens_profile, ..Default::default() };
             for temperature in [4200., 5100.] {
                 edit.raw_temperature = temperature;
                 session.render_view(&edit, 0, rect).unwrap();
@@ -837,7 +872,7 @@ mod tests {
             let wide = session.render_view(&edit, 0, rect).unwrap();
             assert!(wide.lens_profiles.iter().any(|(_, flags)| flags & 2 != 0));
             for dx in (0..63).step_by(3) {
-                let strip = session.render_view(&edit, 0, Some([x + dx, y, 3, 127])).unwrap();
+                let strip = scalar.render_view(&edit, 0, Some([x + dx, y, 3, 127])).unwrap();
                 for (u, v, pixel) in strip.pixels.enumerate_pixels() {
                     assert_eq!(pixel, wide.pixels.get_pixel(dx + u, v), "at {}, {}", x + dx + u, y + v);
                 }

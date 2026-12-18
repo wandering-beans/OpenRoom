@@ -25,11 +25,13 @@ fn frontend_benchmark_server() {
         .id;
     assert_eq!(catalog.source_path(id).unwrap(), source);
     state.library.updates.active.store(id, Ordering::SeqCst);
+    state.library.updates.editor.store(id, Ordering::SeqCst);
     let develop = Arc::new(DevelopState::new().unwrap());
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
     std::fs::write(
         std::env::var_os("AE_BENCH_ADDRESS_FILE").unwrap(),
-        format!("http://{}", listener.local_addr().unwrap()),
+        format!("http://{address}"),
     )
     .unwrap();
     for stream in listener.incoming() {
@@ -42,6 +44,10 @@ fn frontend_benchmark_server() {
         let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
+        let image = line.strip_prefix("GET /develop-")
+            .and_then(|s| s.split_once(".png HTTP/").map(|(key, _)| key))
+            .filter(|key| !key.is_empty() && key.len() <= 16 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|key| state.cache.join(format!("develop-{key}.png")));
         let stop = line.starts_with("POST /stop ");
         let save = line.starts_with("POST /save ");
         let warm = line.starts_with("POST /warm ");
@@ -64,6 +70,15 @@ fn frontend_benchmark_server() {
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
         let handle = std::thread::spawn(move || {
+            if let Some(path) = image {
+                let Ok(mut file) = std::fs::File::open(path) else {
+                    return write!(stream, "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n").unwrap();
+                };
+                let size = file.metadata().unwrap().len();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").unwrap();
+                let _ = std::io::copy(&mut file, &mut stream);
+                return;
+            }
             let mut respond = |mime: &str, bytes: &[u8]| {
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
                 stream.write_all(bytes).unwrap();
@@ -114,18 +129,26 @@ fn frontend_benchmark_server() {
                     binary: bool,
                     #[serde(default, rename = "acceptsBitmap")]
                     accepts_bitmap: bool,
+                    #[serde(default)]
+                    idle: bool,
                 }
                 let input: Input = serde_json::from_slice(&body).unwrap();
-                let result = tauri::async_runtime::block_on(render_preview(
-                    &state,
-                    &develop,
-                    id,
-                    input.settings,
-                    PreviewTarget::display(input.bound, input.region),
-                    PreviewEncoding::display(input.binary, input.accepts_bitmap),
-                ));
+                let result = tauri::async_runtime::block_on(async {
+                    let target = PreviewTarget::display(&state, id, &input.settings, input.bound, input.region, input.idle)?;
+                    let encoding = PreviewEncoding::display(input.binary, input.accepts_bitmap);
+                    render_preview(&state, &develop, id, input.settings, target, encoding).await
+                });
                 match result {
                     Ok(mut frame) => {
+                        // Match the desktop asset URL for originals. WebKit can
+                        // reject a large in-memory Blob even when the file decodes.
+                        if input.binary && input.bound == 0 && frame.encoded.is_empty() {
+                            let name = Path::new(&frame.path).file_name().unwrap().to_str().unwrap();
+                            let mut value = serde_json::to_value(&frame).unwrap();
+                            value["path"] = "".into();
+                            value["inline_image"] = format!("http://{address}/{name}").into();
+                            return respond("application/json", &serde_json::to_vec(&value).unwrap());
+                        }
                         if frame.encoded.is_empty() {
                             frame.encoded = std::fs::read(&frame.path).unwrap();
                             frame.path.clear();

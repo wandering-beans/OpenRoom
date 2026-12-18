@@ -173,7 +173,8 @@ def build_engine(root, bridge, pin, cache, source, build):
                           "preview-region.patch", "lens-map.patch", "lens-batch.patch", "denoise-region.patch",
                           "decoded-thumbnail.patch", "mosaic-prepare.patch", "amaze-tiles.patch",
                           "lens-rgb.patch", "portrait-preview.patch", "nikon-he.patch",
-                          "linear-preview.patch", "fit-preview.patch")])
+                          "linear-preview.patch", "fit-preview.patch", "sensor-preview.patch",
+                          "zoom-preview.patch")])
     common = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DOPENROOM_ENGINE_ONLY=ON", f"-DOPENROOM_BRIDGE_DIR={bridge.as_posix()}",
         "-DWITH_SYSTEM_FMT=ON", "-DWITH_SYSTEM_LIBRAW=ON", "-DWITH_JXL=OFF",

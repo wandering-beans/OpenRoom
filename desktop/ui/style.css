@@ -170,10 +170,16 @@ body:not(.develop-mode) .catalog-panel[open] + #folder-panel #folder-content { m
 .film-tile .adjustment-badge { width: 16px; height: 16px; }
 .tile-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 10px; margin-top: 8px; color: #333; }
 .tile-rating { display: block; text-align: left; color: #f2f2f2; font-size: 11px; letter-spacing: 1px; min-height: 15px; }
-#viewer { position: absolute; inset: 0; clip-path: inset(0); }
+#viewer { position: absolute; inset: 0; overflow: clip; z-index: 0; }
+/* Only the fixed-position editing tools need a clip path. Keep the
+   normal zoom surface out of WebKit's extra compositing pass. */
+#viewer:has(> #develop-overlay.active) { clip-path: inset(0); }
 #image-area { touch-action: pan-x pan-y; position: relative; height: 100%; padding: 17px 24px; overflow: auto; display: flex; align-items: safe center; justify-content: safe center; background: #949494; -webkit-user-select: none; user-select: none; }
+/* Reserve both scrollbars before measuring the zoomed viewport and its centering margins. */
+#image-area:has(> .can-pan) { overflow: scroll; }
 #image-area img { -webkit-user-drag: none; }
-#develop-region { position: absolute; pointer-events: none; }
+/* Keep scaled Fit pixels from showing through transparent crop edges. */
+#develop-region, .develop-edge, .library-region { position: absolute; pointer-events: none; background-color: inherit; }
 #full-image { object-fit: contain; max-width: 100%; max-height: 100%; flex: none; }
 #view-message { position: absolute; left: 50%; bottom: 15px; transform: translateX(-50%); margin: 0; padding: 7px 12px; max-width: 90%; font-size: 11px; text-align: center; background: #333d; color: #ddd; }
 #empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #3d3d3d; padding: 20px; text-align: center; }
@@ -407,6 +413,7 @@ html[lang=en] .basic-wb-heading button { font-size: 10px; }
 
 /* Direct manipulation stays aligned to the displayed image, including zoom/scroll. */
 #develop-overlay { position:fixed; z-index:5; touch-action:none; cursor:crosshair; display:none; }
+#develop-overlay.active { display:block; }
 #develop-overlay:has([data-crop-surround]) { overflow: visible; }
 .tool-options { padding:8px; display:grid; gap:7px; }
 .crop-options { display: grid; gap: 7px; }
@@ -737,7 +744,7 @@ body:not(.develop-mode) .develop-left { display: none; }
 .review-card { position: relative; min-width: 0; min-height: 0; display: flex; flex-direction: column; border: 2px solid #626262; background: #222; }
 .review-card.active { border-color: #eee; }
 .review-heading { flex: none; text-align: left; padding: 5px 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.review-image-area { position: relative; flex: 1; min-height: 0; overflow: auto; display: flex; align-items: safe center; justify-content: safe center; scrollbar-width: thin; touch-action: none; }
+.review-image-area { position: relative; flex: 1; min-height: 0; overflow: auto; display: flex; align-items: safe center; justify-content: safe center; scrollbar-width: thin; touch-action: none; background-color: inherit; }
 .review-image-area img { flex: none; max-width: none; max-height: none; object-fit: contain; user-select: none; -webkit-user-drag: none; }
 .review-load { position: absolute; bottom: 44px; align-self: center; max-width: 90%; margin: 0; padding: 7px 12px; text-align: center; font-size: 11px; background: #222e; pointer-events: none; overflow-wrap: anywhere; }
 .review-footer { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; padding: 5px; font-size: 10px; }
