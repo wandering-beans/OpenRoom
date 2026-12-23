@@ -1,0 +1,58 @@
+{
+  "date": "2026-12-23",
+  "release": "0.7.37",
+  "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.37/OpenRoom-0.7.37-macos-arm64.app.tar.gz",
+  "archive_sha256": "2ed03c7883ac9f6dbffb77b08ae7418cb4d4c6ad830c44f844ba028239e2a20c",
+  "model_sha256": "da27509dab6a2915da67e988acd86cf71f9d5bbc8d1aa0ed32933578a887b901",
+  "ort_sha256": "92500010659b052368797e30c1841956b0efd699a8061ef8b3b25f27449c86e7",
+  "system": {"os": "macOS 27.0 (26A428)", "cpu": "Apple M1", "ram_gib": 16},
+  "worker_smoke": {"providers": ["cpu", "coreml"], "max_abs_linear_difference": 3e-05},
+  "samples": [
+    {"id": 758, "make": "Canon", "model": "EOS 350D", "url": "https://raw.pixls.us/getfile.php/758/nice/Canon%20-%20EOS%20350D%20-%20RAW%20%283:2%29.CR2", "sha256": "8cbb84e04d93b005fe082da9c954122a612b5281af00aa088d767850f343fd38", "crop": "reopened_766x766"},
+    {"id": 865, "make": "Fujifilm", "model": "X-T2", "url": "https://raw.pixls.us/getfile.php/865/nice/Fujifilm%20-%20X-T2%20-%2014bit%2014bit%20compressed%20%283:2%29.RAF", "sha256": "f756ad5be551a8b3e1b503a8a6f7e8e637fba519c0b0f8c79dd58e94b0287602", "crop": "unsupported_cfa", "develop_source_bound_384": [384, 256]},
+    {"id": 898, "make": "Nikon", "model": "D750", "url": "https://raw.pixls.us/getfile.php/898/nice/Nikon%20-%20D750%20-%2014bit%2014bit%20compressed%20%28Lossless%29%20%283%3A2%29.NEF", "sha256": "f90deb2819863f5a6ca9913c255fdd83a94963f4284eb88df9d389da7a6c7665", "mode": "lossless", "crop": "reopened_766x766"},
+    {"id": 1435, "make": "Fujifilm", "model": "GFX 50S", "url": "https://raw.pixls.us/getfile.php/1435/nice/Fujifilm%20-%20GFX%2050S%20-%2014bit%2014bit%20compressed%20%283%3A2%29.RAF", "sha256": "a7124d13910e0241a6b035154bc1fcdb7be4439371d043b1e1950a0251feb51e", "crop": "reopened_766x766"},
+    {"id": 1603, "make": "Leica", "model": "M10", "url": "https://raw.pixls.us/getfile.php/1603/nice/Leica%20-%20M10%20-%2016bit%2016bit%20uncompressed%20%283%3A2%29.dng", "sha256": "26be5e06dfb53a2938dab3ca8f06024533a9c0dd0c652938f39eb48bc325f95e", "crop": "reopened_766x766"},
+    {"id": 1803, "make": "Olympus", "model": "E-3", "url": "https://raw.pixls.us/getfile.php/1803/nice/Olympus%20-%20E-3%20-%2016bit%20%284:3%29.ORF", "sha256": "ba4605bbd9fe9b77971da444bcdb1698904c0ad4ebdf9dd42dd45ab255f3f6d4", "crop": "reopened_766x766"},
+    {"id": 2239, "make": "Pentax", "model": "K10D", "url": "https://raw.pixls.us/getfile.php/2239/nice/Pentax%20-%20K10D%20-%2012bit%2012bit%20compressed%20%283:2%29.PEF", "sha256": "e35ae4154a468be3154f5f462e884ba5941f010d3e8f23d347fbec14809f44d3", "crop": "reopened_766x766"},
+    {"id": 2414, "make": "Sony", "model": "ILCE-7M3", "url": "https://raw.pixls.us/getfile.php/2414/nice/Sony%20-%20ILCE-7M3%20-%2014bit%2014bit%20compressed%20%283%3A2%29.ARW", "sha256": "250784580ea527442c09004417bb0eead484f2bf3ee8f9121a776ac65bb50d0f", "crop": "reopened_766x766"},
+    {"id": 2470, "make": "Pentax", "model": "K-1", "url": "https://raw.pixls.us/getfile.php/2470/nice/Pentax%20-%20K-1%20-%2014bit%20%283%3A2%29.DNG", "sha256": "350ad3378e5ed048292640cc3bc3893d5bf4be3d186042161b4384fb1f1aa577", "crop": "reopened_766x766"},
+    {"id": 3668, "make": "Samsung", "model": "NX500", "url": "https://raw.pixls.us/getfile.php/3668/nice/Samsung%20-%20NX500%20-%2012bit%2012bit%20normal%20compression%20%283:2%29.SRW", "sha256": "156e43118811bcecb6fcc600b5f41ee1773c4f00b6a5b2dd72e177e35f6596ab", "crop": "reopened_766x766"},
+    {"id": 4660, "make": "Canon", "model": "EOS R6", "url": "https://raw.pixls.us/getfile.php/4660/nice/Canon%20-%20EOS%20R6%20-%203%3A2.CR3", "sha256": "4775df76433b1e5844bc7a42b95d93efc8438c0a4cd9681e120e23fe3e3007e8", "mode": "C-RAW", "crop": "reopened_766x766"},
+    {"id": 4662, "make": "Canon", "model": "EOS R6", "url": "https://raw.pixls.us/getfile.php/4662/nice/Canon%20-%20EOS%20R6%20-%203%3A2.CR3", "sha256": "81fab349ae9080fd0172583b7fd5ea36806e95ffa434909d2ccc6527dde34ee6", "mode": "RAW", "crop": "reopened_766x766"},
+    {"id": 5283, "make": "OM System", "model": "OM-1", "url": "https://raw.pixls.us/getfile.php/5283/nice/OM%20System%20-%20OM-1%20-%2016bit%20%284%3A3%29.ORF", "sha256": "bf2eef6becc0851e48231617c3e2eac27a2cdb44c75b93035c561d837952c18b", "crop": "reopened_766x766"},
+    {"id": 6616, "make": "Nikon", "model": "Z 8", "url": "https://raw.pixls.us/getfile.php/6616/nice/Nikon%20-%20Z%208%20-%208bit%208bit%20compressed%20%283%3A2%29.NEF", "sha256": "82df041542b8d328738443bb5ff3373b396e406ecc8cbe7dc3b35252790c53e7", "mode": "HE", "crop": "unsupported_nef_compression", "develop_source_bound_384": [384, 256]},
+    {"id": 6617, "make": "Nikon", "model": "Z 8", "url": "https://raw.pixls.us/getfile.php/6617/nice/Nikon%20-%20Z%208%20-%208bit%208bit%20compressed%20%283%3A2%29.NEF", "sha256": "c13a8675294456b9c979e6c1e556951654f35377b2870af2874bfb556f21ce40", "mode": "lossless", "crop": "reopened_766x766", "develop_source_bound_384": [384, 256]},
+    {"id": 6618, "make": "Nikon", "model": "Z 8", "url": "https://raw.pixls.us/getfile.php/6618/nice/Nikon%20-%20Z%208%20-%208bit%208bit%20compressed%20%283%3A2%29.NEF", "sha256": "ea8b093cd11c946c5eeb501b775859e8e617ce1d79577abc41b233c339e4004c", "mode": "HE*", "crop": "unsupported_nef_compression", "develop_source_bound_384": [384, 256]},
+    {"id": 6932, "make": "Sony", "model": "ILCE-7M4", "url": "https://raw.pixls.us/getfile.php/6932/nice/Sony%20-%20ILCE-7M4%20-%2014bit%20%283%3A2%29.ARW", "sha256": "73c79fd9fbd73dff89548b611aaedc3c5a7e3412ec190c23881ea8434ff2214c", "crop": "reopened_766x766"},
+    {"id": 7176, "make": "Fujifilm", "model": "GFX100 II", "url": "https://raw.pixls.us/getfile.php/7176/nice/Fujifilm%20-%20GFX100%20II%20-%2014bit%2014bit%20compressed%20%284%3A3%29.RAF", "sha256": "03cf2a46b6b6b058547bbbbb46f2cd6fd546a7839f082da614a1e295b36368fa", "crop": "reopened_766x766"},
+    {"id": 7330, "make": "Panasonic", "model": "DMC-FZ28", "url": "https://raw.pixls.us/getfile.php/7330/nice/Panasonic%20-%20DMC-FZ28%20-%2016:9.RW2", "sha256": "b58564eb3cd148e6282aeba0b104506fa021ce905a3040f15b6ef1cbd6142fff", "crop": "reopened_766x766"},
+    {"id": 7790, "make": "Panasonic", "model": "DC-S5M2", "url": "https://raw.pixls.us/getfile.php/7790/nice/Panasonic%20-%20DC-S5M2%20-%2014bit%20%283%3A2%29.RW2", "sha256": "53a171521a7f9af6910b4ab61c5a4a42de0cceb24166e15b07eee1e00675028f", "crop": "reopened_766x766"}
+  ],
+  "sessions": [
+    {"id": 898, "strength": 100, "provider": "coreml", "tiles": 48, "png_wh": [6032, 4032], "inference_bytes": 145926144, "wall_ms": [12622, 11329, 10986], "denoise_ms": [4467, 4445, 4471], "peak_rss_bytes": [2872721408, 3314892800, 3315646464]},
+    {"id": 898, "strength": 50, "provider": "cached", "tiles": 0, "png_wh": [6032, 4032], "inference_bytes": 145926144, "wall_ms": [4383, 4463, 4377], "denoise_ms": [729, 774, 733], "peak_rss_bytes": [3126624256, 3127721984, 3126738944]},
+    {"id": 6617, "strength": 100, "provider": "coreml", "tiles": 88, "png_wh": [8280, 5520], "inference_bytes": 274233600, "wall_ms": [24513, 23405, 22797], "denoise_ms": [8175, 8538, 8329], "peak_rss_bytes": [5276598272, 5203066880, 6050267136]},
+    {"id": 6617, "strength": 50, "provider": "cached", "tiles": 0, "png_wh": [8280, 5520], "inference_bytes": 274233600, "wall_ms": [9572, 8201, 9857], "denoise_ms": [1635, 1492, 1643], "peak_rss_bytes": [5142724608, 5898371072, 5265965056]},
+    {"id": 4660, "strength": 100, "provider": "coreml", "tiles": 40, "png_wh": [5494, 3662], "inference_bytes": 120714168, "wall_ms": [9048, 8999, 8865], "denoise_ms": [3689, 3805, 3719], "peak_rss_bytes": [2932899840, 2933669888, 2932473856]},
+    {"id": 4660, "strength": 50, "provider": "cached", "tiles": 0, "png_wh": [5494, 3662], "inference_bytes": 120714168, "wall_ms": [3334, 3342, 3364], "denoise_ms": [643, 630, 675], "peak_rss_bytes": [2731376640, 2727854080, 2734718976]},
+    {"id": 2414, "strength": 100, "provider": "coreml", "tiles": 48, "png_wh": [6048, 4024], "inference_bytes": 146022912, "wall_ms": [11559, 11433, 11588], "denoise_ms": [4347, 4260, 4311], "peak_rss_bytes": [3489562624, 3493199872, 3488432128]},
+    {"id": 2414, "strength": 50, "provider": "cached", "tiles": 0, "png_wh": [6048, 4024], "inference_bytes": 146022912, "wall_ms": [4209, 4388, 4272], "denoise_ms": [576, 564, 569], "peak_rss_bytes": [3201482752, 3200090112, 3203366912]},
+    {"id": 898, "strength": 100, "provider": "cpu", "tiles": 48, "png_wh": [6032, 4032], "inference_bytes": 145926144, "wall_ms": [26448], "denoise_ms": [19833], "peak_rss_bytes": [3436838912]}
+  ],
+  "synthetic_green_sites": {
+    "numpy": "2.3.5",
+    "cfa": "RGGB",
+    "wh": [1536, 1024],
+    "periods_px": [24, 12, 6],
+    "columns": ["flat_bias", "flat_std", "amplitude_24_div_target", "amplitude_12_div_target", "amplitude_6_div_target"],
+    "samples": [
+      {"seed": null, "input_sha256": "3c98d5b2298f8107a971f070f3ef232029076f0261a8028c5da26da9e3353ec4", "raw": [-2.44e-05, 0.0, 1.000176, 1.001122, 1.001022], "inference": [-0.0001763, 0.0001832, 0.980601, 0.982855, 1.109576]},
+      {"seed": 1, "input_sha256": "5172881b2facb495cdd6cdb9d500ca17af63a57d88d14d8935c0886d77e0c204", "raw": [-1.57e-05, 0.009453, 1.007349, 1.006959, 0.99924], "inference": [0.0008081, 0.000419, 1.10604, 1.221016, 0.828114]},
+      {"seed": 2, "input_sha256": "3c4d9a99e07008525e8649d5c11efa5752b2c4245f173776ab9c69ce058c7cf5", "raw": [-1.96e-05, 0.0093867, 0.998337, 1.001298, 1.007148], "inference": [0.0007719, 0.0003989, 1.099617, 1.215733, 0.817165]},
+      {"seed": 3, "input_sha256": "4a6800a88c27308e0a439047e1c6e6b9b8a406209902d02944aba8fa02b518ae", "raw": [2.82e-05, 0.0094101, 1.009794, 0.993619, 0.999681], "inference": [0.0007764, 0.0004053, 1.106196, 1.216653, 0.838133]},
+      {"seed": 4, "input_sha256": "f1330aec02bb716d390f5318686d645b78f91f1b49f4fe8b84eb748c509b47c1", "raw": [8.8e-06, 0.0094485, 0.995813, 0.996175, 1.003542], "inference": [0.0007945, 0.000442, 1.096255, 1.212087, 0.824256]},
+      {"seed": 5, "input_sha256": "317b999e3eacef93aa1ee9d2708c3e8af207d440391c260ed18d0e70e9b4c3b6", "raw": [-2.5e-06, 0.0093941, 0.999248, 0.995757, 1.004977], "inference": [0.0007696, 0.0004227, 1.097781, 1.211075, 0.798261]}
+    ]
+  }
+}
