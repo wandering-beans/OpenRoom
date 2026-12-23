@@ -177,11 +177,11 @@ impl<'a> Decoder for Rw2Decoder<'a> {
     );
 
     let cpp = 1;
-    let blacklevel = self.get_blacklevel()?;
     let mut camera = self.camera.clone();
     if let Some(cfa) = self.get_cfa()? {
       camera.cfa = cfa;
     }
+    let blacklevel = self.get_blacklevel(&camera.cfa)?;
     let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&camera));
     let mut img = RawImage::new(camera, image, cpp, normalize_wb(self.get_wb()?), photometric, blacklevel, None, dummy);
 
@@ -260,7 +260,7 @@ impl<'a> Rw2Decoder<'a> {
     }
   }
 
-  fn get_blacklevel(&self) -> Result<Option<BlackLevel>> {
+  fn get_blacklevel(&self, cfa: &CFA) -> Result<Option<BlackLevel>> {
     // A +15 offset is required if the PanasonicTag::RawDataOffset tag is not present, or if the version is <=4.
     let raw_format = self.tiff.get_entry(PanasonicTag::RawFormat).map(|e| e.force_u16(0)).unwrap_or(0);
     let offset = if !self.tiff.has_entry(PanasonicTag::RawDataOffset) || raw_format <= 4 {
@@ -273,12 +273,7 @@ impl<'a> Rw2Decoder<'a> {
       let r = fetch_tiff_tag!(self.tiff, PanasonicTag::BlackLevelRed).force_u16(0);
       let g = fetch_tiff_tag!(self.tiff, PanasonicTag::BlackLevelGreen).force_u16(0);
       let b = fetch_tiff_tag!(self.tiff, PanasonicTag::BlackLevelBlue).force_u16(0);
-      Ok(Some(BlackLevel::new(
-        &[r + offset, g + offset, g + offset, b + offset],
-        self.camera.cfa.width,
-        self.camera.cfa.height,
-        1,
-      )))
+      Ok(Some(rw2_blacklevel(cfa, [r, g, b], offset)?))
     } else {
       Ok(None)
     }
@@ -381,6 +376,15 @@ impl<'a> Rw2Decoder<'a> {
   }
 }
 
+// RW2 stores one black level per color. BlackLevel uses sensor positions in row order.
+fn rw2_blacklevel(cfa: &CFA, rgb: [u16; 3], offset: u16) -> Result<BlackLevel> {
+  if (cfa.width, cfa.height) != (2, 2) || !cfa.is_rgb() {
+    return Err("RW2: Expected an RGB Bayer pattern for black levels".into());
+  }
+  let levels: [u32; 4] = std::array::from_fn(|i| u32::from(rgb[cfa.color_at(i / 2, i % 2)]) + u32::from(offset));
+  Ok(BlackLevel::new(&levels, 2, 2, 1))
+}
+
 fn normalize_wb(raw_wb: [f32; 4]) -> [f32; 4] {
   log::debug!("RW2 raw wb: {:?}", raw_wb);
   let div = raw_wb[1];
@@ -459,4 +463,24 @@ pub enum PanasonicTag {
 pub enum CameraIfdTag {
   LensTypeMake = 0x1201,
   LensTypeModel = 0x1202,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn black_levels_follow_the_file_cfa_with_or_without_the_legacy_offset() {
+    for (pattern, expected) in [
+      ("RGGB", [136, 131, 131, 138]),
+      ("GRBG", [131, 136, 138, 131]),
+      ("GBRG", [131, 138, 136, 131]),
+      ("BGGR", [138, 131, 131, 136]),
+    ] {
+      for offset in [0, 15] {
+        let levels = rw2_blacklevel(&CFA::new(pattern), [136, 131, 138], offset).unwrap();
+        assert_eq!(levels.as_bayer_array(), expected.map(|v| f32::from(v + offset)), "{pattern}");
+      }
+    }
+  }
 }
