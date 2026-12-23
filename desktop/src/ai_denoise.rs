@@ -317,6 +317,14 @@ pub fn run_worker(
     let start = Instant::now();
     let result = directory.join("result.dng");
     let cache = session.then(|| directory.join(result_cache(provider)));
+    let settings = if crop {
+        None
+    } else {
+        let settings: Settings =
+            serde_json::from_slice(&std::fs::read(directory.join("settings.json"))?)?;
+        settings.validate()?;
+        Some(settings)
+    };
     let reuse_before = session && directory.join("before.png").is_file();
     // Both views need the same sensor bounds, orientation and lens correction at 1:1.
     let reference_dir = if !crop && !reuse_before && strength != 0 {
@@ -325,25 +333,31 @@ pub fn run_worker(
         None
     };
     let reference = reference_dir.as_ref().map(|d| d.path().join("original.dng"));
-    let (tiles, provider) = bayer::denoise(
-        source, &result, provider, crop, strength, cache.as_deref(), reference.as_deref(),
+    let analytic_session = session && provider == "analytic";
+    let (tiles, provider, preview) = bayer::denoise(
+        source, &result, provider, crop, strength, cache.as_deref(),
+        reference.as_deref().zip(settings.as_ref()),
     )?;
     let denoise_ms = start.elapsed().as_millis() as u64;
-    if !crop {
-        let settings: Settings =
-            serde_json::from_slice(&std::fs::read(directory.join("settings.json"))?)?;
-        settings.validate()?;
+    if let Some(settings) = settings {
         for (path, recipe, name) in [
             (reference.as_deref().unwrap_or(&result), settings.clone(), "before.png"),
-            (result.as_path(), ai_settings(settings), "after.png"),
+            (preview.as_deref().unwrap_or(&result), ai_settings(settings), "after.png"),
         ] {
             if reuse_before && name == "before.png" {
                 continue;
             }
-            let (frame, _) = develop::render_source_preview(path, 0, &recipe, None, &|| false)?;
-            if reference.as_deref() == Some(path) {
-                // Release the temporary reference before encoding either PNG.
-                // The owning TempDir also cleans up if the decoder still has it open.
+            let saved = if preview.as_deref() == Some(path) { &result } else { path };
+            let regular = || develop::render_source_preview(saved, 0, &recipe, None, &|| false)
+                .map(|(frame, _)| frame);
+            let frame = if analytic_session {
+                openroom_develop::render_dng_comparison(path, saved, &recipe).or_else(|_| regular())?
+            } else {
+                regular()?
+            };
+            if path != result {
+                // Release each disposable DNG before encoding its full-size PNG.
+                // The owning temp guard retries cleanup if the decoder still has it open.
                 let _ = std::fs::remove_file(path);
             }
             let _encode = openroom_develop::timing::start("denoise-png");

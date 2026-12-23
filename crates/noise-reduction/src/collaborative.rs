@@ -1,4 +1,4 @@
-//! High-noise Bayer path. A pilot made at three scales guides patch matching
+//! High-noise cell filter. A pilot made at three scales guides patch matching
 //! and shrinkage of the original measurements. No learned weights or profiles.
 use super::{Noise, Refinement, basis};
 use rayon::prelude::*;
@@ -355,6 +355,16 @@ pub(super) fn filter(
     height: usize,
     fit: &Noise,
 ) -> (Vec<f32>, Refinement) {
+    filter_cells(input, width, height, fit, true)
+}
+
+pub(super) fn filter_cells(
+    input: &[f32],
+    width: usize,
+    height: usize,
+    fit: &Noise,
+    staggered: bool,
+) -> (Vec<f32>, Refinement) {
     let (w, h) = (width.div_ceil(2), height.div_ceil(2));
     let (axis, imbalance) = LightAxis::estimate(input, width);
     // Regularize the pooled slope around 4% of sensor white. Suppress more
@@ -399,10 +409,16 @@ pub(super) fn filter(
         })
         .collect();
     let mut guide = pilot(&source, w, PYRAMID_LEVELS, 1.0 - 0.15 * imbalance, shrink);
-    align(&mut guide, Some(&mut source), w);
+    // Only Bayer samples are offset from the cell center. The X-Trans
+    // averages already have the same spatial center in every channel.
+    if staggered {
+        align(&mut guide, Some(&mut source), w);
+    }
     let mut cells = group_filter(&source, &guide, w, shrink);
     drop(guide);
-    align(&mut cells, None, w);
+    if staggered {
+        align(&mut cells, None, w);
+    }
     cells.par_iter_mut().for_each(|v| *v = axis.restore(*v));
     let offsets = transform.offsets(input, &cells, width);
     let clipped = clipped_fraction(input);
@@ -671,16 +687,13 @@ fn pilot(
 // Unnormalized Walsh-Hadamard transform across the matched patches. Its
 // inverse is the same transform divided by K.
 fn walsh(group: &mut Group) {
-    let mut step = 1;
-    while step < K {
-        for pair in group.chunks_exact_mut(step * 2) {
+    // One contiguous butterfly per patch pair, with all four channels together.
+    let cells = group.as_flattened_mut().as_flattened_mut();
+    let mut step = P * P;
+    while step < cells.len() {
+        for pair in cells.chunks_exact_mut(step * 2) {
             let (left, right) = pair.split_at_mut(step);
-            for (a, b) in left
-                .iter_mut()
-                .flatten()
-                .flatten()
-                .zip(right.iter_mut().flatten().flatten())
-            {
+            for (a, b) in left.iter_mut().zip(right) {
                 for p in 0..4 {
                     (a[p], b[p]) = (a[p] + b[p], a[p] - b[p]);
                 }
@@ -698,6 +711,8 @@ fn nearest(shape: &[Cell], pos: usize, w: usize) -> [usize; K] {
     let mut best = [pos; K];
     let mut costs = [f32::INFINITY; K];
     let mut worst = 1;
+    // Most candidates miss. Avoid indexing costs again until a patch qualifies.
+    let mut maximum = f32::INFINITY;
     let offsets = [0, 2, 2 * w, 2 * w + 2];
     let target = offsets.map(|off| shape[pos + off]);
     // Compute one contiguous scanline of costs before updating the
@@ -723,12 +738,14 @@ fn nearest(shape: &[Cell], pos: usize, w: usize) -> [usize; K] {
         }
         for (i, &cost) in scores.iter().enumerate() {
             let other = row + i;
-            if cost < costs[worst] && other != pos {
+            if cost < maximum && other != pos {
+                maximum = cost;
                 costs[worst] = cost;
                 best[worst] = other;
-                for k in 1..K {
-                    if costs[k] > costs[worst] {
+                for (k, &value) in costs.iter().enumerate().skip(1) {
+                    if value > maximum {
                         worst = k;
+                        maximum = value;
                     }
                 }
             }
@@ -798,6 +815,35 @@ fn group_filter(input: &[Cell], guide: &[Cell], w: usize, shrink: Shrinkage) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_keeps_the_anchor_and_breaks_ties_in_scan_order() {
+        let w = 20;
+        let pos = 8 * w + 7;
+        let flat = vec![[0.0; 4]; w * w];
+        assert_eq!(nearest(&flat, pos, w), [pos, 0, 1, 2, 3, 4, 5, 6]);
+
+        let ramp: Vec<_> = (0..w * w).map(|i| [i as f32; 4]).collect();
+        let mut best = nearest(&ramp, pos, w);
+        assert_eq!(best[0], pos);
+        best.sort_unstable();
+        assert_eq!(best, array::from_fn(|i| pos + i - 4));
+    }
+
+    #[test]
+    fn walsh_only_mixes_matching_cells_and_reverses_up_to_scale() {
+        let mut group = [[[[0.0; 4]; P]; P]; K];
+        group[3][2][1][0] = 1.0;
+        walsh(&mut group);
+        assert_eq!(
+            group.map(|patch| patch[2][1][0]),
+            [1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0]
+        );
+        walsh(&mut group);
+        let mut expected = [[[[0.0; 4]; P]; P]; K];
+        expected[3][2][1][0] = K as f32;
+        assert_eq!(group, expected);
+    }
 
     #[test]
     fn extra_noise_requires_both_tonal_ranges_and_a_color_difference() {

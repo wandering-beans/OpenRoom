@@ -1,11 +1,13 @@
 //! Training-free denoising for normalized Bayer and X-Trans mosaics.
 //! The low-noise filter shares spectral support across sensor phases.
-//! For noisy Bayer frames, compare similar patches in stabilized sensor space
+//! For noisy frames, compare similar patches in stabilized sensor space
 //! and refine the residual color after interpolation.
 mod black;
 mod collaborative;
 mod color;
+mod detail;
 mod noise;
+mod xtrans;
 
 use anyhow::{Result, ensure};
 use noise::Noise;
@@ -15,7 +17,7 @@ use std::{array, f64::consts::PI};
 const N: usize = 32; // samples per side, per CFA phase
 const SIDE: usize = 2 * N; // raw pixels, with 50% overlap
 const STRIPE: usize = 8 * N;
-type Block = [[f32; N]; N];
+type Block<const D: usize = N> = [[f32; D]; D];
 
 fn basis<const D: usize>() -> [[f32; D]; D] {
     array::from_fn(|k| {
@@ -214,22 +216,22 @@ fn reflect(x: isize, length: usize) -> usize {
     x.min(span - x) as usize
 }
 
-fn transform(matrix: &Block, pixels: &mut Block) {
-    let mut scratch = [[0.0; N]; N];
+fn transform<const D: usize>(matrix: &Block<D>, pixels: &mut Block<D>) {
+    let mut scratch = [[0.0; D]; D];
     axis(matrix, pixels, &mut scratch);
     axis(matrix, &scratch, pixels);
 }
 
-fn axis(matrix: &Block, src: &Block, dst: &mut Block) {
+fn axis<const D: usize>(matrix: &Block<D>, src: &Block<D>, dst: &mut Block<D>) {
     // Transpose on write to reuse the contiguous loop for both axes.
     for (k, kernel) in matrix.iter().enumerate() {
-        let mut row = [0.0; N];
+        let mut row = [0.0; D];
         for (weight, samples) in kernel.iter().zip(src) {
-            for i in 0..N {
+            for i in 0..D {
                 row[i] += weight * samples[i];
             }
         }
-        for i in 0..N {
+        for i in 0..D {
             dst[i][k] = row[i];
         }
     }
@@ -242,11 +244,26 @@ pub fn denoise_bayer(input: &[f32], width: usize, height: usize) -> Result<Vec<f
     Ok(denoise(input, width, height, 2)?.0)
 }
 
-/// Repetition of the input color filter array, independent of crop phase.
-#[derive(Clone, Copy)]
-pub enum Pattern {
-    Bayer = 2,
-    XTrans = 6,
+/// Accept only shifts of the physical X-Trans pattern.
+pub fn is_xtrans(cfa: &str) -> bool {
+    xtrans::origin(cfa).is_some()
+}
+
+/// Restore some measured brightness at reduced strength, without adding the
+/// same fraction of the original color noise. Both inputs are camera-linear.
+#[inline]
+pub fn blend(original: [u16; 3], filtered: [u16; 3], strength: u8) -> [u16; 3] {
+    let keep = f32::from(100u8.saturating_sub(strength)) / 100.0;
+    let color = keep.powi(4);
+    let light = |[r, g, b]: [f32; 3]| (r + 2.0 * g + b) * 0.25;
+    let raw = original.map(f32::from);
+    let clean = filtered.map(f32::from);
+    let level = light(clean);
+    let delta = light(raw) - level;
+    // Scale the denoised triplet together to preserve its hue. Regularize
+    // the ratio near black and bound the influence of isolated bright reads.
+    let gain = (keep - color) * delta / (level + 256.0).max(delta.abs());
+    array::from_fn(|i| (clean[i] + color * (raw[i] - clean[i]) + gain * clean[i]).round() as u16)
 }
 
 struct Refinement {
@@ -255,26 +272,46 @@ struct Refinement {
     clipped_black: f32,
 }
 
-/// Filter a mosaic and finish its colors in linear camera RGB. The
-/// callback must return three interleaved u16 samples per pixel, before white
-/// balance. Keeping demosaicing in the caller also preserves its CFA layout.
+/// The CFA is the row-major RGB pattern at the active crop's top left.
+/// The callback returns interleaved camera-linear RGB before white balance.
+/// The high-noise X-Trans path reconstructs RGB directly from its cells.
 pub fn denoise_rgb(
     input: &[f32],
     width: usize,
     height: usize,
-    pattern: Pattern,
+    cfa: &str,
     demosaic: impl FnOnce(Vec<f32>) -> Vec<u16>,
 ) -> Result<Vec<u16>> {
-    let (pixels, finish) = denoise(input, width, height, pattern as usize)?;
+    let bayer = matches!(cfa, "RGGB" | "GRBG" | "GBRG" | "BGGR");
+    let (pixels, finish) = if bayer {
+        denoise(input, width, height, 2)?
+    } else {
+        let origin =
+            xtrans::origin(cfa).ok_or_else(|| anyhow::anyhow!("Invalid sensor pattern"))?;
+        let noise = measure(input, width, height, 6)?;
+        // Three pyramid scales require at least 32 cell centers on each axis.
+        if width.min(height) >= 96 && collaborative::needed(input, &noise) {
+            let mut rgb = xtrans::reconstruct(input, width, height, origin, &noise);
+            detail::restore(&mut rgb, input, width, cfa, &noise, 1.0);
+            return Ok(rgb);
+        }
+        filter_mosaic(input, width, height, 6, noise)
+    };
     let mut rgb = demosaic(pixels);
     ensure!(
         input.len().checked_mul(3) == Some(rgb.len()),
         "Invalid demosaiced RGB dimensions"
     );
     if let Some(params) = finish {
-        color::finish(&mut rgb, width, height, &params);
-        if matches!(pattern, Pattern::Bayer) {
+        let soft = color::finish(&mut rgb, width, height, &params);
+        if bayer {
             color::suppress_aliases(&mut rgb, width);
+            // A defocused scene has little information about the position of
+            // a sharp edge. Do not force its gradients to become steeper.
+            let amount = (1.5 - 2.5 * soft).clamp(0.0, 1.0);
+            if amount > 0.0 {
+                detail::restore(&mut rgb, input, width, cfa, &params.noise, amount);
+            }
         }
     }
     Ok(rgb)
@@ -293,6 +330,11 @@ fn denoise(
     height: usize,
     period: usize,
 ) -> Result<(Vec<f32>, Option<Refinement>)> {
+    let noise = measure(input, width, height, period)?;
+    Ok(filter_mosaic(input, width, height, period, noise))
+}
+
+fn measure(input: &[f32], width: usize, height: usize, period: usize) -> Result<Noise> {
     ensure!(
         width >= period && height >= period && width.checked_mul(height) == Some(input.len()),
         "Invalid mosaic dimensions"
@@ -301,14 +343,23 @@ fn denoise(
         input.iter().all(|v| (-1.0..=1.0).contains(v)),
         "Invalid mosaic samples"
     );
-    let noise = Noise::estimate(input, width, height, period);
+    Ok(Noise::estimate(input, width, height, period))
+}
+
+fn filter_mosaic(
+    input: &[f32],
+    width: usize,
+    height: usize,
+    period: usize,
+    noise: Noise,
+) -> (Vec<f32>, Option<Refinement>) {
     if noise.variance(1.0) < 1e-12 {
-        return Ok((input.iter().map(|v| v.max(0.0)).collect(), None));
+        return (input.iter().map(|v| v.max(0.0)).collect(), None);
     }
     let high_noise = width.min(height) >= 64 && collaborative::needed(input, &noise);
     if period == 2 && high_noise {
         let (pixels, params) = collaborative::filter(input, width, height, &noise);
-        return Ok((pixels, Some(params)));
+        return (pixels, Some(params));
     }
     let filter = Filter::new(noise);
     let apply = |pixels: &[f32], columns: usize| {
@@ -322,7 +373,7 @@ fn denoise(
         output
     };
     if period == 2 {
-        return Ok((apply(input, width), None));
+        return (apply(input, width), None);
     }
     let mut output = vec![0.0; input.len()];
     for y in 0..3 {
@@ -342,7 +393,7 @@ fn denoise(
         imbalance: 0.0,
         clipped_black: 0.0,
     });
-    Ok((output, finish))
+    (output, finish)
 }
 
 #[cfg(test)]

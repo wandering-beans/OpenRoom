@@ -1036,6 +1036,31 @@ pub fn render(
     render_working(Cow::Borrowed(working), settings, cancelled, None, 0, None)
 }
 
+/// One-shot, full-size DNG comparison. Apply the recipe in the first native
+/// projection and free the sensor before allocating the display image.
+#[cfg(all(desktop_rtengine, feature = "rtengine"))]
+pub fn render_dng_comparison(
+    source: &Path,
+    saved: &Path,
+    settings: &Settings,
+) -> Result<RenderedImage> {
+    settings.validate()?;
+    let mut working = rtengine::prepare_export(source, settings, None)?;
+    if source != saved && settings.film_look.is_some() {
+        // The uncompressed working copy has different bytes, but the film
+        // pattern must match the file that will be reopened after saving.
+        working.info.grain_seed = film::source_seed(saved)?;
+    }
+    render_working(
+        Cow::Owned(working),
+        &rtengine::remaining(settings, true),
+        &|| false,
+        None,
+        0,
+        None,
+    )
+}
+
 fn render_working(
     working: Cow<'_, WorkingImage>, settings: &Settings, cancelled: &(dyn Fn() -> bool + Sync), tile: Option<PreviewTile>, _input_generation: u64,
     local_cache: Option<&mut Option<Rgba32FImage>>,

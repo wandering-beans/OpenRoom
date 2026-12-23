@@ -2,6 +2,7 @@
 """Exercise the mathematical denoiser and compare automatic AI against its CPU reference."""
 import argparse
 from importlib import import_module
+import json
 from pathlib import Path
 import random
 import struct
@@ -32,10 +33,20 @@ def analytic_trials(binary, root):
         original = worker.digest(raw)
         trial = root / pattern
         trial.mkdir()
-        (trial / 'settings.json').write_text('{"version":1}')
+        # Film grain is seeded from file contents. A disposable uncompressed
+        # DNG must give the same grain as the saved lossless DNG.
+        recipe = dict(version=1, noise_luma=0, noise_color=0)
+        if pattern == xtrans:
+            recipe.update(film_look='tri-x-400-v3', film_grain=100)
+        elif pattern == 'RGGB':
+            recipe.update(quarter_turns=1, flip_h=True, crop=[.12, .12, .7, .7],
+                          exposure=.5, contrast=20, angle=1.2, raw_temperature=4850, raw_tint=8)
+        settings = json.dumps(recipe)
+        (trial / 'settings.json').write_text(settings)
         metrics = worker.run(binary, '--ai-denoise-session', raw, trial, 'analytic', 100)
         assert metrics['provider'] == 'analytic' and metrics['tiles'] == 0, metrics
-        assert not (trial / 'inference.u16').exists()
+        expected = {'before.png', 'after.png', 'result.dng', 'settings.json', 'analytic.u16'}
+        assert {f.name for f in trial.iterdir()} == expected
         rgb = (trial / 'analytic.u16').read_bytes()
         assert len(rgb) == 6 * len(samples)
         for channel, level in enumerate(levels):
@@ -45,18 +56,32 @@ def analytic_trials(binary, root):
         assert worker.digest(trial / 'after.png') != worker.digest(trial / 'before.png')
         worker.run(binary, '--develop-base', trial / 'result.dng', root / f'{pattern}.tif', 0)
         if pattern in ('RGGB', xtrans):
-            # The interactive strength control must reproduce a fresh render.
+            # A reused session, a new session and reopening the compressed
+            # output directly must all show and save the same pixels.
             results = []
-            for provider in ('cached', 'analytic'):
-                repeat = trial / provider
+            for mode in ('cached', 'fresh', 'direct'):
+                repeat = trial / mode
                 repeat.mkdir()
-                (repeat / 'settings.json').write_text('{"version":1}')
-                if provider == 'cached':
+                (repeat / 'settings.json').write_text(settings)
+                if mode == 'cached':
                     (repeat / 'analytic.u16').write_bytes(rgb)
-                metrics = worker.run(binary, '--ai-denoise-session', raw, repeat, 'analytic', 50)
-                assert metrics['provider'] == provider, metrics
-                results.append(worker.digest(repeat / 'after.png'))
-            assert results[0] == results[1] != worker.digest(trial / 'after.png')
+                    (repeat / 'before.png').write_bytes((trial / 'before.png').read_bytes())
+                command = '--ai-denoise' if mode == 'direct' else '--ai-denoise-session'
+                metrics = worker.run(binary, command, raw, repeat, 'analytic', 50)
+                assert metrics['provider'] == ('cached' if mode == 'cached' else 'analytic'), metrics
+                files = expected - {'analytic.u16'} if mode == 'direct' else expected
+                assert {f.name for f in repeat.iterdir()} == files
+                assert worker.digest(repeat / 'before.png') == worker.digest(trial / 'before.png')
+                results.append((worker.digest(repeat / 'after.png'), worker.digest(repeat / 'result.dng')))
+            assert len(set(results)) == 1 and results[0][0] != worker.digest(trial / 'after.png')
+            # Back at zero, a reused original must match the saved, unfiltered
+            # result even when the film emulation adds visible grain.
+            cached = trial / 'cached'
+            for name in ('after.png', 'result.dng'):
+                (cached / name).unlink()
+            worker.run(binary, '--ai-denoise-session', raw, cached, 'analytic', 0)
+            assert worker.digest(cached / 'after.png') == worker.digest(trial / 'before.png')
+            assert {f.name for f in cached.iterdir()} == expected
         assert worker.digest(raw) == original
     print('Mathematical model: all four Bayer patterns and X-Trans passed.', flush=True)
 

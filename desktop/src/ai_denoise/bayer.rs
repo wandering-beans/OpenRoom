@@ -5,6 +5,7 @@ use ort::{
     session::{Session, builder::GraphOptimizationLevel},
     value::TensorRef,
 };
+use rayon::prelude::*;
 use rawler::{
     RawImage, RawImageData,
     cfa::{CFA, PlaneColor},
@@ -236,11 +237,7 @@ fn row_offset(raw: &RawImage, area: Rect) -> f32 {
 // The demosaicer assumes the X-Trans neighborhood geometry. A 6×6
 // repeat alone is insufficient. Active-area offsets can shift the pattern.
 fn is_xtrans(cfa: &CFA) -> bool {
-    if (cfa.width, cfa.height) != (6, 6) {
-        return false;
-    }
-    let pattern = CFA::new("RBGBRGGGRGGBGGBGGRBRGRBGGGBGGRGGRGGB");
-    (0..6).any(|y| (0..6).any(|x| pattern.shift(x, y).name == cfa.name))
+    (cfa.width, cfa.height) == (6, 6) && openroom_noise_reduction::is_xtrans(&cfa.name)
 }
 
 impl Mosaic {
@@ -318,7 +315,8 @@ impl Mosaic {
         colors: &PlaneColor,
         pixels: &mut [u16],
         strength: u8,
-        mut reference: Option<&mut Vec<u16>>,
+        analytic: bool,
+        reference: Option<&mut Vec<u16>>,
     ) {
         let width = self.width.max(7);
         let height = self.height.max(7);
@@ -342,21 +340,33 @@ impl Mosaic {
             XTransMarkesteijnDemosaic::new_pass_1().demosaic(&input, cfa, colors, roi)
         };
         drop(input);
-        let amount = u32::from(strength);
-        for (row, originals) in pixels
-            .chunks_exact_mut(self.width * 3)
-            .zip(baseline.pixel_rows())
-        {
-            for (pixel, original) in row.as_chunks_mut::<3>().0.iter_mut().zip(originals) {
-                for (channel, value) in pixel.iter_mut().zip(original) {
-                    let base = (value.clamp(0., 1.) * 65535.).round() as u32;
-                    if let Some(reference) = reference.as_deref_mut() {
-                        reference.push(base as u16);
-                    }
-                    *channel =
-                        ((base * (100 - amount) + u32::from(*channel) * amount + 50) / 100) as u16;
+        let stride = self.width * 3;
+        let rows = pixels.par_chunks_exact_mut(stride).zip(baseline.pixels().par_chunks_exact(width));
+        let mix = |(row, originals): (&mut [u16], &[[f32; 3]]), mut reference: Option<&mut [u16]>| {
+            for (i, (pixel, original)) in row.as_chunks_mut::<3>().0.iter_mut().zip(originals).enumerate() {
+                let base = original.map(|v| (v.clamp(0., 1.) * 65535.).round() as u16);
+                if let Some(before) = reference.as_deref_mut() {
+                    before[3 * i..3 * i + 3].copy_from_slice(&base);
+                }
+                if strength == 0 {
+                    *pixel = base;
+                } else if strength < 100 {
+                    *pixel = if analytic {
+                        openroom_noise_reduction::blend(base, *pixel, strength)
+                    } else {
+                        let amount = u32::from(strength);
+                        std::array::from_fn(|j| {
+                            ((u32::from(base[j]) * (100 - amount) + u32::from(pixel[j]) * amount + 50) / 100) as u16
+                        })
+                    };
                 }
             }
+        };
+        if let Some(before) = reference {
+            before.resize(self.width * self.height * 3, 0);
+            rows.zip(before.par_chunks_exact_mut(stride)).for_each(|(row, dst)| mix(row, Some(dst)));
+        } else {
+            rows.for_each(|row| mix(row, None));
         }
     }
 
@@ -441,14 +451,9 @@ impl Mosaic {
     }
 
     fn analytic(&self, cfa: &CFA, colors: &PlaneColor, offset: f32) -> Result<Vec<u16>> {
-        use openroom_noise_reduction::{Pattern, denoise_rgb};
-        let pattern = if self.red.is_some() {
-            Pattern::Bayer
-        } else {
-            Pattern::XTrans
-        };
+        use openroom_noise_reduction::denoise_rgb;
         let mut stage = timing::start("denoise-analytic");
-        denoise_rgb(&self.pixels, self.width, self.height, pattern, |mut pixels| {
+        denoise_rgb(&self.pixels, self.width, self.height, &cfa.name, |mut pixels| {
             // Correct only the estimate, never the original used for comparison.
             if offset != 0.0 {
                 for (y, row) in pixels.chunks_exact_mut(self.width).enumerate() {
@@ -463,7 +468,7 @@ impl Mosaic {
             let filtered = Self { pixels, ..*self };
             // Use the same interpolation and rounding as the untreated reference.
             let mut rgb = vec![0; self.width * self.height * 3];
-            filtered.blend_with_original(cfa, colors, &mut rgb, 0, None);
+            filtered.blend_with_original(cfa, colors, &mut rgb, 0, true, None);
             drop(interpolation);
             stage = timing::start("denoise-color");
             rgb
@@ -492,8 +497,8 @@ pub(super) fn denoise(
     crop: bool,
     strength: u8,
     cache: Option<&Path>,
-    reference_dng: Option<&Path>,
-) -> Result<(usize, String)> {
+    reference_dng: Option<(&Path, &openroom_develop::Settings)>,
+) -> Result<(usize, String, Option<tempfile::TempPath>)> {
     ensure!(strength <= 100, "Invalid denoise strength");
     let decode = timing::start("denoise-decode");
     ensure!(
@@ -594,7 +599,7 @@ pub(super) fn denoise(
         }
         // Mix in camera-linear space before white balance, tone curves and display conversion.
         mosaic.blend_with_original(
-            &cfa, &config.colors, &mut pixels, strength, reference_pixels.as_mut(),
+            &cfa, &config.colors, &mut pixels, strength, analytic, reference_pixels.as_mut(),
         );
     } else {
         drop(mosaic);
@@ -631,25 +636,39 @@ pub(super) fn denoise(
             .or_else(|| decoder.full_image(&input, &params).ok().flatten())
             .map(|image| image.thumbnail(1024, 1024))
     };
-    if let Some((path, original)) = reference_dng.zip(reference_pixels) {
+    if let Some(((path, settings), original)) = reference_dng.zip(reference_pixels) {
         raw.data = RawImageData::Integer(original);
-        // Only the disposable comparison frame can skip lossless JPEG coding.
-        let compression = if analytic { DngCompression::Uncompressed } else { DngCompression::Lossless };
-        write_linear_dng(path, &raw, &metadata, reference.as_ref(), compression)?;
+        // Film grain depends on the file bytes. Use the same encoding as a
+        // zero-strength save so the cached original has the same grain.
+        let grain = settings.film_look.is_some() && settings.film_grain > 0.;
+        let compression = if analytic && !grain { DngCompression::Uncompressed } else { DngCompression::Lossless };
+        write_linear_dng(File::create_new(path)?, &raw, &metadata, reference.as_ref(), compression)?;
     }
     raw.data = RawImageData::Integer(pixels);
-    write_linear_dng(destination, &raw, &metadata, reference.as_ref(), DngCompression::Lossless)?;
-    Ok((tiles, provider))
+    write_linear_dng(File::create_new(destination)?, &raw, &metadata, reference.as_ref(), DngCompression::Lossless)?;
+    // A session immediately reopens the image for both camera matching and
+    // full-size rendering. Keep the saved DNG compressed, and use a disposable
+    // linear copy for those reads. Missing scratch space must not block a save.
+    let preview = if analytic && !crop && strength > 0 && cache.is_some() {
+        destination.parent().and_then(|dir| {
+            let (file, path) = tempfile::Builder::new().suffix(".dng").tempfile_in(dir).ok()?.into_parts();
+            write_linear_dng(file, &raw, &metadata, reference.as_ref(), DngCompression::Uncompressed).ok()?;
+            Some(path)
+        })
+    } else {
+        None
+    };
+    Ok((tiles, provider, preview))
 }
 
 fn write_linear_dng(
-    destination: &Path,
+    file: File,
     raw: &RawImage,
     metadata: &RawMetadata,
     reference: Option<&image::DynamicImage>,
     compression: DngCompression,
 ) -> Result<()> {
-    let mut writer = BufWriter::new(File::create_new(destination)?);
+    let mut writer = BufWriter::new(file);
     let mut dng = DngWriter::new(&mut writer, DNG_VERSION_V1_4)?;
     dng.load_base_tags(raw)?;
     dng.load_metadata(metadata)?;
@@ -753,7 +772,7 @@ mod tests {
                     let mut output = vec![65535; width * height * 3];
                     let mut reference = Vec::new();
                     mosaic.blend_with_original(
-                        &cfa, &PlaneColor::default(), &mut output, amount, Some(&mut reference),
+                        &cfa, &PlaneColor::default(), &mut output, amount, false, Some(&mut reference),
                     );
                     assert_eq!(reference.len(), output.len());
                     for (sample, value) in reference.iter().zip(values.into_iter().cycle()) {

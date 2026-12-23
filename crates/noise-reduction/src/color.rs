@@ -79,7 +79,7 @@ fn horizontal<const D: usize>(src: &[[f32; D]], row: &mut [[f64; D]], r: usize) 
     }
 }
 
-fn blur<const D: usize>(data: &mut [[f32; D]], w: usize, r: usize) {
+pub(super) fn blur<const D: usize>(data: &mut [[f32; D]], w: usize, r: usize) {
     let h = data.len() / w;
     let span = 2 * r + 1;
     let norm = 1.0 / (span * span) as f64;
@@ -384,7 +384,7 @@ fn apply(
     }
 }
 
-pub(super) fn finish(rgb: &mut [u16], width: usize, height: usize, params: &Refinement) {
+pub(super) fn finish(rgb: &mut [u16], width: usize, height: usize, params: &Refinement) -> f32 {
     let base = half_resolution(rgb, width, height, &params.noise);
     let (w, h) = (width.div_ceil(2), height.div_ceil(2));
     let soft = smoothness(&base, w, &params.noise);
@@ -426,6 +426,7 @@ pub(super) fn finish(rgb: &mut [u16], width: usize, height: usize, params: &Refi
                 }
             }
         });
+    soft
 }
 
 // A demosaiced two-pixel ripple is concentrated at the Nyquist frequency.
@@ -443,16 +444,13 @@ pub(super) fn suppress_aliases(rgb: &mut [u16], width: usize) {
             let b = p(3);
             let c = p(4);
             let filtered = (44 * b + 15 * (a + c) - 6 * (p(1) + p(5)) + p(0) + p(6) + 32) >> 6;
-            *out = if a.max(b).max(c) == 65535 {
-                b as u16
-            } else {
-                // A large isolated contrast can be a star or specular light.
-                let limit = 256 + (b >> 3);
-                filtered.clamp(
-                    a.min(b).min(c).max(b - limit),
-                    a.max(b).max(c).min(b + limit),
-                ) as u16
-            };
+            // Both intervals contain b. Use min/max before the saturation
+            // check so the compiler can vectorize even across clipped lights.
+            let peak = a.max(b).max(c);
+            let floor = a.min(b).min(c);
+            let limit = 256 + (b >> 3);
+            let result = filtered.max(floor.max(b - limit)).min(peak.min(b + limit)) as u16;
+            *out = if peak == 65535 { b as u16 } else { result };
         }
     };
     rgb.par_chunks_mut(stride).for_each_init(

@@ -2,6 +2,34 @@ use super::*;
 use std::f32::consts::PI;
 
 #[test]
+fn strength_separates_grain_from_color_and_respects_endpoints() {
+    let neutral = [12000; 3];
+    // A chroma excursion with unchanged camera luminance.
+    let color = [20192, 7904, 12000];
+    assert_eq!(blend(color, neutral, 75), [12032, 11984, 12000]);
+    let [r, g, b] = blend([16000; 3], neutral, 75);
+    assert_eq!([r, g, b], [r; 3]);
+    assert!((12950..=13000).contains(&r));
+
+    for (a, b) in [
+        (color, neutral),
+        ([0; 3], [65535; 3]),
+        ([65535; 3], [0; 3]),
+        ([65535, 0, 0], [0, 2, 1]),
+        ([3456, 0, 65535], [3456, 0, 65535]),
+    ] {
+        assert_eq!(blend(a, b, 0), a);
+        assert_eq!(blend(a, b, 100), b);
+        assert_eq!(blend(a, a, 57), a);
+    }
+    assert!(blend([65535, 0, 0], [0, 2, 1], 90)[1] <= 3);
+    for (a, b) in [(0, 1), (300, 0), (65535, 4), (22000, 14000), (100, 65535)] {
+        let values = (0..=100).map(|s| blend([a; 3], [b; 3], s)[0]);
+        assert!(values.is_sorted_by(|x, y| if a < b { x <= y } else { x >= y }));
+    }
+}
+
+#[test]
 fn bad_or_uninformative_inputs() {
     for dims in [(0, 2), (2, 1), (2, 3), (usize::MAX, 2)] {
         assert!(denoise_bayer(&[0.5; 4], dims.0, dims.1).is_err());
@@ -395,8 +423,177 @@ fn near_white_clipping_is_denoised_without_dimming_isolated_highlights() {
 }
 
 #[test]
+fn xtrans_cell_centers_keep_their_colors_at_all_crop_offsets() {
+    let (w, h) = (97, 101);
+    let noise = Noise {
+        shot: 0.005,
+        read: 0.0001,
+    };
+    for top in 0..6 {
+        for left in 0..6 {
+            let pattern: String = (0..36)
+                .map(|i| {
+                    let index = ((top + i / 6) % 6) * 6 + (left + i % 6) % 6;
+                    xtrans::PATTERN.as_bytes()[index] as char
+                })
+                .collect();
+            let input: Vec<_> = (0..w * h)
+                .map(|i| match pattern.as_bytes()[i / w % 6 * 6 + i % w % 6] {
+                    b'R' => 0.12,
+                    b'G' => 0.27,
+                    _ => 0.05,
+                })
+                .collect();
+            let origin = xtrans::origin(&pattern).unwrap();
+            let mut rgb = xtrans::reconstruct(&input, w, h, origin, &noise);
+            detail::restore(&mut rgb, &input, w, &pattern, &noise, 1.0);
+            assert_eq!(rgb.len(), w * h * 3);
+            for (v, target) in rgb.iter().zip([0.12, 0.27, 0.05].into_iter().cycle()) {
+                assert!((f32::from(*v) / 65535.0 - target).abs() < 0.001);
+            }
+        }
+    }
+    assert!(!is_xtrans("GRGGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG"));
+    assert!(denoise_rgb(&[0.0; 64], 8, 8, "GGGG", |_| unreachable!()).is_err());
+}
+
+#[test]
+fn high_noise_xtrans_uses_measured_pairs_and_rejects_color_speckles() {
+    let (w, h) = (323, 257);
+    let mut seed = 743;
+    let input: Vec<_> = (0..w * h)
+        .map(|i| {
+            let signal = if i % w < w / 2 { 0.035_f32 } else { 0.24 };
+            signal + noise(&mut seed) * (0.006 * signal + 0.00009).sqrt()
+        })
+        .collect();
+    let output = denoise_rgb(&input, w, h, xtrans::PATTERN, |_| unreachable!()).unwrap();
+    for x in [45, w - 45] {
+        let target = if x < w / 2 { 0.035 } else { 0.24 };
+        let mut mse = 0.0;
+        for y in 0..h {
+            let start = 3 * (y * w + x);
+            for &v in &output[start..start + 3] {
+                mse += (f32::from(v) / 65535.0 - target).powi(2);
+            }
+        }
+        assert!((mse / (3 * h) as f32).sqrt() < 0.006);
+    }
+}
+
+#[test]
+fn xtrans_detail_follows_the_measured_edge_across_stripes() {
+    let (w, h) = (131, 193);
+    let noise = Noise {
+        shot: 0.004,
+        read: 0.00005,
+    };
+    let raw: Vec<_> = (0..w * h)
+        .map(|i| if i % w < 65 { 0.06 } else { 0.38 })
+        .collect();
+    let mut rgb: Vec<_> = (0..3 * w * h)
+        .map(|i| match i / 3 % w {
+            0..=62 => 3932,
+            63 => 6554,
+            64 => 11796,
+            65 => 17039,
+            66 => 22282,
+            _ => 24903,
+        })
+        .collect();
+    let error = |row: &[u16]| {
+        row.as_chunks::<3>()
+            .0
+            .iter()
+            .zip(&raw)
+            .map(|(p, v)| (p[0] as f32 / 65535.0 - v).abs())
+            .sum::<f32>()
+    };
+    let baseline = error(&rgb[..3 * w]);
+    detail::restore(&mut rgb, &raw, w, xtrans::PATTERN, &noise, 1.0);
+    for row in rgb.chunks_exact(3 * w) {
+        assert!(error(row) < 0.8 * baseline);
+        assert!(row.iter().all(|v| (3932..=24903).contains(v)));
+        assert_eq!(row, &rgb[..3 * w]);
+        assert!(
+            row.as_chunks::<3>()
+                .0
+                .iter()
+                .all(|p| p[0] == p[1] && p[1] == p[2])
+        );
+    }
+}
+
+#[test]
+fn bayer_detail_keeps_the_color_of_a_slanted_edge_in_every_phase() {
+    // An odd-sized frame leaves a single line in the final stripe. The
+    // edge crosses both overlap boundaries and stays inside the frame.
+    let (w, h) = (173, 193);
+    let noise = Noise {
+        shot: 0.004,
+        read: 0.00005,
+    };
+    let distance = |i: usize| (i % w) as f32 - 29.0 - 0.58 * (i / w) as f32;
+    let truth = |i| if distance(i) < 0.0 { 1800u16 } else { 9600 };
+    let guide: Vec<u16> = (0..w * h)
+        .flat_map(|i| {
+            let a = 1800 + (7800.0 * (0.5 + distance(i) * 0.25).clamp(0.0, 1.0)) as u16;
+            [a, 2 * a, 3 * a]
+        })
+        .collect();
+    let error = |rgb: &[u16]| {
+        rgb.as_chunks::<3>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, p)| u64::from(p[0].abs_diff(truth(i))))
+            .sum::<u64>()
+    };
+    for cfa in ["RGGB", "GRBG", "GBRG", "BGGR"] {
+        let raw: Vec<_> = (0..w * h)
+            .map(|i| {
+                let weight = match cfa.as_bytes()[(i / w % 2) * 2 + (i % w % 2)] {
+                    b'R' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                };
+                f32::from(weight * truth(i)) / 65535.0
+            })
+            .collect();
+        let mut rgb = guide.clone();
+        detail::restore(&mut rgb, &raw, w, cfa, &noise, 1.0);
+        assert!(error(&rgb) < error(&guide), "{cfa}");
+        for &[r, g, b] in rgb.as_chunks::<3>().0 {
+            assert!((1800..=9600).contains(&r));
+            assert!(g.abs_diff(2 * r) <= 1 && b.abs_diff(3 * r) <= 2);
+        }
+    }
+}
+
+#[test]
+fn xtrans_detail_preserves_an_isolated_clipped_sample_at_the_actual_site() {
+    let (w, h) = (97, 101);
+    let noise = Noise {
+        shot: 0.004,
+        read: 0.00005,
+    };
+    let mut raw = vec![0.07; w * h];
+    let mut rgb = vec![4587; 3 * w * h];
+    for i in [0, 1, 2, w * h - 1] {
+        raw[i] = 1.0;
+    }
+    detail::restore(&mut rgb, &raw, w, xtrans::PATTERN, &noise, 1.0);
+    for (i, p) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        let site = xtrans::PATTERN.as_bytes()[i / w % 6 * 6 + i % w % 6];
+        for (&v, c) in p.iter().zip(b"RGB") {
+            assert_eq!(v == u16::MAX, raw[i] == 1.0 && site == *c);
+        }
+    }
+}
+
+#[test]
 fn rgb_callback_checks_shape_and_skips_unneeded_correction() {
-    for pattern in [Pattern::Bayer, Pattern::XTrans] {
+    for pattern in ["RGGB", xtrans::PATTERN] {
         let src = vec![0.11; 95 * 71];
         assert!(denoise_rgb(&src, 95, 71, pattern, |_| vec![0; src.len()]).is_err());
         let rgb: Vec<_> = (0..3 * src.len()).map(|i| (i % 65536) as u16).collect();
@@ -436,6 +633,17 @@ fn alias_suppression_preserves_slopes_and_removes_two_pixel_ripples() {
     let star = rgb.clone();
     color::suppress_aliases(&mut rgb, w);
     assert_eq!(rgb, star);
+
+    // Keep near-clipped, dark and clipped peaks in adjacent channels.
+    // Constant rows isolate the horizontal pass, including its SIMD tail.
+    for row in rgb.chunks_exact_mut(w * 3) {
+        row.fill(0);
+        row[(w - 4) * 3..][..3].copy_from_slice(&[65534, 4096, 65535]);
+    }
+    color::suppress_aliases(&mut rgb, w);
+    for row in rgb.chunks_exact(w * 3) {
+        assert_eq!(row[(w - 4) * 3..][..3], [57087, 3328, 65535]);
+    }
 }
 
 #[test]
