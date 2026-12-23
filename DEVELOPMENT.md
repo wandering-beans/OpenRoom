@@ -149,25 +149,30 @@ node scripts/test-desktop-ui.cjs
 
 依存ライブラリの出典と配布時の注意は[THIRD_PARTY.md](THIRD_PARTY.md)を参照してください。
 
-## AIノイズ除去
+## ノイズ除去
 
-現像画面の「ディテール」から「AIノイズ除去」を開き、「ノイズ除去の強さ」を決めて「実行」を押します。0%ではデモザイクのみ、100%（初期値）では従来どおりのAI処理になります。中間の値では、デモザイクした原画像とAI処理後の画像を、現像前のリニアRGBで混ぜます。強さを変更したら再度「実行」を押すと、その結果を比較・保存できます。「処理前」には現在の現像設定が反映されます。比較画像の同じ位置を等倍で切り替えられます。「採用して保存」を押すと、元のRAWと同じフォルダーに16ビットのリニアDNGができます。元の写真と編集履歴は保持されます。新しい写真には現在の現像設定を引き継ぎ、輝度・カラーノイズ低減を0にします。
+現像画面の「ディテール」で「ノイズ除去…」を開き、処理方式と強さを選んで「実行」を押します。「AI」（初期設定）はBayer配列のRAWに対応します。「数理モデル（試験版）」はBayerとX-TransのRAWに対応し、写真ごとにノイズの量を推定してCPUで処理します。どちらも端末内で動作します。
 
-開発ビルドでは最初に `python3 scripts/prepare-ai-denoise.py` を実行してください。パッケージ作成時にはこのスクリプトが自動で動きます。撮影データの読み込みから推論、プレビューの生成まで、すべて端末内で行います。
+強さを0%にするとデモザイクだけを行います。100%（初期値）では選んだ方式の結果をそのまま使い、中間では元画像と処理後の画像を現像前のリニアRGBで混ぜます。方式や強さを変えたら、もう一度「実行」を押します。「ノイズ除去前」には現在の現像設定が反映されます。処理前後で同じ場所を等倍で比較できます。
+
+「採用して保存」を押すと、元のRAWと同じフォルダーに16ビットのリニアDNGを保存します。ファイル名の末尾はAIが `-AI-Denoise.dng`、数理モデルが `-Analytic-Denoise.dng` です。元の写真と編集履歴は保持します。新しい写真には現在の現像設定を引き継ぎ、輝度・カラーノイズ低減を0にします。
+
+開発ビルドでAIを使うときは、先に `python3 scripts/prepare-ai-denoise.py` を実行してください。パッケージ作成時にはこのスクリプトが自動で動きます。数理モデルの実行に学習済みの重みやONNX Runtimeは不要です。[数理モデルの設計と検証手順](docs/noise-reduction-plan.md)を参照してください。
 
 Apple Silicon版は起動後に、`~/Library/Caches/local.openroom.desktop/coreml/` をバックグラウンドで整理します。ローカルの保存先からモデルがなくなった場合は、そのモデルのキャッシュを削除します。同じ場所でモデルを更新した場合は、新しいモデルのキャッシュを確認できてから旧版を削除します。AI処理で使用中のキャッシュ、`/Volumes/` 以下のモデルのキャッシュ、macOSが管理する推論用キャッシュは残します。
 
 RawNIND UtNet2のBayer版は、RGGB順にまとめた512×512画素の4チャンネル入力から、1024×1024画素のカメラRGBを生成します。各辺で128画素を重ね代として取り、中央の768×768画素を使います。外周はセンサーの配色を保つように折り返し、露出の倍率は画像全体で一度だけ求めます。対応する入力は1億2,000万画素までの2×2 Bayer RAWです。Core MLではML ProgramにCPUとGPUの使用を許可し、GPUの低精度積算を無効にしています。Apple SiliconではCore ML、Windows x64ではDirectML（DirectX 12）、Ubuntu x86_64ではWebGPU（Vulkan）を優先します。対応するGPUがない場合はCPUを使います。セッションの作成や推論に失敗した場合、または出力に無効な画素値が含まれる場合は、CPUで画像全体を自動的に再処理します。モデルの配布元も、低精度演算でのオーバーフローについて説明しています。[モデル仕様](https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind)
 
-切り出しで動作を確かめるには、空の作業フォルダーを用意し、次のコマンドを実行します。`--crop` は中央の最大766×766画素を1タイルで処理します。原寸で実行するときは作業フォルダーに現像レシピ `settings.json`（例 `{"version":1,"noise_luma":25,"noise_color":25}`）を置き、`--crop` を外します。実行ごとに空の作業フォルダーを使ってください。
+切り出しで動作を確かめるには、空の作業フォルダーを用意し、次のコマンドを実行します。`--crop` は中央の最大766×766画素を処理します。原寸で実行するときは作業フォルダーに現像レシピ `settings.json`（例 `{"version":1,"noise_luma":25,"noise_color":25}`）を置き、`--crop` を外します。実行ごとに空の作業フォルダーを使ってください。
 
 ```sh
-mkdir trial-auto trial-cpu
+mkdir trial-auto trial-cpu trial-analytic
+target/release/openroom-desktop --ai-denoise sample.nef trial-analytic analytic --crop
 target/release/openroom-desktop --ai-denoise sample.nef trial-auto auto --crop
 target/release/openroom-desktop --ai-denoise sample.nef trial-cpu cpu --crop
 ```
 
-ワーカーが返すJSONの `provider` で実際に使った処理系を確認できます。GPU搭載機では `python3 scripts/test-ai-denoise-worker.py <実行ファイル> --require-gpu` で、自動選択の結果とCPU出力との差を検証できます。
+ワーカーが返すJSONの `provider` で実際に使った処理系を確認できます。数理モデルだけをテストするには `python3 scripts/test-ai-denoise-worker.py <実行ファイル> --analytic-only` を使います。GPU搭載機では `python3 scripts/test-ai-denoise-worker.py <実行ファイル> --require-gpu` で、自動選択の結果とCPU出力との差を検証できます。
 
 ### M1 Mac miniでの試作結果
 
@@ -242,7 +247,7 @@ Tauriの更新用署名と、WindowsのAuthenticode署名、macOSのDeveloper ID
 | 取り込み・索引 | `add_root`、`import_photos`、`relink_folder`、`start_scan`、`start_metadata_index`、`index_photo_colors` |
 | 整理 | `update_photo_attributes`、`update_annotations` |
 | 現像・同期 | `get_develop_settings`、`preview_photo`、`update_develop_settings`、`measure_photo`、`develop_action`、`sync_develop_settings` |
-| AIノイズ除去 | `start_denoise`、`denoise_comparison`、`finish_denoise` |
+| ノイズ除去 | `start_denoise`、`denoise_comparison`、`finish_denoise` |
 | プリセット・スナップショット | `list_presets`、`save_preset`、`apply_preset`、`preset_file`、`save_snapshot`、`list_snapshots`、`restore_snapshot`、`rename_recipe`、`delete_recipe` |
 | 履歴 | `list_develop_history`、`restore_develop_history`、`rename_history` |
 | カタログ・設定 | `backup_catalog`、`request_photo_removal`、`request_catalog_switch`、`request_update`、`preferences_action` |
@@ -256,10 +261,10 @@ Tauriの更新用署名と、WindowsのAuthenticode署名、macOSのDeveloper ID
 
 変更と画面操作は直列に処理し、実行前に現像の自動保存を完了させます。未保存のタグ・メモ、保存失敗、モーダル表示中は内容を保持してエラーを返します。画面操作の開始期限は通常30秒です。削除、カタログ切り替え、更新、環境設定の依頼では、確認やファイル選択を含めて120秒です。クライアントが依頼を取り消すか、期限内に承認されなければ実行しません。変更の保存後に画面更新だけが失敗した場合は、結果に`ui_updated: false`と`ui_error`を返します。応答を失った場合は保存済み状態を確認し、同じ変更を無条件に再送しないでください。
 
-走査・メタデータ索引・一括書き出し・AIノイズ除去はジョブIDを返します。`get_job`で完了まで確認し、結果の写真ごとのエラーも確認してください。索引作成は`query`のルート・フォルダ範囲が対象で、他の絞り込み条件は使いません。書き出しは開始時に対象と現像設定を固定し、指定した既存の絶対パスのディレクトリへ`<元の名前>-<ID>-edited.<拡張子>`で保存します。既定の出力名がすでにある場合は、その写真の失敗を返します。命名規則を指定した場合とRAWコピーでは、同名ファイルがあれば連番を付けます。中止までに保存した編集や出力は残ります。ジョブの記録は起動中に最大100件保持します。
+走査・メタデータ索引・一括書き出し・ノイズ除去はジョブIDを返します。`get_job`で完了まで確認し、結果の写真ごとのエラーも確認してください。索引作成は`query`のルート・フォルダ範囲が対象で、他の絞り込み条件は使いません。書き出しは開始時に対象と現像設定を固定し、指定した既存の絶対パスのディレクトリへ`<元の名前>-<ID>-edited.<拡張子>`で保存します。既定の出力名がすでにある場合は、その写真の失敗を返します。命名規則を指定した場合とRAWコピーでは、同名ファイルがあれば連番を付けます。中止までに保存した編集や出力は残ります。ジョブの記録は起動中に最大100件保持します。
 
 `measure_photo` はグレーポイント、フィルム下地、自動水平補正、修復ブラシの参照元を測定し、写真ID、版番号、補正値の `patch` を返します。採用する場合は、返った版番号と補正値を `update_develop_settings` に渡します。座標は左上が `[0,0]`、右下が `[1,1]` です。グレーポイントは現在の切り抜きを含む画像、フィルム下地は切り抜く前のスキャン画像で指定します。
 
-AIノイズ除去は対応環境のBayer RAWが対象です。`start_denoise` のジョブが完了すると、結果に試行を識別する `token` が入ります。同じ `token` で `denoise_comparison` に `before` と `after` を指定すると、比較用のPNGを取得できます。`finish_denoise` の `accept` は別のDNGを作成してカタログに登録し、`discard` は試行を破棄します。
+`start_denoise` の `method` に `"analytic"` を指定すると、BayerまたはX-TransのRAWに数理モデルを使います。`"ai"` を指定するか省略すると、Bayer用のAIを使います。`start_denoise` のジョブが完了すると、結果に試行を識別する `token` が入ります。同じ `token` で `denoise_comparison` に `before` と `after` を指定すると、比較用のPNGを取得できます。`finish_denoise` の `accept` は別のDNGを作成してカタログに登録し、`discard` は試行を破棄します。
 
 カタログ切り替えと更新の応答は、OpenRoomで承認した依頼の受付を示します。再起動後は再接続してカタログやバージョンを確認してください。接続の停止、ポート変更、トークン再発行、自動更新の有効化もOpenRoomで確認します。
