@@ -58,6 +58,10 @@ def main():
         shutil.copytree(root / 'licenses', notices / 'third-party')
         for name in ['LICENSE', 'COPYRIGHT.md', 'THIRD_PARTY.md', 'DISCLAIMER.md', 'TERMS.md']:
             shutil.copy2(root / name, notices / name)
+        rawler = root / 'native/rawler'
+        shutil.copy2(rawler / 'LICENSE', notices / 'Rawler-LGPL-2.1.txt')
+        for source in [rawler / 'OPENROOM_PATCH.txt', *rawler.glob('*.patch')]:
+            shutil.copy2(source, notices / source.name)
         for name in ['source.json', 'float-preview.patch', 'metadata-time.patch', 'lens-candidates.patch',
                      'preview-region.patch', 'lens-map.patch', 'lens-batch.patch', 'denoise-region.patch',
                      'decoded-thumbnail.patch', 'mosaic-prepare.patch', 'amaze-tiles.patch',

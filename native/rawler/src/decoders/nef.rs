@@ -202,8 +202,40 @@ impl<'a> Decoder for NefDecoder<'a> {
     };
     debug!("TIFF compression flag: {}, NEF compression mode: {:?}", compression, nef_compression);
 
-    if matches!(nef_compression, Some(NefCompression::HighEfficency)) || matches!(nef_compression, Some(NefCompression::HighEfficencyStar)) {
+    let coeffs = normalize_wb(self.get_wb()?);
+    debug!("WB coeff: {:?}", coeffs);
+
+    if self.tiff.little_endian() != (self.makernote.endian == Endian::Little) {
+      return Err(RawlerError::DecoderFailed("NEF: TIFF and makernote endianness mismatch".to_string()));
+    }
+
+    if matches!(nef_compression, Some(NefCompression::HighEfficency | NefCompression::HighEfficencyStar)) {
+      #[cfg(not(feature = "ticoraw"))]
       return Err(RawlerError::DecoderFailed(format!("NEF compression {:?} is not supported", nef_compression)));
+      #[cfg(feature = "ticoraw")]
+      {
+        // Read the original buffer directly. The classic NEF strip padding and
+        // Huffman path do not apply to a High Efficiency codestream.
+        let bytes = file.buf();
+        if cpp != 1 || bps != 14 || !matches!(width.checked_mul(height), Some(1..=120_000_000)) || bytes.len() > 1024 * 1024 * 1024 {
+          return Err(RawlerError::DecoderFailed("Invalid High Efficiency NEF dimensions or format".into()));
+        }
+        let info = ticoraw::inspect_nef(bytes).map_err(|e| RawlerError::DecoderFailed(e.to_string()))?;
+        if info.codec != ticoraw::RawCodec::TicoRaw || (info.width, info.height) != (width, height) {
+          return Err(RawlerError::DecoderFailed("Inconsistent High Efficiency NEF header".into()));
+        }
+        let (image, black) = if dummy {
+          (PixU16::new_uninit(width, height), self.get_blacklevel(bps)?)
+        } else {
+          let decoded = ticoraw::decode_nef(bytes).map_err(|e| RawlerError::DecoderFailed(e.to_string()))?;
+          let image = decoded.image;
+          if (image.width, image.height) != (width, height) || image.pixels.len() != width * height {
+            return Err(RawlerError::DecoderFailed("Inconsistent High Efficiency NEF raster".into()));
+          }
+          (PixU16::new_with(image.pixels, width, height), Some(BlackLevel::new(&decoded.color.black_level, 2, 2, 1)))
+        };
+        return self.finish_image(image, cpp, coeffs, black, dummy);
+      }
     }
 
     let offset = fetch_tiff_tag!(raw, TiffCommonTag::StripOffsets).force_usize(0);
@@ -225,13 +257,6 @@ impl<'a> Decoder for NefDecoder<'a> {
       };
       file.subview_padded(offset as u64, full_size as u64)?
     };
-
-    let coeffs = normalize_wb(self.get_wb()?);
-    debug!("WB coeff: {:?}", coeffs);
-
-    if self.tiff.little_endian() != (self.makernote.endian == Endian::Little) {
-      return Err(RawlerError::DecoderFailed("NEF: TIFF and makernote endianness mismatch".to_string()));
-    }
 
     let image = if self.camera.model == "NIKON D100" {
       width = 3040;
@@ -296,27 +321,7 @@ impl<'a> Decoder for NefDecoder<'a> {
         width * cpp
       )));
     }
-    let blacklevel = self.get_blacklevel(bps)?;
-    let whitelevel = None;
-    let photometric = match cpp {
-      1 => RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&self.camera)),
-      3 => RawPhotometricInterpretation::LinearRaw,
-      _ => todo!(),
-    };
-    let mut img = RawImage::new(self.camera.clone(), image, cpp, coeffs, photometric, blacklevel, whitelevel, dummy);
-
-    if let Some(crop) = self.get_crop()? {
-      debug!("RAW Crops: {:?}", crop);
-      img.crop_area = Some(crop);
-    }
-
-    if cpp == 3 {
-      // Reset levels to defaults (0)
-      img.blacklevel = BlackLevel::zero(1, 1, cpp);
-      img.whitelevel = WhiteLevel::new(vec![65535; cpp]);
-    }
-
-    Ok(img)
+    self.finish_image(image, cpp, coeffs, self.get_blacklevel(bps)?, dummy)
   }
 
   fn format_dump(&self) -> FormatDump {
@@ -369,6 +374,29 @@ impl<'a> Decoder for NefDecoder<'a> {
 }
 
 impl<'a> NefDecoder<'a> {
+  fn finish_image(&self, image: PixU16, cpp: usize, coeffs: [f32; 4], blacklevel: Option<BlackLevel>, dummy: bool) -> Result<RawImage> {
+    let whitelevel = None;
+    let photometric = match cpp {
+      1 => RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&self.camera)),
+      3 => RawPhotometricInterpretation::LinearRaw,
+      _ => todo!(),
+    };
+    let mut img = RawImage::new(self.camera.clone(), image, cpp, coeffs, photometric, blacklevel, whitelevel, dummy);
+
+    if let Some(crop) = self.get_crop()? {
+      debug!("RAW Crops: {:?}", crop);
+      img.crop_area = Some(crop);
+    }
+
+    if cpp == 3 {
+      // Reset levels to defaults (0)
+      img.blacklevel = BlackLevel::zero(1, 1, cpp);
+      img.whitelevel = WhiteLevel::new(vec![65535; cpp]);
+    }
+
+    Ok(img)
+  }
+
   /// For older formats, we use the camera definitions and this here
   /// is useless. But if we found here the levels in makernotes, we
   /// use these instead. For 12 bit images, the blacklevels are still relative to

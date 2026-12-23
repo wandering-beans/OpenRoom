@@ -3881,6 +3881,7 @@ dependencies = [
  "openroom-catalog",
  "openroom-develop",
  "openroom-media",
+ "openroom-noise-reduction",
  "ort",
  "plist",
  "rand 0.9.5",
@@ -3938,6 +3939,14 @@ dependencies = [
  "serde",
  "tempfile",
  "tiff",
+]
+
+[[package]]
+name = "openroom-noise-reduction"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rayon",
 ]
 
 [[package]]
@@ -4644,6 +4653,7 @@ dependencies = [
  "rustc_version",
  "serde",
  "thiserror 2.0.21",
+ "ticoraw",
  "toml 0.8.2",
  "uuid",
  "weezl",

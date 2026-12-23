@@ -181,7 +181,7 @@ const develop = createDevelop({
   async addedPhoto(id) {
     await loadFolders();
     await refresh(id);
-    $('status').textContent = t('AIノイズ除去した写真をカタログに追加しました。');
+    $('status').textContent = t('ノイズ除去した写真をカタログに追加しました。');
   },
   invoke, error: showError,
   clearRegion: clearDevelopRegion,

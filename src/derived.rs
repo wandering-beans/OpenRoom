@@ -3,6 +3,14 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Transaction, TransactionBehavior, params};
 use std::{fs, path::Path};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DenoiseMethod {
+    #[default]
+    Ai,
+    Analytic,
+}
+
 impl Catalog {
     /// Publish the complete file beside its source and register it with its own editing history.
     pub fn save_denoised_copy(
@@ -12,6 +20,21 @@ impl Catalog {
         result: &Path,
         recipe: &str,
     ) -> Result<i64> {
+        self.save_denoised_copy_with_method(id, source, result, recipe, DenoiseMethod::Ai)
+    }
+
+    pub fn save_denoised_copy_with_method(
+        &self,
+        id: i64,
+        source: &Path,
+        result: &Path,
+        recipe: &str,
+        method: DenoiseMethod,
+    ) -> Result<i64> {
+        let (name, label) = match method {
+            DenoiseMethod::Ai => ("AI-Denoise", "AIノイズ除去"),
+            DenoiseMethod::Analytic => ("Analytic-Denoise", "ノイズ除去（数理モデル）"),
+        };
         ensure!(
             self.source_path(id)? == source,
             "原本の場所が変更されました。"
@@ -56,7 +79,7 @@ impl Catalog {
             } else {
                 format!("-{n}")
             };
-            record.name = format!("{stem}-AI-Denoise{suffix}.dng");
+            record.name = format!("{stem}-{name}{suffix}.dng");
             let path = parent.join(&record.name);
             record.path = path
                 .strip_prefix(&root.path)?
@@ -74,7 +97,7 @@ impl Catalog {
             }
             let copy_id = insert_file(&tx, root.id, &record)?;
             let edit = HistoryEdit {
-                label: "AIノイズ除去".into(),
+                label: label.into(),
                 recipe: recipe.into(),
             };
             Self::store_develop_steps(tx.savepoint()?, copy_id, &[edit], 0, false)?;
@@ -133,6 +156,23 @@ mod tests {
         assert_eq!(catalog.develop_recipe(id)?, (Some(recipe.into()), 1));
         assert_eq!(catalog.develop_history(id, None)?.len(), before);
         assert_eq!(catalog.develop_recipe(copy)?, (Some(recipe.into()), 1));
+        let math = catalog.save_denoised_copy_with_method(
+            id,
+            &raw,
+            &staged,
+            recipe,
+            DenoiseMethod::Analytic,
+        )?;
+        assert!(
+            catalog
+                .source_path(math)?
+                .ends_with("image-Analytic-Denoise.dng")
+        );
+        assert_eq!(
+            catalog.develop_history(math, None)?[0].label,
+            "ノイズ除去（数理モデル）"
+        );
+        assert_eq!(fs::read(&raw)?, b"original");
         fs::write(&raw, b"replaced source")?;
         assert!(
             catalog

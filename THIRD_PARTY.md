@@ -11,7 +11,8 @@ not a claim that every listed dependency is shipped in executable form.
 - React, React DOM and Scheduler: https://github.com/facebook/react (MIT). Versions are pinned in `desktop/package-lock.json`; the macOS bundle includes their license texts in `Contents/Resources/licenses/`.
 - Vite (MIT), TypeScript (Apache-2.0), and Playwright (Apache-2.0) are development and test tools. They are not shipped as application runtimes.
 
-- rawler 0.8.0 (source in `native/rawler`, local changes in `OPENROOM_PATCH.txt` and `no-prefetch.patch`): https://github.com/dnglab/dnglab/tree/main/rawler — LGPL-2.1 (see upstream LICENSE).
+- rawler 0.8.0 (source in `native/rawler`, local changes in `OPENROOM_PATCH.txt` and the accompanying `.patch` files): https://github.com/dnglab/dnglab/tree/main/rawler — LGPL-2.1 (see upstream LICENSE).
+- ticoraw 0.2.0 decodes Nikon High Efficiency NEFs for regular development and denoising. See [upstream notes](https://github.com/lukaj99/ticoraw#patent-notice) and [license texts](licenses/rust/ticoraw-0.2.0).
 - libheif / libheif-rs: https://github.com/strukturag/libheif and https://github.com/Cykooz/libheif-rs . Rust wrapper uses the system libheif API (minimum 1.17).
 - HEVC decode: libde265 https://github.com/strukturag/libde265 .
 

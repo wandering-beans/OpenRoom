@@ -1,5 +1,6 @@
 //! A trial owns its private files until the user accepts or discards it.
 use crate::{AppState, Reply, media, work};
+use openroom_catalog::DenoiseMethod;
 use openroom_develop::Settings;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,7 @@ pub const SUPPORTED: bool = cfg!(ai_denoise);
 
 struct Candidate {
     id: i64,
+    method: DenoiseMethod,
     key: PathBuf,
     directory: tempfile::TempDir,
     settings: Settings,
@@ -122,17 +124,26 @@ pub async fn preview_ai_denoise(
     token: String,
     previous_token: Option<String>,
     strength: Option<u8>,
+    method: Option<DenoiseMethod>,
     settings: Settings,
 ) -> Reply<Comparison> {
     let state = (*state).clone();
     let denoise = (*denoise).clone();
     work(move || preview_trial(&state, &denoise, id, token, previous_token, strength.unwrap_or(100),
-        settings, Arc::new(AtomicBool::new(false)))).await
+        method.unwrap_or_default(), settings, Arc::new(AtomicBool::new(false)))).await
+}
+
+fn result_cache(provider: &str) -> &'static str {
+    if provider == "analytic" { "analytic.u16" } else { "inference.u16" }
 }
 
 pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, token: String,
-    previous_token: Option<String>, strength: u8, settings: Settings, cancelled: Arc<AtomicBool>) -> Result<Comparison> {
-    ensure!(strength <= 100 && SUPPORTED && token.len() == 36, "Unsupported AI denoise request");
+    previous_token: Option<String>, strength: u8, method: DenoiseMethod, settings: Settings, cancelled: Arc<AtomicBool>) -> Result<Comparison> {
+    ensure!(strength <= 100 && SUPPORTED && token.len() == 36, "Unsupported denoise request");
+    let provider = match method {
+        DenoiseMethod::Ai => "auto",
+        DenoiseMethod::Analytic => "analytic",
+    };
     let previous = {
         let mut trial = denoise.trial.lock().unwrap();
         let previous = trial.as_mut()
@@ -150,7 +161,7 @@ pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, t
             let request = current(state, id)?;
             ensure!(
                 openroom_media::is_raw(&request.source),
-                "AIノイズ除去にはBayer配列のRAWが必要です。"
+                "ノイズ除去にはBayerまたはX-Trans配列のRAWが必要です。"
             );
             let directory = tempfile::Builder::new()
                 .prefix("ai-denoise-")
@@ -159,7 +170,9 @@ pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, t
             if let Some(prior) = previous.filter(|prior| prior.id == id && prior.key == request.image) {
                 // Transfer only reusable files; each result gets a fresh URL in the WebView.
                 let reuse = |name: &str| std::fs::rename(prior.directory.path().join(name), path.join(name));
-                let _ = reuse("inference.u16");
+                if prior.method == method {
+                    let _ = reuse(result_cache(provider));
+                }
                 if prior.settings == settings {
                     let _ = reuse("before.png");
                 }
@@ -170,7 +183,7 @@ pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, t
                 .arg("--ai-denoise-session")
                 .arg(&request.source)
                 .arg(path)
-                .arg("auto")
+                .arg(provider)
                 .arg(strength.to_string());
             let metrics =
                 media::run_worker_with_timeout(command, None, &obsolete, Duration::from_secs(900))?;
@@ -190,6 +203,7 @@ pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, t
                 .context("Cancelled")?;
             trial.candidate = Some(Candidate {
                 id,
+                method,
                 key: request.image,
                 directory,
                 settings,
@@ -236,11 +250,12 @@ pub(crate) fn accept_trial(state: &AppState, denoise: &DenoiseState, id: i64, to
                 request.image == candidate.key,
                 "プレビューの生成後に原本が変更されました。"
             );
-            catalog.save_denoised_copy(
+            catalog.save_denoised_copy_with_method(
                 id,
                 &request.source,
                 &candidate.directory.path().join("result.dng"),
                 &ai_settings(candidate.settings.clone()).catalog_recipe()?,
+                candidate.method,
             )
         })?;
         guard.take();
@@ -295,7 +310,7 @@ pub fn run_worker(
     let swap = swap_used();
     let start = Instant::now();
     let result = directory.join("result.dng");
-    let cache = session.then(|| directory.join("inference.u16"));
+    let cache = session.then(|| directory.join(result_cache(provider)));
     let reuse_before = session && directory.join("before.png").is_file();
     // Both views need the same sensor bounds, orientation and lens correction at 1:1.
     let reference_dir = if !crop && !reuse_before && strength != 0 {
@@ -320,6 +335,12 @@ pub fn run_worker(
                 continue;
             }
             let (frame, _) = develop::render_source_preview(path, 0, &recipe, None, &|| false)?;
+            if reference.as_deref() == Some(path) {
+                // Release the temporary reference before encoding either PNG.
+                // The owning TempDir also cleans up if the decoder still has it open.
+                let _ = std::fs::remove_file(path);
+            }
+            let _encode = openroom_develop::timing::start("denoise-png");
             openroom_media::write_preview(&directory.join(name), &frame.image)?;
         }
     }

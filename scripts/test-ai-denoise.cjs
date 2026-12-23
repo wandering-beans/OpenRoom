@@ -34,6 +34,9 @@ module.exports = async function testAiDenoise(page, url) {
   const run = dialog.getByRole('button', {name:'実行',exact:true});
   const save = dialog.getByRole('button', {name:'採用して保存'});
   const strength = dialog.getByRole('slider', {name:/ノイズ除去の強さ/});
+  const analytic = dialog.getByRole('button', {name:'数理モデル（試験版）'});
+  assert.equal(await dialog.getByRole('button', {name:'AI',exact:true}).getAttribute('aria-pressed'), 'true');
+  assert.equal(await analytic.getAttribute('aria-pressed'), 'false');
   assert.equal(await strength.inputValue(), '100');
   assert.equal(await save.isDisabled(), true);
   const originalSaves = () => page.evaluate(() => window.calls.filter(call => call.command === 'save_develop').length);
@@ -42,6 +45,7 @@ module.exports = async function testAiDenoise(page, url) {
   await page.evaluate(() => { window.holdTrial = true; });
   await run.click();
   await page.waitForFunction(() => window.finishTrial);
+  assert.equal(await analytic.isDisabled(), true);
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => denoiseCalls.some(call => call.name === 'discard_ai_denoise'));
   await page.evaluate(() => { window.holdTrial = false; window.finishTrial(); });
@@ -50,7 +54,7 @@ module.exports = async function testAiDenoise(page, url) {
   await run.click();
   await dialog.locator('.denoise-viewport img:visible').waitFor();
   assert.equal(await dialog.getByText(/等倍表示まで|ピークメモリ|スワップ増減|採用すると、元のRAW/).count(), 0);
-  const before = dialog.getByRole('button', {name:'AIノイズ除去前'});
+  const before = dialog.getByRole('button', {name:'ノイズ除去前'});
   const view = dialog.locator('.denoise-viewport');
   await view.evaluate(el => el.scrollTo(20, 40));
   const position = () => view.evaluate(el => [el.scrollLeft,el.scrollTop]);
@@ -74,10 +78,17 @@ module.exports = async function testAiDenoise(page, url) {
   await run.click();
   await dialog.locator('.denoise-viewport img:visible').waitFor();
   assert.deepEqual(await position(), initial);
+  await analytic.click();
+  assert.equal(await analytic.getAttribute('aria-pressed'), 'true');
+  assert.equal(await save.isDisabled(), true);
+  assert.equal(await view.count(), 0);
+  await run.click();
+  await view.locator('img:visible').waitFor();
+  assert.deepEqual(await position(), initial);
   await save.click();
   await dialog.waitFor({state:'hidden'});
   const calls = await page.evaluate(() => denoiseCalls);
-  assert.deepEqual(calls.map(call => call.name), ['preview_ai_denoise','discard_ai_denoise','preview_ai_denoise','preview_ai_denoise','accept_ai_denoise']);
+  assert.deepEqual(calls.map(call => call.name), ['preview_ai_denoise','discard_ai_denoise','preview_ai_denoise','preview_ai_denoise','preview_ai_denoise','accept_ai_denoise']);
   assert.equal(calls[0].token, calls[1].token);
   assert.notEqual(calls[0].token, calls[2].token);
   for (const trial of calls.filter(call => call.name === 'preview_ai_denoise')) {
@@ -89,7 +100,12 @@ module.exports = async function testAiDenoise(page, url) {
   assert.equal(calls[2].strength, 100);
   assert.equal(calls[3].strength, 50);
   assert.notEqual(calls[3].token, calls[2].token);
-  assert.equal(calls[3].token, calls[4].token);
-  assert.equal(calls[3].id, calls[4].id);
+  assert.equal(calls[2].method, 'ai');
+  assert.equal(calls[3].method, 'ai');
+  assert.equal(calls[3].token, calls[4].previousToken);
+  assert.equal(calls[4].method, 'analytic');
+  assert.equal(calls[4].strength, 50);
+  assert.equal(calls[4].token, calls[5].token);
+  assert.equal(calls[4].id, calls[5].id);
   assert.equal(await originalSaves(), savesBeforeTrial);
 };

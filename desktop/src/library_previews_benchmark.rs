@@ -227,10 +227,10 @@ fn denoise_strength_reuses_inference_and_discards_private_files() {
     let id = catalog.page(&openroom_catalog::Query {text:"strength.NEF".into(), ..Default::default()}, 1, None).unwrap().items[0].id;
     let app = tauri::test::mock_builder().manage(state).manage(DenoiseState::default())
         .build(tauri::test::mock_context(tauri::test::noop_assets())).unwrap();
-    let preview = |strength, token: String, previous| {
+    let preview = |strength, token: String, previous, method| {
         let started = Instant::now();
         let result = tauri::async_runtime::block_on(preview_ai_denoise(
-            app.state(), app.state(), id, token, previous, Some(strength), Default::default(),
+            app.state(), app.state(), id, token, previous, Some(strength), method, Default::default(),
         )).unwrap();
         let json = serde_json::to_value(result).unwrap();
         println!("strength={strength} seconds={:.2} metrics={}", started.elapsed().as_secs_f64(), json["metrics"]);
@@ -238,12 +238,12 @@ fn denoise_strength_reuses_inference_and_discards_private_files() {
     };
     let first_token = "a".repeat(36);
     let next_token = "b".repeat(36);
-    let first = preview(60, first_token.clone(), None);
+    let first = preview(60, first_token.clone(), None, None);
     assert!(first["metrics"]["tiles"].as_u64().unwrap() > 0);
     let path = |frame: &serde_json::Value, name: &str| PathBuf::from(frame[name].as_str().unwrap());
     let before = std::fs::read(path(&first, "before")).unwrap();
     let first_after = crc32fast::hash(&std::fs::read(path(&first, "after")).unwrap());
-    let second = preview(80, next_token.clone(), Some(first_token));
+    let second = preview(80, next_token.clone(), Some(first_token), None);
     assert_eq!(second["metrics"]["tiles"], 0);
     assert_eq!(second["metrics"]["provider"], "cached");
     assert!(!path(&first, "before").exists());
@@ -252,11 +252,25 @@ fn denoise_strength_reuses_inference_and_discards_private_files() {
     assert_ne!(crc32fast::hash(&after), first_after);
     // A fresh 80% trial is the reference for the exact comparison pixels.
     let fresh_token = "c".repeat(36);
-    let fresh = preview(80, fresh_token.clone(), None);
+    let fresh = preview(80, fresh_token.clone(), None, None);
     assert!(fresh["metrics"]["tiles"].as_u64().unwrap() > 0);
     assert!(std::fs::read(path(&fresh, "after")).unwrap() == after);
     assert!(tauri::async_runtime::block_on(accept_ai_denoise(app.state(), app.state(), id, next_token)).is_err());
-    let saved = tauri::async_runtime::block_on(accept_ai_denoise(app.state(), app.state(), id, fresh_token)).unwrap();
-    assert!(catalog.source_path(saved).unwrap().is_file());
+    // Switching methods may reuse the reference, never the filtered pixels.
+    let analytic = Some(openroom_catalog::DenoiseMethod::Analytic);
+    let math = preview(80, "d".repeat(36), Some(fresh_token), analytic);
+    assert_eq!(math["metrics"]["provider"], "analytic");
+    assert!(std::fs::read(path(&math, "before")).unwrap() == before);
     assert!(!path(&fresh, "after").parent().unwrap().exists());
+    let cached = preview(60, "e".repeat(36), Some("d".repeat(36)), analytic);
+    assert_eq!(cached["metrics"]["provider"], "cached");
+    assert!(!path(&math, "after").parent().unwrap().exists());
+    let last_token = "f".repeat(36);
+    let last = preview(80, last_token.clone(), Some("e".repeat(36)), None);
+    assert!(last["metrics"]["tiles"].as_u64().unwrap() > 0);
+    assert!(std::fs::read(path(&last, "after")).unwrap() == after);
+    assert!(!path(&cached, "after").parent().unwrap().exists());
+    let saved = tauri::async_runtime::block_on(accept_ai_denoise(app.state(), app.state(), id, last_token)).unwrap();
+    assert!(catalog.source_path(saved).unwrap().is_file());
+    assert!(!path(&last, "after").parent().unwrap().exists());
 }

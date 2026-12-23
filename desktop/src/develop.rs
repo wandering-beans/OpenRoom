@@ -1336,7 +1336,7 @@ pub fn run_worker() -> bool {
             ensure!((4..=5).contains(&positional.len()), "Invalid denoise arguments");
             let strength = positional.get(4).map(|arg| arg.to_str().context("Invalid denoise strength")?.parse::<u8>().context("Invalid denoise strength")).transpose()?.unwrap_or(100);
             let provider = args[3].to_str().context("Invalid provider")?;
-            ensure!(matches!(provider, "auto" | "cpu" | crate::ai_denoise::GPU_PROVIDER), "Invalid provider");
+            ensure!(matches!(provider, "auto" | "cpu" | "analytic" | crate::ai_denoise::GPU_PROVIDER), "Invalid provider");
             crate::ai_denoise::run_worker(Path::new(&args[1]), Path::new(&args[2]), provider, crop, strength, flag == "--ai-denoise-session" && !crop)
         })();
         if let Err(error) = result { eprintln!("{error:#}"); std::process::exit(1); }

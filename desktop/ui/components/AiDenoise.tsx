@@ -20,7 +20,7 @@ function ComparePixels({ result, position }: { result: Result; position: RefObje
     for (const [index, image] of result.images.entries()) {
       image.draggable = false;
       image.hidden = index !== Number(after);
-      image.alt = t(index ? 'AIノイズ除去後' : 'AIノイズ除去前');
+      image.alt = t(index ? 'ノイズ除去後' : 'ノイズ除去前');
       image.style.width = (image.naturalWidth / ratio) + 'px';
       image.style.height = (image.naturalHeight / ratio) + 'px';
     }
@@ -43,8 +43,8 @@ function ComparePixels({ result, position }: { result: Result; position: RefObje
   const images = result.images;
   return <>
     <div className="denoise-switch" role="group" aria-label={t('等倍比較')}>
-      <button aria-pressed={!after} onClick={() => setAfter(false)}>{t('AIノイズ除去前')}</button>
-      <button aria-pressed={after} onClick={() => setAfter(true)}>{t('AIノイズ除去後')}</button>
+      <button aria-pressed={!after} onClick={() => setAfter(false)}>{t('ノイズ除去前')}</button>
+      <button aria-pressed={after} onClick={() => setAfter(true)}>{t('ノイズ除去後')}</button>
       <span>100%</span>
     </div>
     <div className="denoise-viewport" ref={viewer} onScroll={event => {
@@ -59,6 +59,7 @@ function ComparePixels({ result, position }: { result: Result; position: RefObje
 function Denoise({ invoke, photo, settings, dialog, close }: {
   invoke: Invoke; photo: Photo; settings: Settings; dialog: HTMLDialogElement; close(id: number | null): void;
 }) {
+  const [method, setMethod] = useState<'ai' | 'analytic'>('ai');
   const [strength, setStrength] = useState(100);
   const [phase, setPhase] = useState<'idle' | 'running' | 'saving'>('idle');
   const [result, setResult] = useState<Result | null>(null);
@@ -83,7 +84,7 @@ function Denoise({ invoke, photo, settings, dialog, close }: {
     const started = performance.now();
     setPhase('running'); setResult(null); setMessage('');
     try {
-      const preview = await invoke('preview_ai_denoise', {id: photo.id, token, previousToken, settings, strength});
+      const preview = await invoke('preview_ai_denoise', {id: photo.id, token, previousToken, settings, strength, method});
       if (token !== active.current) return;
       const images = await Promise.all([preview.before, preview.after].map(async path => {
         const image = new Image();
@@ -108,7 +109,14 @@ function Denoise({ invoke, photo, settings, dialog, close }: {
     } catch (error) { setMessage(errorText(error)); setPhase('idle'); }
   }
   return <>
-    <h2 id="denoise-title">{t('AIノイズ除去')}</h2><p>{photo.name}</p>
+    <h2 id="denoise-title">{t('ノイズ除去')}</h2><p>{photo.name}</p>
+    <div className="denoise-switch" role="group" aria-label={t('処理方式')}>
+      {(['ai', 'analytic'] as const).map(choice =>
+        <button key={choice} aria-pressed={method === choice} disabled={phase !== 'idle'} onClick={() => {
+          if (choice === method) return;
+          setMethod(choice); setResult(null); setMessage('');
+        }}>{choice === 'ai' ? 'AI' : t('数理モデル（試験版）')}</button>)}
+    </div>
     <label className="denoise-strength">
       {t('ノイズ除去の強さ')}
       <input type="range" min="0" max="100" step="1" value={strength} disabled={phase !== 'idle'}

@@ -1,4 +1,5 @@
 mod derived;
+pub use derived::DenoiseMethod;
 mod photo_import;
 pub use photo_import::{FolderImport, PhotoImport};
 pub mod library;

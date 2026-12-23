@@ -1,5 +1,5 @@
 [workspace]
-members = ["desktop", "desktop/cli", "crates/develop-core", "crates/media-core", "crates/rtengine"]
+members = ["desktop", "desktop/cli", "crates/develop-core", "crates/media-core", "crates/noise-reduction", "crates/rtengine"]
 exclude = ["native/rawler", "crates/virtual-filter"]
 resolver = "3"
 

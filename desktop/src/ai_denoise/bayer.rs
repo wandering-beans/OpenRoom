@@ -1,5 +1,6 @@
-//! RawNIND UtNet2's fixed Bayer input and unbalanced, camera-linear RGB output.
+//! Both methods produce unbalanced, camera-linear RGB for the same DNG writer.
 use anyhow::{Context, Result, bail, ensure};
+use openroom_develop::timing;
 use ort::{
     session::{Session, builder::GraphOptimizationLevel},
     value::TensorRef,
@@ -13,7 +14,7 @@ use rawler::{
     },
     imgop::{
         Dim2, Point, Rect,
-        sensor::{Demosaic, bayer::ppg::PPGDemosaic},
+        sensor::{Demosaic, bayer::ppg::PPGDemosaic, xtrans::markesteijn::XTransMarkesteijnDemosaic},
     },
     pixarray::PixF32,
     rawimage::{BlackLevel, RawPhotometricInterpretation, WhiteLevel},
@@ -178,26 +179,37 @@ struct Mosaic {
     pixels: Vec<f32>,
     width: usize,
     height: usize,
-    red: [isize; 2],
+    red: Option<[isize; 2]>, // Only Bayer has a single red offset.
+}
+
+// The demosaicer assumes the X-Trans neighborhood geometry. A 6×6
+// repeat alone is insufficient. Active-area offsets can shift the pattern.
+fn is_xtrans(cfa: &CFA) -> bool {
+    if (cfa.width, cfa.height) != (6, 6) {
+        return false;
+    }
+    let pattern = CFA::new("RBGBRGGGRGGBGGBGGRBRGRBGGGBGGRGGRGGB");
+    (0..6).any(|y| (0..6).any(|x| pattern.shift(x, y).name == cfa.name))
 }
 
 impl Mosaic {
-    fn from_raw(raw: &RawImage, area: Rect) -> Result<Self> {
+    fn from_raw(raw: &RawImage, area: Rect, preserve_shadows: bool) -> Result<Self> {
         let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
-            bail!("AIノイズ除去にはBayer配列のRAWが必要です。");
+            bail!("ノイズ除去にはBayerまたはX-Trans配列のRAWが必要です。");
         };
         let cfa = config.cfa.shift(area.x(), area.y());
         let red = match cfa.name.as_str() {
-            "RGGB" => [0, 0],
-            "GRBG" => [1, 0],
-            "GBRG" => [0, 1],
-            "BGGR" => [1, 1],
-            _ => bail!("AIノイズ除去にはBayer配列のRAWが必要です。"),
+            "RGGB" => Some([0, 0]),
+            "GRBG" => Some([1, 0]),
+            "GBRG" => Some([0, 1]),
+            "BGGR" => Some([1, 1]),
+            _ if is_xtrans(&cfa) => None,
+            _ => bail!("ノイズ除去にはBayerまたはX-Trans配列のRAWが必要です。"),
         };
         let black = &raw.blacklevel;
         let levels = black.as_vec();
         ensure!(
-            matches!(raw.whitelevel.0.len(), 1 | 4),
+            raw.whitelevel.0.len() == 1 || (red.is_some() && raw.whitelevel.0.len() == 4),
             "Unsupported RAW white levels"
         );
         let white = raw.whitelevel.as_bayer_array();
@@ -211,6 +223,9 @@ impl Mosaic {
                     .all(|b| b.is_finite() && white.iter().all(|w| w > b)),
             "Invalid RAW black/white levels"
         );
+        // The mathematical model estimates read noise on both sides of black.
+        // Keep the established nonnegative input for the AI and the comparison.
+        let floor = if preserve_shadows { -1.0 } else { 0.0 };
         let mut pixels = Vec::with_capacity(area.width() * area.height());
         for y in area.y()..area.y() + area.height() {
             for x in area.x()..area.x() + area.width() {
@@ -221,7 +236,7 @@ impl Mosaic {
                 };
                 ensure!(sample.is_finite(), "Invalid RAW sample");
                 let b = levels[(y % black.height) * black.width + x % black.width];
-                pixels.push(((sample - b) / (white[(y % 2) * 2 + x % 2] - b)).clamp(0., 1.));
+                pixels.push(((sample - b) / (white[(y % 2) * 2 + x % 2] - b)).clamp(floor, 1.));
             }
         }
         Ok(Self {
@@ -269,8 +284,12 @@ impl Mosaic {
                 .collect()
         };
         let input = PixF32::new_with(input, width, height);
-        let baseline =
-            PPGDemosaic::new().demosaic(&input, cfa, colors, Rect::new(Point::zero(), input.dim()));
+        let roi = Rect::new(Point::zero(), input.dim());
+        let baseline = if self.red.is_some() {
+            PPGDemosaic::new().demosaic(&input, cfa, colors, roi)
+        } else {
+            XTransMarkesteijnDemosaic::new_pass_1().demosaic(&input, cfa, colors, roi)
+        };
         drop(input);
         let amount = u32::from(strength);
         for (row, originals) in pixels
@@ -291,11 +310,12 @@ impl Mosaic {
     }
 
     fn infer(&self, session: &mut Session) -> Result<(Vec<u16>, usize)> {
+        let red = self.red.context("AI denoise requires Bayer data")?;
         let mut rgb = vec![0f32; self.width * self.height * 3];
         let mut tile = vec![0.; 4 * TILE * TILE];
         let mut count = 0;
-        for y in (-self.red[1]..self.height as isize).step_by(STEP) {
-            for x in (-self.red[0]..self.width as isize).step_by(STEP) {
+        for y in (-red[1]..self.height as isize).step_by(STEP) {
+            for x in (-red[0]..self.width as isize).step_by(STEP) {
                 self.pack(x - BORDER as isize, y - BORDER as isize, &mut tile);
                 let input = TensorRef::from_array_view(([1, 4, TILE, TILE], tile.as_slice()))?;
                 let output = session.run(ort::inputs!["input" => input])?;
@@ -330,7 +350,7 @@ impl Mosaic {
         let mut output_sum = 0.;
         for (y, row) in rgb.chunks_exact(self.width * 3).enumerate() {
             for (x, pixel) in row.as_chunks::<3>().0.iter().enumerate() {
-                let channel = ((x + self.red[0] as usize) % 2) + ((y + self.red[1] as usize) % 2);
+                let channel = ((x + red[0] as usize) % 2) + ((y + red[1] as usize) % 2);
                 output_sum += f64::from(pixel[channel]);
             }
         }
@@ -350,6 +370,41 @@ impl Mosaic {
                 .collect(),
             count,
         ))
+    }
+
+    fn infer_onnx(&self, provider: &str) -> Result<(Vec<u16>, usize, String)> {
+        let model = load_runtime()?;
+        #[cfg(target_os = "linux")]
+        let provider = if provider == "auto" && !openroom_develop::has_vulkan_gpu() {
+            "cpu"
+        } else {
+            provider
+        };
+        infer_with_provider(provider, |ep| {
+            // The compiled model can still be in use after session creation releases the compiler lock.
+            #[cfg(target_os = "macos")]
+            let _cache_use = (ep == GPU_PROVIDER).then(|| super::coreml_cache::in_use().ok());
+            let (pixels, tiles) = self.infer(&mut session(ep, &model)?)?;
+            Ok((pixels, tiles, ep.to_owned()))
+        })
+    }
+
+    fn analytic(&self, cfa: &CFA, colors: &PlaneColor) -> Result<Vec<u16>> {
+        let model = timing::start("denoise-analytic");
+        let filter = match self.red {
+            Some(_) => openroom_noise_reduction::denoise_bayer,
+            None => openroom_noise_reduction::denoise_xtrans,
+        };
+        let filtered = Self {
+            pixels: filter(&self.pixels, self.width, self.height)?,
+            ..*self
+        };
+        drop(model);
+        let _interpolation = timing::start("denoise-demosaic");
+        // Use the same interpolation and rounding as the untreated reference.
+        let mut rgb = vec![0; self.width * self.height * 3];
+        filtered.blend_with_original(cfa, colors, &mut rgb, 0, None);
+        Ok(rgb)
     }
 }
 
@@ -377,6 +432,7 @@ pub(super) fn denoise(
     reference_dng: Option<&Path>,
 ) -> Result<(usize, String)> {
     ensure!(strength <= 100, "Invalid denoise strength");
+    let decode = timing::start("denoise-decode");
     ensure!(
         source.metadata()?.len() <= 1024 * 1024 * 1024,
         "Photo exceeds 1 GiB"
@@ -392,10 +448,12 @@ pub(super) fn denoise(
             .is_some_and(|n| n > 0 && n <= openroom_media::MAX_DEVELOP_PIXELS as usize),
         "Development input exceeds 120 megapixels or is empty"
     );
+    let xtrans = matches!(&header.photometric, RawPhotometricInterpretation::Cfa(c) if is_xtrans(&c.cfa));
+    ensure!(!xtrans || provider == "analytic", "X-TransのRAWには「数理モデル（試験版）」を選んでください。");
     ensure!(
-        header.cpp == 1
-            && matches!(&header.photometric, RawPhotometricInterpretation::Cfa(c) if c.cfa.width == 2 && c.cfa.height == 2),
-        "AIノイズ除去にはBayer配列のRAWが必要です。"
+        header.cpp == 1 && (xtrans
+            || matches!(&header.photometric, RawPhotometricInterpretation::Cfa(c) if c.cfa.width == 2 && c.cfa.height == 2)),
+        "ノイズ除去にはBayerまたはX-Trans配列のRAWが必要です。"
     );
     let mut raw = decoder.raw_image(&input, &params, false)?;
     ensure!(
@@ -428,8 +486,16 @@ pub(super) fn denoise(
         area.p.y += (area.height() - side) / 2;
         area.d = Dim2::new(side, side);
     }
-    let mosaic = Mosaic::from_raw(&raw, area)?;
+    let analytic = provider == "analytic";
+    let mut mosaic = Mosaic::from_raw(&raw, area, analytic && strength > 0)?;
+    ensure!(mosaic.red.is_none() == xtrans, "RAW sensor pattern changed");
+    ensure!(!xtrans || area.width().min(area.height()) >= 64, "X-Trans active area too small");
     raw.data = RawImageData::Integer(Vec::new());
+    let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
+        bail!("Expected a RAW mosaic");
+    };
+    let cfa = config.cfa.shift(area.x(), area.y());
+    drop(decode);
     let (mut pixels, tiles, provider) = if strength == 0 {
         (
             vec![0; area.width() * area.height() * 3],
@@ -439,20 +505,12 @@ pub(super) fn denoise(
     } else if let Some(pixels) = cache.and_then(|p| cached_inference(p, area.width() * area.height() * 3)) {
         (pixels, 0, "cached".into())
     } else {
-        let model = load_runtime()?;
-        #[cfg(target_os = "linux")]
-        let provider = if provider == "auto" && !openroom_develop::has_vulkan_gpu() {
-            "cpu"
+        let inference = if analytic {
+            (mosaic.analytic(&cfa, &config.colors)?, 0, provider.to_owned())
         } else {
-            provider
+            let _inference = timing::start("denoise-ai");
+            mosaic.infer_onnx(provider)?
         };
-        let inference = infer_with_provider(provider, |ep| {
-            // The compiled model can still be in use after session creation releases the compiler lock.
-            #[cfg(target_os = "macos")]
-            let _cache_use = (ep == GPU_PROVIDER).then(|| super::coreml_cache::in_use().ok());
-            let (pixels, tiles) = mosaic.infer(&mut session(ep, &model)?)?;
-            Ok((pixels, tiles, ep.to_owned()))
-        })?;
         if let Some(path) = cache && let Ok(mut file) = File::create_new(path) {
             use image::EncodableLayout;
             if file.write_all(inference.0.as_slice().as_bytes()).is_err() {
@@ -464,17 +522,20 @@ pub(super) fn denoise(
     };
     let mut reference_pixels = reference_dng.map(|_| Vec::with_capacity(pixels.len()));
     if strength < 100 || reference_pixels.is_some() {
+        let _blend = timing::start("denoise-reference-blend");
+        if analytic && strength > 0 {
+            for sample in &mut mosaic.pixels {
+                *sample = sample.max(0.0);
+            }
+        }
         // Mix in camera-linear space before white balance, tone curves and display conversion.
-        let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
-            bail!("Expected a Bayer mosaic");
-        };
-        let cfa = config.cfa.shift(area.x(), area.y());
         mosaic.blend_with_original(
             &cfa, &config.colors, &mut pixels, strength, reference_pixels.as_mut(),
         );
     } else {
         drop(mosaic);
     }
+    let _encode = timing::start("denoise-dng");
     raw.width = area.width();
     raw.height = area.height();
     raw.cpp = 3;
@@ -508,10 +569,12 @@ pub(super) fn denoise(
     };
     if let Some((path, original)) = reference_dng.zip(reference_pixels) {
         raw.data = RawImageData::Integer(original);
-        write_linear_dng(path, &raw, &metadata, reference.as_ref())?;
+        // Only the disposable comparison frame can skip lossless JPEG coding.
+        let compression = if analytic { DngCompression::Uncompressed } else { DngCompression::Lossless };
+        write_linear_dng(path, &raw, &metadata, reference.as_ref(), compression)?;
     }
     raw.data = RawImageData::Integer(pixels);
-    write_linear_dng(destination, &raw, &metadata, reference.as_ref())?;
+    write_linear_dng(destination, &raw, &metadata, reference.as_ref(), DngCompression::Lossless)?;
     Ok((tiles, provider))
 }
 
@@ -520,6 +583,7 @@ fn write_linear_dng(
     raw: &RawImage,
     metadata: &RawMetadata,
     reference: Option<&image::DynamicImage>,
+    compression: DngCompression,
 ) -> Result<()> {
     let mut writer = BufWriter::new(File::create_new(destination)?);
     let mut dng = DngWriter::new(&mut writer, DNG_VERSION_V1_4)?;
@@ -538,7 +602,7 @@ fn write_linear_dng(
     frame.raw_image(
         raw,
         CropMode::Best,
-        DngCompression::Lossless,
+        compression,
         DngPhotometricConversion::Original,
         1,
     )?;
@@ -556,6 +620,19 @@ fn write_linear_dng(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xtrans_requires_the_sensor_pattern_even_after_cropping() {
+        let cfa = CFA::new("GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG");
+        for y in 0..6 {
+            for x in 0..6 {
+                assert!(is_xtrans(&cfa.shift(x, y)));
+            }
+        }
+        assert!(!is_xtrans(&CFA::new("RGGB")));
+        assert!(!is_xtrans(&CFA::new("GRGGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG")));
+    }
+
     #[test]
     fn auto_prefers_gpu_and_retries_only_failed_inference() {
         for (mode, failure, expected) in [
@@ -590,7 +667,7 @@ mod tests {
                         pixels: samples,
                         width,
                         height,
-                        red: [0, 0],
+                        red: Some([0, 0]),
                     };
                     let mut output = vec![65535; width * height * 3];
                     let mut reference = Vec::new();
@@ -618,7 +695,7 @@ mod tests {
             let mosaic = Mosaic {
                 width: 7,
                 height: 5,
-                red,
+                red: Some(red),
                 pixels: (0..35)
                     .map(|p| (((p / 7 + red[1]) % 2) * 2 + (p % 7 + red[0]) % 2) as f32)
                     .collect(),

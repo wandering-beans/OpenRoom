@@ -339,8 +339,20 @@ async fn export_raw_and_named_files_preserve_existing_outputs() {
 
 #[cfg(ai_denoise)]
 #[tokio::test]
-#[ignore = "requires AE_PREVIEW_PHOTO (Bayer RAW) and AE_TEST_EXECUTABLE with the denoise model"]
+#[ignore = "requires AE_PREVIEW_PHOTO (Bayer RAW) and AE_TEST_EXECUTABLE with AI assets"]
 async fn denoise_trial_returns_png_and_accepts_only_its_own_photo() {
+    check_denoise_trial(None, "-AI-Denoise.dng").await;
+}
+
+#[cfg(ai_denoise)]
+#[tokio::test]
+#[ignore = "requires AE_PREVIEW_PHOTO (Bayer or X-Trans RAW) and AE_TEST_EXECUTABLE"]
+async fn analytic_denoise_trial_saves_a_separate_copy() {
+    check_denoise_trial(Some("analytic"), "-Analytic-Denoise.dng").await;
+}
+
+#[cfg(ai_denoise)]
+async fn check_denoise_trial(method: Option<&str>, suffix: &str) {
     use std::time::Duration;
     let (directory, operations, ids) = fixture();
     let raw = Path::new(&std::env::var_os("AE_PREVIEW_PHOTO").unwrap()).to_owned();
@@ -348,7 +360,12 @@ async fn denoise_trial_returns_png_and_accepts_only_its_own_photo() {
     std::fs::copy(&raw, &source).unwrap();
     let imported = operations.execute("import_photos".into(), json!({"paths":[source]})).await.unwrap();
     let id = &imported["ids"][0];
-    let job = operations.execute("start_denoise".into(), json!({"id":id,"strength":50})).await.unwrap();
+    assert!(operations.execute("start_denoise".into(), json!({"id":id,"method":"invalid"})).await.is_err());
+    let mut options = json!({"id":id,"strength":50});
+    if let Some(method) = method {
+        options["method"] = json!(method);
+    }
+    let job = operations.execute("start_denoise".into(), options).await.unwrap();
     let result = tokio::time::timeout(Duration::from_secs(910), async {
         loop {
             let status = operations.jobs.get(job["id"].as_str().unwrap()).unwrap();
@@ -359,6 +376,11 @@ async fn denoise_trial_returns_png_and_accepts_only_its_own_photo() {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }).await.unwrap();
+    if method.is_some() {
+        assert_eq!(result["metrics"]["provider"], "analytic");
+    } else {
+        assert!(result["metrics"]["tiles"].as_u64().unwrap() > 0);
+    }
     let token = &result["token"];
     for image in ["before","after"] {
         let response = operations.execute("denoise_comparison".into(), json!({"image":image,"token":token})).await.unwrap();
@@ -371,6 +393,8 @@ async fn denoise_trial_returns_png_and_accepts_only_its_own_photo() {
     }
     let copy = operations.execute("finish_denoise".into(), json!({"id":id,"action":"accept","token":token})).await.unwrap();
     assert_ne!(copy["id"], *id);
+    let saved = Catalog::open(&operations.state.db).unwrap().source_path(copy["id"].as_i64().unwrap()).unwrap();
+    assert!(saved.is_file() && saved.to_string_lossy().ends_with(suffix));
     assert!(operations.execute("denoise_comparison".into(), json!({"image":"after","token":token})).await.is_err());
     assert_eq!(std::fs::read(raw).unwrap(), std::fs::read(source).unwrap());
 }
