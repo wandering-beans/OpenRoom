@@ -8,6 +8,7 @@ type Cell = [f32; 4];
 type Patch<const N: usize> = [[Cell; N]; N];
 const P: usize = 4; // cells per side of a matched patch
 const K: usize = 8; // patches per group
+const PYRAMID_LEVELS: usize = 2;
 const RADIUS: usize = 9; // search radius in cells
 type Group = [Patch<P>; K];
 
@@ -18,7 +19,7 @@ pub(super) fn needed(input: &[f32], noise: &Noise) -> bool {
         return false;
     }
     // Consider both midtone noise and shadow coverage. Solve x² = 64 Var(x)
-    // for SNR = 8. Count only shadows, never a uniform midtone texture.
+    // for SNR = 8.0 Count only shadows, never a uniform midtone texture.
     let a = 64.0 * noise.shot;
     let limit = (0.5 * (a + (a * a + 256.0 * noise.read).sqrt())).min(0.03);
     noise.midtone_power() >= 1.0
@@ -203,6 +204,151 @@ fn clipped_fraction(input: &[f32]) -> f32 {
     (fraction - 0.01).max(0.0)
 }
 
+// Estimate the gradient correlation from two separate sensor rows and
+// again from two columns. Cross-products suppress the bias from independent
+// noise. Within each row compare pairs with the same Bayer phase.
+#[derive(Default)]
+struct Gradients {
+    energy: f64,
+    alignment: f64,
+}
+
+impl Gradients {
+    fn measure(&mut self, patch: &[f32], step: usize, cross: usize) {
+        let sum =
+            |x: usize, y: usize| patch[x * step + y * cross] + patch[(x + 1) * step + y * cross];
+        let diff = |y| [sum(4, y) - sum(0, y), sum(8, y) - sum(4, y)];
+        let ([a, b], [c, d]) = (diff(0), diff(1));
+        self.energy += f64::from(a * c + b * d);
+        self.alignment += f64::from(a * d + b * c);
+    }
+
+    fn coherence(&self) -> f32 {
+        if self.energy <= f64::EPSILON {
+            return 0.0;
+        }
+        (self.alignment / self.energy).clamp(0.0, 1.0) as f32
+    }
+}
+
+#[derive(Default)]
+struct Response {
+    shared: f32,
+    smooth: f32,
+}
+
+impl Response {
+    // A fit to differences on a single CFA phase cannot see correlations
+    // across phases. After stabilizing the noise, compare detail power on
+    // the light axis with power on its three orthogonal color axes.
+    fn measure(input: &[f32], width: usize, axis: &LightAxis, noise: &Noise) -> Self {
+        let (w, h) = (width / 16, input.len() / width / 16);
+        if w * h < 256 {
+            return Self::default();
+        }
+        let dct = Dct::<8>::new();
+        let transform = Stabilizer::new(noise);
+        let mut gradient = Gradients::default();
+        let mut bins: [Vec<[f32; 3]>; 2] = array::from_fn(|_| Vec::new());
+        for top in (0..h).step_by(h.div_ceil(80).max(1)) {
+            for left in (0..w).step_by(w.div_ceil(80).max(1)) {
+                let patch = &input[16 * (top * width + left)..];
+                let mut sum = 0.0;
+                let mut block = [[[0.0; 4]; 8]; 8];
+                for (y, row) in block.iter_mut().enumerate() {
+                    for (x, out) in row.iter_mut().enumerate() {
+                        let i = 2 * (y * width + x);
+                        let raw = [
+                            patch[i],
+                            patch[i + 1],
+                            patch[i + width],
+                            patch[i + width + 1],
+                        ];
+                        sum += raw.iter().sum::<f32>();
+                        *out = axis.project(raw.map(|x| transform.forward(x)));
+                    }
+                }
+                // A 16×16 patch above half white may contain clipped channels.
+                if !(0.0..128.0).contains(&sum) {
+                    continue;
+                }
+                for j in [0, 4, 8, 12] {
+                    gradient.measure(&patch[j * width..], 1, width);
+                    gradient.measure(&patch[j..], width, 1);
+                }
+                let coeff = Dct::axis(&dct.forward, &Dct::axis(&dct.forward, &block));
+                let mut high = 0.0;
+                let mut color = 0.0;
+                let mut mid = 0.0;
+                for (y, row) in coeff.iter().enumerate() {
+                    for (x, &[a, b, c, d]) in row.iter().enumerate() {
+                        match x * x + y * y {
+                            25.. => {
+                                high += a * a;
+                                color += b * b + c * c + d * d;
+                            }
+                            4..25 => mid += a * a,
+                            _ => {}
+                        }
+                    }
+                }
+                bins[usize::from(sum > 0.04 * 256.0)].push([high, color, mid]);
+            }
+        }
+        Self::from_bands(bins, gradient.coherence())
+    }
+
+    fn from_bands(bins: [Vec<[f32; 3]>; 2], coherence: f32) -> Self {
+        let mut power = 1.5_f32;
+        let mut confidence = 1.0_f32;
+        let mut smooth = 0.0;
+        for (bin, mut samples) in bins.into_iter().enumerate() {
+            if samples.len() < 128 {
+                return Self::default();
+            }
+            // The two annuli contain 42 and 18 frequencies. Scale the
+            // quiet quartile by the corresponding chi-square quantiles.
+            let rank = samples.len() / 4;
+            let mut quarter = |p: usize| {
+                samples
+                    .select_nth_unstable_by(rank, |a, b| a[p].total_cmp(&b[p]))
+                    .1[p]
+            };
+            let high = quarter(0) / (42.0 * 0.84547);
+            let color = quarter(1) / (126.0 * 0.91239);
+
+            power = power.min(high);
+            confidence = confidence.min((high - color) / color.max(0.5) * 5.0);
+            // The brighter bin guides high-signal smoothing. Avoid
+            // treating texture as correlated noise on a sharp subject.
+            if bin == 1 {
+                let mid = quarter(2) / (18.0 * 0.75974);
+                smooth = ((mid - high - 0.18) / 0.24).clamp(0.0, 1.0)
+                    * ((coherence - 0.25) / 0.3).clamp(0.0, 1.0);
+            }
+        }
+        // Require excess light power in *both* shadows and midtones.
+        let shared = ((power - 1.15) * 1.5).clamp(0.0, 0.5) * confidence.max(0.0);
+        Self { shared, smooth }
+    }
+}
+
+// Brightness in stabilized space scales as twice the square root of the
+// photon count. The DC coefficient also includes the size of the block,
+// the four Bayer phases and, for the pyramid, its downsampling factor.
+#[derive(Clone, Copy)]
+struct Shrinkage {
+    shot: f32,
+    bias: f32,
+    amount: f32,
+}
+
+impl Shrinkage {
+    fn at(&self, dc: f32) -> f32 {
+        self.amount * ((self.shot * (dc * dc - self.bias) - 0.025) / 0.125).clamp(0.0, 1.0)
+    }
+}
+
 pub(super) fn filter(
     input: &[f32],
     width: usize,
@@ -218,7 +364,19 @@ pub(super) fn filter(
         shot: fit.shot - transfer,
         read: fit.read + 0.04 * transfer,
     };
+    // Check the stabilized color projections before changing the
+    // shot/read balance. Limit the increase in the dark to protect stars.
+    let response = Response::measure(input, width, &axis, &noise);
+    let noise = Noise {
+        shot: noise.shot * (1.0 + response.shared),
+        read: noise.read * (1.0 + 0.75 * response.shared),
+    };
     let transform = Stabilizer::new(&noise);
+    let shrink = Shrinkage {
+        shot: noise.shot,
+        bias: transform.bias,
+        amount: response.smooth,
+    };
     // Require a 3.5-sigma excursion even when the estimated intercept
     // vanishes. The shot term keeps the threshold below black in that case.
     let floor = -3.5 * noise.read.sqrt().max(0.75 * noise.shot);
@@ -240,9 +398,9 @@ pub(super) fn filter(
             )
         })
         .collect();
-    let mut guide = pilot(&source, w, 2, 1.0 - 0.15 * imbalance);
+    let mut guide = pilot(&source, w, PYRAMID_LEVELS, 1.0 - 0.15 * imbalance, shrink);
     align(&mut guide, Some(&mut source), w);
-    let mut cells = group_filter(&source, &guide, w);
+    let mut cells = group_filter(&source, &guide, w, shrink);
     drop(guide);
     align(&mut cells, None, w);
     cells.par_iter_mut().for_each(|v| *v = axis.restore(*v));
@@ -392,7 +550,9 @@ fn overlap<const N: usize>(
     radius: usize,
     process: impl Fn(usize, &mut dyn FnMut(usize, &Patch<N>, f32)) + Sync,
 ) -> Vec<Cell> {
-    const STRIPE: usize = 160;
+    // The wider search window needs more overlap per anchor. Keep
+    // stripes small enough to distribute the work on typical sensors.
+    let stripe = if radius == 0 { 96 } else { 128 };
     let mut output = vec![[0.0; 4]; w * h];
     let anchors = |len: usize| {
         (0..=(len - N).next_multiple_of(step))
@@ -400,10 +560,10 @@ fn overlap<const N: usize>(
             .map(move |x| x.min(len - N))
     };
     output
-        .par_chunks_mut(STRIPE * w)
+        .par_chunks_mut(stripe * w)
         .enumerate()
         .for_each(|(idx, rows)| {
-            let top = idx * STRIPE;
+            let top = idx * stripe;
             let bottom = top + rows.len() / w;
             let mut weight = vec![0.0; rows.len()];
             let mut add = |pos: usize, block: &Patch<N>, conf: f32| {
@@ -432,7 +592,13 @@ fn overlap<const N: usize>(
     output
 }
 
-fn pilot(input: &[Cell], w: usize, levels: usize, light_scale: f32) -> Vec<Cell> {
+fn pilot(
+    input: &[Cell],
+    w: usize,
+    levels: usize,
+    light_scale: f32,
+    shrink: Shrinkage,
+) -> Vec<Cell> {
     let h = input.len() / w;
     let dct = Dct::<8>::new();
     let mut coarse = overlap(w, h, 2, 0, |pos, add| {
@@ -448,8 +614,12 @@ fn pilot(input: &[Cell], w: usize, levels: usize, light_scale: f32) -> Vec<Cell>
             .filter(|v| v.abs() > 3.6)
             .count();
         let activity = (support.saturating_sub(1) as f32 / 8.0).min(1.0);
-        let luma = (2.9 - 0.7 * activity) * light_scale;
-        let color = 3.2 - 1.25 * activity;
+        // A low-frequency fluctuation can survive the finest pass.
+        // Increase the threshold in the two reduced-resolution guides.
+        let dc = block[0][0][0] / ((8 * 4 * (1 << (PYRAMID_LEVELS - levels))) as f32);
+        let strength = shrink.at(dc) * if levels == PYRAMID_LEVELS { 1.0 } else { 2.0 };
+        let luma = (2.9 - 0.7 * activity) * light_scale * (1.0 + 0.4 * strength);
+        let color = (3.2 - 1.25 * activity) * (1.0 + 0.1 * strength);
         let mut kept = 0.0;
         for sample in block.iter_mut().flatten().skip(1) {
             for (v, cut) in sample.iter_mut().zip([luma, color, color, color]) {
@@ -459,7 +629,15 @@ fn pilot(input: &[Cell], w: usize, levels: usize, light_scale: f32) -> Vec<Cell>
                 kept += gain;
             }
         }
-        add(pos, &dct.decode(&block), 1.0 / (12.0 + kept));
+        // A block with only DC left decodes to a constant. Apply each
+        // normalization in the same order as the separable inverse DCT.
+        if kept == 0.0 {
+            let factor = dct.forward[0][0];
+            let mean = block[0][0].map(|v| v * factor * factor);
+            add(pos, &[[mean; 8]; 8], 1.0 / 12.0);
+        } else {
+            add(pos, &dct.decode(&block), 1.0 / (12.0 + kept));
+        }
     });
     if levels == 0 {
         return coarse;
@@ -472,7 +650,7 @@ fn pilot(input: &[Cell], w: usize, levels: usize, light_scale: f32) -> Vec<Cell>
         array::from_fn(|p| (src[i][p] + src[i + 1][p] + src[i + w][p] + src[i + w + 1][p]) * 0.5)
     };
     let small: Vec<_> = (0..half * (h / 2)).map(|j| reduce(input, j)).collect();
-    let mut residual = pilot(&small, half, levels - 1, light_scale);
+    let mut residual = pilot(&small, half, levels - 1, light_scale, shrink);
     for (j, v) in residual.iter_mut().enumerate() {
         let a = reduce(&coarse, j);
         for p in 0..4 {
@@ -522,17 +700,29 @@ fn nearest(shape: &[Cell], pos: usize, w: usize) -> [usize; K] {
     let mut worst = 1;
     let offsets = [0, 2, 2 * w, 2 * w + 2];
     let target = offsets.map(|off| shape[pos + off]);
+    // Compute one contiguous scanline of costs before updating the
+    // nearest neighbors. The ranking still uses the original raster order.
+    let start = x.saturating_sub(RADIUS);
+    let last = (x + RADIUS).min(w - P);
+    let width = last - start + 1;
+    let mut distances = [0.0; 2 * RADIUS + 1];
     for j in y.saturating_sub(RADIUS)..=(y + RADIUS).min(h - P) {
-        for i in x.saturating_sub(RADIUS)..=(x + RADIUS).min(w - P) {
-            let other = j * w + i;
-            let mut dist = [0.0; 4];
-            for (off, cell) in offsets.into_iter().zip(target) {
-                let sample = shape[other + off];
+        let row = j * w + start;
+        let upper = &shape[row..row + width + 2];
+        let lower = &shape[row + 2 * w..row + 2 * w + width + 2];
+        let scores = &mut distances[..width];
+        for (i, d) in scores.iter_mut().enumerate() {
+            let samples = [upper[i], upper[i + 2], lower[i], lower[i + 2]];
+            let mut diff = [0.0; 4];
+            for (sample, cell) in samples.into_iter().zip(target) {
                 for p in 0..4 {
-                    dist[p] += (sample[p] - cell[p]).powi(2);
+                    diff[p] += (sample[p] - cell[p]).powi(2);
                 }
             }
-            let cost = dist.into_iter().sum::<f32>();
+            *d = diff.into_iter().sum::<f32>();
+        }
+        for (i, &cost) in scores.iter().enumerate() {
+            let other = row + i;
             if cost < costs[worst] && other != pos {
                 costs[worst] = cost;
                 best[worst] = other;
@@ -547,7 +737,7 @@ fn nearest(shape: &[Cell], pos: usize, w: usize) -> [usize; K] {
     best
 }
 
-fn group_filter(input: &[Cell], guide: &[Cell], w: usize) -> Vec<Cell> {
+fn group_filter(input: &[Cell], guide: &[Cell], w: usize, shrink: Shrinkage) -> Vec<Cell> {
     let h = input.len() / w;
     let mut shape = vec![[0.0; 4]; w * h];
     shape
@@ -572,12 +762,14 @@ fn group_filter(input: &[Cell], guide: &[Cell], w: usize) -> Vec<Cell> {
         // Keep a contribution from the measured group mean, so a pilot
         // smoothed across a color boundary cannot set the entire patch's tint.
         // For all other frequencies use a pilot-guided Wiener estimate.
+        let dc = pilot[0][0][0][0] / ((K * P * 4) as f32);
+        let strength = shrink.at(dc);
         let mut power = 4.0;
         let samples = data.iter_mut().flatten().flatten();
         for (index, (cell, g)) in samples.zip(pilot.iter().flatten().flatten()).enumerate() {
             if index == 0 {
                 for p in 0..4 {
-                    cell[p] = (g[p] + 0.35 * (cell[p] - g[p])) / K as f32;
+                    cell[p] = (g[p] + (0.35 - 0.2 * shrink.amount) * (cell[p] - g[p])) / K as f32;
                 }
                 continue;
             }
@@ -585,7 +777,11 @@ fn group_filter(input: &[Cell], guide: &[Cell], w: usize) -> Vec<Cell> {
             let shared = 0.04 * g.iter().map(|z| z * z).sum::<f32>();
             for p in 0..4 {
                 let e = g[p] * g[p] + shared;
-                let variance = if p == 0 { 1.0 } else { 1.5 };
+                let variance = if p == 0 {
+                    1.0 + 1.5 * strength
+                } else {
+                    1.5 + 0.5 * strength
+                };
                 let gain = e / (e + K as f32 * variance);
                 cell[p] *= gain / K as f32;
                 power += gain * gain;
@@ -602,6 +798,59 @@ fn group_filter(input: &[Cell], guide: &[Cell], w: usize) -> Vec<Cell> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_noise_requires_both_tonal_ranges_and_a_color_difference() {
+        let sample = |light: f32, color: f32| {
+            [
+                42.0 * 0.84547 * light,
+                126.0 * 0.91239 * color,
+                18.0 * 0.75974 * (light + 0.55),
+            ]
+        };
+        let check = |a, b, c| Response::from_bands([vec![a; 150], vec![b; 150]], c);
+        let high = sample(1.5, 1.0);
+        let ordinary = sample(1.0, 1.0);
+        let strong = check(high, high, 0.7);
+        assert!(strong.shared > 0.45 && strong.shared <= 0.5);
+        assert_eq!(check(ordinary, high, 0.7).shared, 0.0);
+        assert_eq!(check(high, ordinary, 0.7).shared, 0.0);
+        assert_eq!(check(high, sample(1.5, 1.55), 0.7).shared, 0.0);
+        assert_eq!(check(high, high, 0.0).smooth, 0.0);
+        assert!(strong.smooth > 0.95);
+        let sparse = Response::from_bands([vec![high; 127], vec![high; 150]], 0.8);
+        assert_eq!((sparse.shared, sparse.smooth), (0.0, 0.0));
+    }
+
+    #[test]
+    fn split_gradients_need_consistent_direction_on_both_rows() {
+        let mut g = Gradients::default();
+        let mut pair = [0.0; 20];
+        for (i, x) in pair.iter_mut().enumerate() {
+            *x = (i % 10) as f32;
+        }
+        g.measure(&pair, 1, 10);
+        assert_eq!(g.coherence(), 1.0);
+        pair[10..].reverse();
+        let mut opposite = Gradients::default();
+        opposite.measure(&pair, 1, 10);
+        assert_eq!(opposite.coherence(), 0.0);
+        let mut flat = Gradients::default();
+        flat.measure(&[0.0; 20], 1, 10);
+        assert_eq!(flat.coherence(), 0.0);
+    }
+
+    #[test]
+    fn brighter_patch_gets_bounded_extra_shrinkage() {
+        let model = Shrinkage {
+            shot: 0.005,
+            bias: 1.0,
+            amount: 0.75,
+        };
+        assert_eq!(model.at(1.0), 0.0);
+        assert!(model.at(3.0) > 0.0 && model.at(3.0) < model.at(4.0));
+        assert_eq!(model.at(10.0), 0.75);
+    }
 
     #[test]
     fn clipping_requires_a_repeated_negative_floor() {

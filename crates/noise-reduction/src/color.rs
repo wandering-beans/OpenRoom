@@ -6,11 +6,13 @@ use rayon::prelude::*;
 const FLOOR: f32 = 0.001;
 const RADII: [usize; 3] = [2, 5, 11];
 // Each pass uses three nested windows plus a residual window of radius <= 3.
-// Add the final flat-field window and one cell for bilinear reconstruction.
+// Allow for flat-field averaging, tangent interpolation (LINE + 1)
+// and a final neighboring cell for bilinear reconstruction.
+const LINE: usize = 4;
 const FLAT_RADIUS: usize = 11;
-const HALO: usize = 3 * (2 + 5 + 11) + 2 + 3 + 3 + FLAT_RADIUS + 1;
-const TILE: usize = 384;
-const BAND: usize = 192;
+const HALO: usize = 3 * (2 + 5 + 11) + 2 + 3 + 3 + FLAT_RADIUS + LINE + 2;
+const TILE: usize = 512;
+const BAND: usize = 384;
 type Base = [f32; 4]; // intensity, relative texture energy, red and blue differences
 type Model = [f32; 6]; // intensity, two differences, two slopes, light gain
 
@@ -120,7 +122,7 @@ fn blur<const D: usize>(data: &mut [[f32; D]], w: usize, r: usize) {
 // Compare RMS gradients over four and eight sensor pixels. A soft edge
 // keeps its direction across adjacent intervals, unlike fine texture.
 // Measure the frame once so adjacent tiles use the same prior.
-fn smoothness(base: &[Base], w: usize) -> f32 {
+fn smoothness(base: &[Base], w: usize, noise: &Noise) -> f32 {
     let (mut power, mut near, mut far) = (0.0, 0.0, 0.0);
     for rows in base.windows(5 * w).step_by(w) {
         for x in 2..w - 2 {
@@ -136,7 +138,13 @@ fn smoothness(base: &[Base], w: usize) -> f32 {
     // For neighboring gradients A and B with similar energy,
     // E[(A+B)^2] = 2 E[A^2] (1 + corr). Only adjust mixed scenes.
     let coherence = (far / (2.0 * near).max(f64::EPSILON) - 1.0).clamp(0.0, 1.0) as f32;
-    soft + soft * (1.0 - soft) * coherence.powi(2)
+    let prior = soft + soft * (1.0 - soft) * coherence.powi(2);
+    // Large smooth contours can dominate RMS contrast. In a high-SNR
+    // scene judge their smoothness by direction instead of amplitude.
+    let cells = (base.len() / w - 4) * (w - 4);
+    let snr2 = (near / cells as f64) as f32 / variance(0.4, noise);
+    let contours = ((snr2 - 1.0) * 0.5).clamp(0.0, 1.0) * (2.0 * coherence).min(0.7);
+    prior.max(contours)
 }
 
 // Suppress luminance fluctuations only where neighborhood energy is
@@ -256,6 +264,73 @@ fn flat_pass(base: &[Base], model: &mut [Model], v: &[f32], w: usize) {
     }
 }
 
+// Average along the tangent to an edge, not across it. For a corner or
+// fine texture both eigenvalues are large and we keep the original model.
+fn along_edges(model: &mut [Model], v: &[f32], w: usize) {
+    let h = model.len() / w;
+    let mut tensor = vec![[0.0; 3]; model.len()];
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x;
+            // Include chroma in the structure tensor. A brightness edge
+            // can cross an equally strong boundary between two hues.
+            let gradient = |d: usize| {
+                let delta = |c: usize| 0.5 * (model[i + d][c] - model[i - d][c]);
+                [delta(0), delta(1), delta(2)]
+            };
+            let [dx, rx, bx] = gradient(1);
+            let [dy, ry, by] = gradient(w);
+            let cross = (rx * ry + bx * by + 0.75_f32.powi(2) * (rx + bx) * (ry + by)) / 3.0;
+            tensor[i] = [
+                dx * dx + energy(rx, bx),
+                dx * dy + cross,
+                dy * dy + energy(ry, by),
+            ];
+        }
+    }
+    blur(&mut tensor, w, 2);
+    let src: Vec<_> = model.iter().map(|m| [m[0], m[1], m[2]]).collect();
+    let margin = LINE + 1;
+    for y in margin..h - margin {
+        for x in margin..w - margin {
+            let i = y * w + x;
+            let [xx, xy, yy] = tensor[i];
+            let gap = ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt();
+            let major = 0.5 * (xx + yy + gap);
+            let minor = (0.5 * (xx + yy - gap)).max(0.0);
+            let floor = v[i] * 0.12_f32.powi(2);
+            let weight = gap / (major + floor) / (1.0 + (minor / floor).powi(2));
+            if weight < 0.01 {
+                continue;
+            }
+            // Step along the longer axis of the unit tangent. Interpolate
+            // on the other axis to avoid snapping to a compass direction.
+            let (step, cross) = if xx >= yy { (w, 1) } else { (1, w) };
+            let slope = (-xy / (major - xx.min(yy))).clamp(-1.0, 1.0);
+            let mut sum = [0.0; 3];
+            for j in 1..=LINE {
+                let t = slope * j as f32;
+                let n = t.floor();
+                let fraction = t - n;
+                let a = (j * step) as isize + n as isize * cross as isize;
+                let b = a + cross as isize;
+                // The margin reserves LINE + 1 cells on every side.
+                let pair = |d: isize, k: usize| {
+                    src[(i as isize + d) as usize][k] + src[(i as isize - d) as usize][k]
+                        - 2.0 * src[i][k]
+                };
+                for (k, s) in sum.iter_mut().enumerate() {
+                    *s += (LINE + 1 - j) as f32
+                        * ((1.0 - fraction) * pair(a, k) + fraction * pair(b, k));
+                }
+            }
+            for (out, residual) in model[i].iter_mut().zip(sum) {
+                *out += weight / ((LINE + 1).pow(2) as f32) * residual;
+            }
+        }
+    }
+}
+
 fn fit(base: &[Base], w: usize, params: &Refinement, soft: f32) -> Vec<Model> {
     let mut v: Vec<_> = base.iter().map(|x| variance(x[0], &params.noise)).collect();
     let mut model: Vec<_> = base
@@ -284,6 +359,7 @@ fn fit(base: &[Base], w: usize, params: &Refinement, soft: f32) -> Vec<Model> {
         color_pass(base, &mut model, &v, w, r);
     }
     flat_pass(base, &mut model, &v, w);
+    along_edges(&mut model, &v, w);
     model
 }
 
@@ -311,7 +387,7 @@ fn apply(
 pub(super) fn finish(rgb: &mut [u16], width: usize, height: usize, params: &Refinement) {
     let base = half_resolution(rgb, width, height, &params.noise);
     let (w, h) = (width.div_ceil(2), height.div_ceil(2));
-    let soft = smoothness(&base, w);
+    let soft = smoothness(&base, w, &params.noise);
     let threshold = 0.07 + 0.13 * soft - 0.045 * params.imbalance;
     // Keep a single read-only half-resolution frame. All regression scratch
     // is tile-local; output RGB can be updated in place without read races.
@@ -426,13 +502,62 @@ mod tests {
             let data: Vec<_> = (0..81)
                 .map(|i| [level((i % 9) as f32), 0.0, 0.0, 0.0])
                 .collect();
-            smoothness(&data, 9)
+            smoothness(
+                &data,
+                9,
+                &Noise {
+                    shot: 0.01,
+                    read: 0.0,
+                },
+            )
         };
         // Both have an absolute two-cell difference of 0.02.
         let ramp = score(|x| 0.16 + 0.01 * x);
         let texture = score(|x| if x % 4.0 < 2.0 { 0.19 } else { 0.21 });
         assert!(ramp > texture && texture > 0.0 && ramp < 1.0);
         assert_eq!(score(|_| 0.0), 1.0);
+    }
+
+    #[test]
+    fn directional_pass_smooths_along_a_line_and_keeps_its_contrast() {
+        let (w, h) = (45, 37);
+        let mut model: Vec<_> = (0..w * h)
+            .map(|i| {
+                let y = if i % w < 20 { 0.2 } else { 0.6 };
+                [
+                    y,
+                    if (i / w) % 2 == 0 { 0.01 } else { -0.01 },
+                    0.0,
+                    0.0,
+                    0.0,
+                    1.0,
+                ]
+            })
+            .collect();
+        let original = model.clone();
+        along_edges(&mut model, &vec![0.01; w * h], w);
+        for y in 8..h - 8 {
+            for x in [19, 20] {
+                let i = y * w + x;
+                assert_eq!(model[i][0], original[i][0]);
+                assert!(model[i][1].abs() < 0.002);
+            }
+        }
+        assert_eq!(model[11 * w + 8], original[11 * w + 8]);
+    }
+
+    #[test]
+    fn crossing_an_equal_light_hue_boundary_stops_directional_smoothing() {
+        let w = 41;
+        let mut model: Vec<_> = (0..w * w)
+            .map(|i| {
+                let y = if i % w < 20 { 0.2 } else { 0.6 };
+                let color = if i / w < 20 { 0.12 } else { -0.12 };
+                [y, color, -color, 0.0, 0.0, 1.0]
+            })
+            .collect();
+        along_edges(&mut model, &vec![0.01; w * w], w);
+        assert!(model[19 * w + 19][1] > 0.115 && model[20 * w + 20][1] < -0.115);
     }
 
     #[test]

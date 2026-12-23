@@ -440,7 +440,7 @@ fn alias_suppression_preserves_slopes_and_removes_two_pixel_ripples() {
 
 #[test]
 fn color_finish_has_no_tile_seams_or_neutral_cast() {
-    let (w, h) = (877, 511);
+    let (w, h) = (1127, 859);
     let estimate = Noise {
         shot: 0.006,
         read: 0.0001,
@@ -450,7 +450,7 @@ fn color_finish_has_no_tile_seams_or_neutral_cast() {
         .flat_map(|i| {
             let t = 0.17 + 0.11 * (i % w) as f32 / w as f32 + 0.002 * noise(&mut seed);
             let v = (65535.0 * t) as u16;
-            if i % w > 750 && i / w > 380 {
+            if i % w > 1006 && i / w > 752 {
                 [v, v / 2, v / 4]
             } else {
                 [v; 3]
