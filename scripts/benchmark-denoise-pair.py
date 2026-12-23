@@ -160,15 +160,11 @@ def measure(pixels, target, mask):
     return np.mean(error[mask] ** 2), np.mean(color[mask] ** 2), ssim[mask].mean()
 
 
-def detail_masks(target, valid):
-    # Use only the aligned low-ISO exposure. Dark edges may be in both sets.
-    light = smooth(np.sqrt(target).mean(2), 1.0)
+def gradient(rgb):
+    light = smooth(np.sqrt(rgb).mean(2), 1.0)
     dx = cv2.Sobel(light, -1, 1, 0, scale=1/8)
     dy = cv2.Sobel(light, -1, 0, 1, scale=1/8)
-    return {
-        'shadows': valid & (target.mean(2) < .05),
-        'edges': valid & (dx * dx + dy * dy > .02 ** 2),
-    }
+    return np.stack((dx, dy))
 
 
 def psnr(mse):
@@ -181,8 +177,11 @@ def d65_matrix(path):
 
     with tifffile.TiffFile(path) as dng:
         tags = dng.pages[0].tags
-        if not all(tag in tags for tag in (50722, 50728, 50779)) or tags[50779].value != 21:
-            raise ValueError('Expected a DNG with ColorMatrix2 for D65 and AsShotNeutral')
+        # Single-illuminant profiles (e.g. PENTAX KP) store D65 in slot 1.
+        matrix_tag = next((m for m, light in ((50722, 50779), (50721, 50778))
+                           if m in tags and light in tags and tags[light].value == 21), None)
+        if matrix_tag is None or 50728 not in tags:
+            raise ValueError('Expected a DNG with a D65 color matrix and AsShotNeutral')
 
         def rationals(tag):
             pairs = np.asarray(tags[tag].value, dtype='f').reshape(-1, 2)
@@ -190,7 +189,7 @@ def d65_matrix(path):
                 raise ValueError(f'Zero denominator in DNG tag {tag}')
             return pairs[:, 0] / pairs[:, 1]
 
-        matrix = rationals(50722).reshape(3, 3)
+        matrix = rationals(matrix_tag).reshape(3, 3)
         neutral = rationals(50728).reshape(3)
     if not np.isfinite(neutral).all() or (neutral <= 0).any():
         raise ValueError('Invalid AsShotNeutral')
@@ -215,6 +214,9 @@ def compare(source, reference, outputs, affine=False, reference_ev=0, xyz=None):
     photos = {'source': source, **outputs}
     scores = {name: [] for name in photos}
     counts, errors = {}, {}
+    edge_power = 0.0
+    projection = dict.fromkeys(photos, 0.0)
+    gradient_error = dict.fromkeys(photos, 0.0)
     tested = pixels = 0
 
     def centers(size):
@@ -236,7 +238,13 @@ def compare(source, reference, outputs, affine=False, reference_ev=0, xyz=None):
                 continue
             target, mask = pair
             pixels += int(mask.sum())
-            zones = detail_masks(target, mask)
+            # Use only the registered low-ISO exposure to select edges.
+            ref = gradient(target)
+            power = np.square(ref).sum(axis=0)
+            edges = mask & (power > .02 ** 2)
+            zones = {'shadows': mask & (target.mean(2) < .05), 'edges': edges}
+            edge_power += power[edges].sum(dtype=np.float64)
+            ref_edges = ref[:, edges]
             for zone, selected in zones.items():
                 counts[zone] = counts.get(zone, 0) + int(selected.sum())
                 errors.setdefault(zone, {name: 0.0 for name in photos})
@@ -248,6 +256,11 @@ def compare(source, reference, outputs, affine=False, reference_ev=0, xyz=None):
                 squared = np.square(rgb - target).mean(2)
                 for zone, selected in zones.items():
                     errors[zone][name] += squared[selected].sum(dtype=np.float64)
+                # A smooth result can improve RGB error but weaken contours.
+                # Project onto the reference so extra noise isn't counted as detail.
+                actual = gradient(rgb)[:, edges]
+                projection[name] += (actual * ref_edges).sum(dtype=np.float64)
+                gradient_error[name] += np.square(actual - ref_edges).sum(dtype=np.float64)
                 if xyz is not None:
                     values += (color.deltaE_ciede2000(lab(rgb[mask]), target_lab).mean(),)
                 scores[name].append(values)
@@ -264,6 +277,12 @@ def compare(source, reference, outputs, affine=False, reference_ev=0, xyz=None):
         zone: dict(pixels=n, psnr_db={name: psnr(err / n) for name, err in errors[zone].items()})
         for zone, n in counts.items() if n
     }
+    if edge_power:
+        result['edge_gradient'] = {
+            name: dict(gain=round(float(projection[name] / edge_power), 6),
+                       relative_rmse=round(float(np.sqrt(gradient_error[name] / edge_power)), 6))
+            for name in photos
+        }
     if 'auto' in scores and 'analytic' in scores:
         result['analytic_psnr_wins'] = sum(int(a[0] < b[0]) for a, b in zip(scores['analytic'], scores['auto']))
     return result
