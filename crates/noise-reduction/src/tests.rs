@@ -258,3 +258,231 @@ fn deep_shadows_use_signed_samples_or_the_clipped_noise_floor() {
         );
     }
 }
+
+#[test]
+fn collaborative_filter_requires_noisy_midtones_or_enough_dark_samples() {
+    let mut frame = vec![0.18; 31 * 200];
+    let mut estimate = Noise {
+        shot: 0.00018,
+        read: 0.000004,
+    };
+    assert!(!collaborative::needed(&frame, &estimate));
+    frame[..31 * 9].fill(0.003);
+    assert!(!collaborative::needed(&frame, &estimate));
+    frame[..31 * 10].fill(0.003);
+    assert!(collaborative::needed(&frame, &estimate));
+    estimate.shot = 0.00006;
+    assert!(!collaborative::needed(&frame, &estimate));
+    estimate.shot = 0.005;
+    frame.fill(0.18);
+    assert!(collaborative::needed(&frame, &estimate));
+}
+
+#[test]
+fn inverse_variance_stabilization_preserves_phase_means() {
+    let (w, h) = (228, 186);
+    let estimate = Noise {
+        shot: 0.006,
+        read: 0.00001,
+    };
+    let mut seed = 73;
+    let phase = |i: usize| (i / w % 2) * 2 + i % 2;
+    let input: Vec<_> = (0..w * h)
+        .map(|i| {
+            let p = phase(i);
+            // Vary variance around the fitted model while keeping all
+            // four offsets inside the bounded correction range.
+            let scale = estimate.variance(0.085).sqrt() * [0.60, 0.88, 1.05, 1.23][p];
+            0.085 + scale * noise(&mut seed)
+        })
+        .collect();
+    let output = collaborative::filter(&input, w, h, &estimate).0;
+    let mut drift = [0.0_f64; 4];
+    for (i, (v, x)) in output.iter().zip(input).enumerate() {
+        drift[phase(i)] += f64::from(v - x);
+    }
+    for diff in drift {
+        let mean = diff * 4.0 / (w * h) as f64;
+        assert!(mean.abs() < 0.0002, "phase drift {mean}");
+    }
+}
+
+#[test]
+fn high_noise_filter_keeps_bayer_phases_and_is_thread_independent() {
+    let (w, h) = (385, 325);
+    let mut seed = 3151;
+    let signal = |i: usize| {
+        let x = i % w;
+        let y = i / w;
+        let brightness = [0.02_f32, 0.13, 0.42][(x * 3) / w];
+        brightness * [0.53, 0.94, 1.0, 0.71][(y % 2) * 2 + x % 2]
+    };
+    let mut input: Vec<_> = (0..w * h)
+        .map(|i| {
+            let x = signal(i);
+            x + noise(&mut seed) * (x * 0.005 + 0.00008).sqrt()
+        })
+        .collect();
+    let last = w * h - 1;
+    input[last] = 1.0;
+    assert!(input.iter().any(|v| *v < 0.0));
+    let run = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| denoise(&input, w, h, 2).unwrap())
+    };
+    let (filtered, finish) = run(1);
+    assert!(finish.is_some());
+    assert_eq!(filtered, run(3).0);
+    assert_eq!(filtered[last], 1.0);
+    let mut mse = [0.0_f64; 4];
+    let mut count = [0; 4];
+    for (i, &v) in filtered.iter().enumerate() {
+        assert!((0.0..=1.0).contains(&v));
+        let x = i % w;
+        if x.abs_diff(w / 3) < 16 || x.abs_diff(w * 2 / 3) < 16 || (x > w - 12 && i / w > h - 12) {
+            continue;
+        }
+        let phase = (i / w % 2) * 2 + x % 2;
+        mse[phase] += f64::from(v - signal(i)).powi(2);
+        count[phase] += 1;
+    }
+    for (err, n) in mse.into_iter().zip(count) {
+        let rmse = (err / f64::from(n)).sqrt();
+        assert!(rmse < 0.004, "phase RMSE {rmse}");
+    }
+}
+
+#[test]
+fn high_noise_handles_short_and_odd_frames_without_wrapping() {
+    let noise = Noise {
+        shot: 0.005,
+        read: 0.00008,
+    };
+    for (w, h) in [(64, 64), (65, 67), (67, 321), (129, 649)] {
+        let levels = [0.024, 0.11, 0.14, 0.32];
+        let src: Vec<_> = (0..w * h)
+            .map(|i| levels[(i / w % 2) * 2 + i % 2])
+            .collect();
+        let out = collaborative::filter(&src, w, h, &noise).0;
+        assert_eq!(out.len(), src.len());
+        assert!(out.iter().zip(&src).all(|(a, b)| (a - b).abs() < 0.00001));
+    }
+}
+
+#[test]
+fn near_white_clipping_is_denoised_without_dimming_isolated_highlights() {
+    let (w, h) = (123, 105);
+    let noise = Noise {
+        shot: 0.006,
+        read: 0.0001,
+    };
+    let mut data = vec![0.86; w * h];
+    for i in (0..data.len()).step_by(13) {
+        data[i] = 1.0;
+    }
+    let filtered = collaborative::filter(&data, w, h, &noise).0;
+    let peak = filtered.iter().step_by(13).copied().fold(0.0, f32::max);
+    assert!(peak < 0.95, "retained clipped noise at {peak}");
+    data.fill(1.0);
+    assert_eq!(collaborative::filter(&data, w, h, &noise).0, data);
+    data.fill(0.05);
+    let center = w * (h / 2) + w / 2;
+    data[center] = 1.0;
+    assert_eq!(collaborative::filter(&data, w, h, &noise).0[center], 1.0);
+}
+
+#[test]
+fn rgb_callback_checks_shape_and_skips_unneeded_correction() {
+    for pattern in [Pattern::Bayer, Pattern::XTrans] {
+        let src = vec![0.11; 95 * 71];
+        assert!(denoise_rgb(&src, 95, 71, pattern, |_| vec![0; src.len()]).is_err());
+        let rgb: Vec<_> = (0..3 * src.len()).map(|i| (i % 65536) as u16).collect();
+        let out = denoise_rgb(&src, 95, 71, pattern, |pixels| {
+            assert_eq!(pixels, src);
+            rgb.clone()
+        })
+        .unwrap();
+        assert_eq!(out, rgb);
+    }
+}
+
+#[test]
+fn alias_suppression_preserves_slopes_and_removes_two_pixel_ripples() {
+    // Two vertical bands and one trailing row between the two margins.
+    let (w, h) = (95, 2 * 128 + 7);
+    let mut rgb: Vec<_> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            [
+                if x % 2 == 0 { 3400 } else { 3000 },
+                if y % 2 == 0 { 5500 } else { 4900 },
+                1250 + (3 * x + 10 * y) as u16,
+            ]
+        })
+        .collect();
+    color::suppress_aliases(&mut rgb, w);
+    for (i, samples) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y) = (i % w, i / w);
+        if (3..w - 3).contains(&x) && (3..h - 3).contains(&y) {
+            assert_eq!(samples[..2], [3200, 5200]);
+        }
+        assert_eq!(samples[2], 1250 + (3 * x + 10 * y) as u16);
+    }
+    rgb.fill(0);
+    rgb[3 * (w * 20 + 50)] = u16::MAX;
+    let star = rgb.clone();
+    color::suppress_aliases(&mut rgb, w);
+    assert_eq!(rgb, star);
+}
+
+#[test]
+fn color_finish_has_no_tile_seams_or_neutral_cast() {
+    let (w, h) = (877, 511);
+    let estimate = Noise {
+        shot: 0.006,
+        read: 0.0001,
+    };
+    let mut seed = 145;
+    let mut rgb: Vec<u16> = (0..w * h)
+        .flat_map(|i| {
+            let t = 0.17 + 0.11 * (i % w) as f32 / w as f32 + 0.002 * noise(&mut seed);
+            let v = (65535.0 * t) as u16;
+            if i % w > 750 && i / w > 380 {
+                [v, v / 2, v / 4]
+            } else {
+                [v; 3]
+            }
+        })
+        .collect();
+    rgb[0] = u16::MAX;
+    let cut = 200;
+    let inner = 428;
+    let mut crop: Vec<_> = rgb
+        .chunks_exact(w * 3)
+        .skip(cut)
+        .flat_map(|r| r[3 * inner..].iter().copied())
+        .collect();
+    let params = Refinement {
+        noise: estimate,
+        imbalance: 0.0,
+        clipped_black: 0.0,
+    };
+    color::finish(&mut crop, w - inner, h - cut, &params);
+    color::finish(&mut rgb, w, h, &params);
+    assert_eq!(rgb[0], u16::MAX);
+    for (i, pix) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y) = (i % w, i / w);
+        if (50..500).contains(&x) && y > 100 {
+            assert!(pix[0].abs_diff(pix[1]) <= 1 && pix[1].abs_diff(pix[2]) <= 1);
+        }
+        if x >= inner + 160 && y >= cut + 160 {
+            let j = (y - cut) * (w - inner) + x - inner;
+            for k in 0..3 {
+                assert!(pix[k].abs_diff(crop[3 * j + k]) <= 1, "{x} {y} {k}");
+            }
+        }
+    }
+}

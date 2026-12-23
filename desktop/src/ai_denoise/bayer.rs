@@ -182,6 +182,57 @@ struct Mosaic {
     red: Option<[isize; 2]>, // Only Bayer has a single red offset.
 }
 
+// Some files declare a much larger odd/even black-level difference than
+// the sensor's shielded columns show. Check each half of the strip separately
+// and use only its middle columns, away from readout and image boundaries.
+fn masked_row_offset(
+    pixels: &[u16], width: usize, strip: &Rect, black: &[f32], white: f32,
+) -> f32 {
+    let &[a, b, c, d] = black else { return 0.0 };
+    let gap = 0.5 * (a + b - c - d);
+    let mean = 0.25 * (a + b + c + d);
+    let range = white - mean;
+    if gap.abs() <= 2.0 * (a - b).abs().max((c - d).abs()).max(2.0)
+        || gap.abs() > 0.01 * range
+        || strip.width() < 32 || strip.height() < 256
+        || strip.x().saturating_add(strip.width()) > width
+        || strip.y().saturating_add(strip.height()) > pixels.len() / width
+    {
+        return 0.0;
+    }
+    let left = strip.x() + strip.width() / 4;
+    let span = strip.width() / 4 * 2;
+    let rows = strip.height() / 4 * 2;
+    for start in [strip.y(), strip.y() + rows] {
+        let mut sums = [0u64; 2];
+        for y in start..start + rows {
+            let i = y * width + left;
+            sums[y % 2] += pixels[i..i + span].iter().map(|&v| u64::from(v)).sum::<u64>();
+        }
+        let [even, odd] = sums.map(|s| s as f32 / (rows / 2 * span) as f32);
+        if (even - odd).abs() > 0.5 * gap.abs()
+            || (0.5 * (even + odd) - mean).abs() > 2.0 * gap.abs()
+        {
+            return 0.0;
+        }
+    }
+    // Halve the disputed row difference without changing the shared black.
+    gap / (4.0 * range)
+}
+
+fn row_offset(raw: &RawImage, area: Rect) -> f32 {
+    let (RawImageData::Integer(data), Some(active), &[white]) =
+        (&raw.data, raw.active_area, raw.whitelevel.0.as_slice())
+    else { return 0.0 };
+    if (raw.blacklevel.width, raw.blacklevel.height) != (2, 2) {
+        return 0.0;
+    }
+    let Some(strip) = raw.blackareas.iter().find(|r| r.x().saturating_add(r.width()) <= active.x())
+    else { return 0.0 };
+    let offset = masked_row_offset(data, raw.width, strip, &raw.blacklevel.as_vec(), white as f32);
+    if area.y().is_multiple_of(2) { offset } else { -offset }
+}
+
 // The demosaicer assumes the X-Trans neighborhood geometry. A 6×6
 // repeat alone is insufficient. Active-area offsets can shift the pattern.
 fn is_xtrans(cfa: &CFA) -> bool {
@@ -389,22 +440,34 @@ impl Mosaic {
         })
     }
 
-    fn analytic(&self, cfa: &CFA, colors: &PlaneColor) -> Result<Vec<u16>> {
-        let model = timing::start("denoise-analytic");
-        let filter = match self.red {
-            Some(_) => openroom_noise_reduction::denoise_bayer,
-            None => openroom_noise_reduction::denoise_xtrans,
+    fn analytic(&self, cfa: &CFA, colors: &PlaneColor, offset: f32) -> Result<Vec<u16>> {
+        use openroom_noise_reduction::{Pattern, denoise_rgb};
+        let pattern = if self.red.is_some() {
+            Pattern::Bayer
+        } else {
+            Pattern::XTrans
         };
-        let filtered = Self {
-            pixels: filter(&self.pixels, self.width, self.height)?,
-            ..*self
-        };
-        drop(model);
-        let _interpolation = timing::start("denoise-demosaic");
-        // Use the same interpolation and rounding as the untreated reference.
-        let mut rgb = vec![0; self.width * self.height * 3];
-        filtered.blend_with_original(cfa, colors, &mut rgb, 0, None);
-        Ok(rgb)
+        let mut stage = timing::start("denoise-analytic");
+        denoise_rgb(&self.pixels, self.width, self.height, pattern, |mut pixels| {
+            // Correct only the estimate, never the original used for comparison.
+            if offset != 0.0 {
+                for (y, row) in pixels.chunks_exact_mut(self.width).enumerate() {
+                    let shift = if y % 2 == 0 { offset } else { -offset };
+                    for v in row {
+                        *v = (*v + (1.0 - *v) * shift).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            drop(stage.take());
+            let interpolation = timing::start("denoise-demosaic");
+            let filtered = Self { pixels, ..*self };
+            // Use the same interpolation and rounding as the untreated reference.
+            let mut rgb = vec![0; self.width * self.height * 3];
+            filtered.blend_with_original(cfa, colors, &mut rgb, 0, None);
+            drop(interpolation);
+            stage = timing::start("denoise-color");
+            rgb
+        })
     }
 }
 
@@ -490,6 +553,7 @@ pub(super) fn denoise(
     let mut mosaic = Mosaic::from_raw(&raw, area, analytic && strength > 0)?;
     ensure!(mosaic.red.is_none() == xtrans, "RAW sensor pattern changed");
     ensure!(!xtrans || area.width().min(area.height()) >= 64, "X-Trans active area too small");
+    let offset = if analytic && !xtrans && strength > 0 { row_offset(&raw, area) } else { 0.0 };
     raw.data = RawImageData::Integer(Vec::new());
     let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
         bail!("Expected a RAW mosaic");
@@ -506,7 +570,7 @@ pub(super) fn denoise(
         (pixels, 0, "cached".into())
     } else {
         let inference = if analytic {
-            (mosaic.analytic(&cfa, &config.colors)?, 0, provider.to_owned())
+            (mosaic.analytic(&cfa, &config.colors, offset)?, 0, provider.to_owned())
         } else {
             let _inference = timing::start("denoise-ai");
             mosaic.infer_onnx(provider)?
@@ -620,6 +684,23 @@ fn write_linear_dng(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denoise_row_offset_requires_two_consistent_masked_sections() {
+        let strip = Rect::new(Point::new(4, 1), Dim2::new(32, 256));
+        let levels = [2032., 2032., 2064., 2064.];
+        let mut data = vec![2048; 40 * 257];
+        let offset = |data: &[u16], levels: &[f32]| masked_row_offset(data, 40, &strip, levels, 10240.);
+        assert_eq!(offset(&data, &levels), -8.0 / 8192.0);
+        assert_eq!(offset(&data, &[2032., 2064., 2064., 2064.]), 0.0);
+        assert_eq!(offset(&data[..40 * 256], &levels), 0.0);
+        for row in data.chunks_exact_mut(40).skip(129).step_by(2) {
+            row.fill(2080);
+        }
+        assert_eq!(offset(&data, &levels), 0.0);
+        data.fill(0);
+        assert_eq!(offset(&data, &levels), 0.0);
+    }
 
     #[test]
     fn xtrans_requires_the_sensor_pattern_even_after_cropping() {

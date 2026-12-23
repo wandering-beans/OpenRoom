@@ -179,6 +179,12 @@ pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, t
             }
             std::fs::write(path.join("settings.json"), settings.catalog_recipe()?)?;
             let mut command = std::process::Command::new(media::worker_executable()?);
+            // This one-shot worker renders both previews after freeing its RAW
+            // buffers. Let macOS reclaim those large blocks between stages.
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("MallocLargeCache").is_none() {
+                command.env("MallocLargeCache", "0");
+            }
             command
                 .arg("--ai-denoise-session")
                 .arg(&request.source)

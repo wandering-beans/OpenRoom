@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 from time import perf_counter
 
@@ -23,6 +24,9 @@ def digest(path):
 
 def call(binary, *args, timings=None):
     env = os.environ.copy()
+    # Match the app's one-shot worker for both methods.
+    if sys.platform == 'darwin' and args and args[0] == '--ai-denoise-session':
+        env.setdefault('MallocLargeCache', '0')
     if timings:
         env['AE_PREVIEW_TIMINGS'] = str(timings)
     start = perf_counter()

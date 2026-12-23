@@ -6,6 +6,11 @@ pub(super) struct Noise {
 }
 
 impl Noise {
+    // 2.5% RMS on a midtone marks the onset of the high-noise model.
+    pub fn midtone_power(&self) -> f32 {
+        self.variance(0.18) / 0.025_f32.powi(2)
+    }
+
     pub fn variance(&self, mean: f32) -> f32 {
         self.shot * mean.max(0.0) + self.read
     }
@@ -107,24 +112,54 @@ impl Noise {
                 quiet += usize::from(v < 0.363 * (shot * x + read));
             }
         }
-        // Under the fitted model only 1% of probes should be this quiet.
-        // Test the full signal-dependent fit first to protect real read noise.
-        if levels.len() >= 256 && quiet as f32 > 0.035 * levels.len() as f32 {
+        let mut ratios: Vec<_> = points.iter().map(|&(x, y)| y / x.max(1e-6)).collect();
+        let mut fit = Self {
+            shot: shot.min(median(&mut ratios)).min(0.02),
+            read: read.min(0.0004),
+        };
+        // Only 1% should be this quiet. A correlated sensor can also widen
+        // the tail, so phase in the texture correction between 3.5% and 7%.
+        let limit = 0.035 * levels.len() as f32;
+        if levels.len() >= 256 && quiet as f32 > limit {
             levels.sort_unstable_by(f32::total_cmp);
             // For pure noise q01 / mean ~ 0.363 and q10 / q01 ~ 1.60
             // with 16 independent samples. A wider tail reduces confidence.
             let q01 = levels[levels.len() / 100];
             let q10 = levels[levels.len() / 10];
             let confidence = (1.60 * q01 / q10.max(1e-12)).min(1.0);
-            return Self {
-                shot: (q01 / 0.363 * confidence.powi(2)).min(0.01),
-                read: 0.0,
-            };
+            let corrected = (q01 / 0.363 * confidence.powi(2)).min(0.01);
+            let weight = (quiet as f32 / limit - 1.0).min(1.0).powi(2);
+            fit.shot = (1.0 - weight) * fit.shot + weight * corrected;
+            fit.read *= 1.0 - weight;
         }
-        let mut ratios: Vec<_> = points.iter().map(|&(x, y)| y / x.max(1e-6)).collect();
-        Self {
-            shot: shot.min(median(&mut ratios)).min(0.02),
-            read: read.min(0.0004),
-        }
+        fit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Noise;
+
+    #[test]
+    fn a_small_quiet_tail_does_not_discard_the_read_noise() {
+        let fit = |quiet| {
+            let mut probes = Vec::new();
+            for bin in 1..=24 {
+                let x = bin as f32 / 32.0;
+                for i in 0..256 {
+                    let power = if i < quiet { 0.28 } else { 0.744 };
+                    probes.push((x, power * (0.004 * x + 0.00003)));
+                }
+            }
+            Noise::fit(&mut probes)
+        };
+        let base = fit(8);
+        let near = fit(10);
+        let textured = fit(20);
+        assert!(
+            near.read > base.read * 0.95 && near.shot > base.shot * 0.95,
+            "{near:?}"
+        );
+        assert!(textured.shot < base.shot * 0.5 && textured.read == 0.0);
     }
 }
