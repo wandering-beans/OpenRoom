@@ -1,4 +1,4 @@
-//! OpenRoom's ONNX Runtime model cache. The system's Core ML cache is separate.
+//! Retire only orphaned caches left by older OpenRoom versions.
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,28 +21,6 @@ fn model_key(model: &Path) -> io::Result<String> {
     let mut digest = Sha256::new();
     io::copy(&mut File::open(model)?, &mut digest)?;
     Ok(format!("{:x}", digest.finalize()))
-}
-
-pub(super) fn in_use() -> Result<File> {
-    let root = root()?;
-    fs::create_dir_all(&root)?;
-    let guard = File::open(root)?;
-    guard.lock_shared()?;
-    Ok(guard)
-}
-
-pub(super) fn prepare(model: &Path) -> Result<(PathBuf, File)> {
-    let directory = root()?.join(model_key(model)?);
-    fs::create_dir_all(&directory)?;
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(directory.join(".compile.lock"))?;
-    lock.lock()?;
-    Ok((directory, lock))
 }
 
 pub(crate) fn cleanup() {

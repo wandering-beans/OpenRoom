@@ -163,7 +163,6 @@ jobs:
           $env:OPENROOM_TEST_CLI = (Resolve-Path target/debug/openroomctl.exe).Path
           cargo test -p openroom-desktop -p openroomctl --locked
       - run: python scripts/test-highlight-recovery.py target/debug/openroom-desktop.exe
-      - run: python scripts/prepare-ai-denoise.py
       - run: python scripts/test-ai-denoise-worker.py target/debug/openroom-desktop.exe
       - name: Verify RAW preview reuse after a folder rename
         run: |

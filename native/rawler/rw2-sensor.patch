@@ -1,0 +1,172 @@
+diff --git a/src/decoders/rw2.rs b/src/decoders/rw2.rs
+index 58ff239..3453576 100644
+--- a/src/decoders/rw2.rs
++++ b/src/decoders/rw2.rs
+@@ -177,11 +177,11 @@ impl<'a> Decoder for Rw2Decoder<'a> {
+     );
+ 
+     let cpp = 1;
+-    let blacklevel = self.get_blacklevel()?;
+     let mut camera = self.camera.clone();
+     if let Some(cfa) = self.get_cfa()? {
+       camera.cfa = cfa;
+     }
++    let blacklevel = self.get_blacklevel(&camera.cfa)?;
+     let photometric = RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&camera));
+     let mut img = RawImage::new(camera, image, cpp, normalize_wb(self.get_wb()?), photometric, blacklevel, None, dummy);
+ 
+@@ -260,7 +260,7 @@ impl<'a> Rw2Decoder<'a> {
+     }
+   }
+ 
+-  fn get_blacklevel(&self) -> Result<Option<BlackLevel>> {
++  fn get_blacklevel(&self, cfa: &CFA) -> Result<Option<BlackLevel>> {
+     // A +15 offset is required if the PanasonicTag::RawDataOffset tag is not present, or if the version is <=4.
+     let raw_format = self.tiff.get_entry(PanasonicTag::RawFormat).map(|e| e.force_u16(0)).unwrap_or(0);
+     let offset = if !self.tiff.has_entry(PanasonicTag::RawDataOffset) || raw_format <= 4 {
+@@ -273,12 +273,7 @@ impl<'a> Rw2Decoder<'a> {
+       let r = fetch_tiff_tag!(self.tiff, PanasonicTag::BlackLevelRed).force_u16(0);
+       let g = fetch_tiff_tag!(self.tiff, PanasonicTag::BlackLevelGreen).force_u16(0);
+       let b = fetch_tiff_tag!(self.tiff, PanasonicTag::BlackLevelBlue).force_u16(0);
+-      Ok(Some(BlackLevel::new(
+-        &[r + offset, g + offset, g + offset, b + offset],
+-        self.camera.cfa.width,
+-        self.camera.cfa.height,
+-        1,
+-      )))
++      Ok(Some(rw2_blacklevel(cfa, [r, g, b], offset)?))
+     } else {
+       Ok(None)
+     }
+@@ -381,6 +376,15 @@ impl<'a> Rw2Decoder<'a> {
+   }
+ }
+ 
++// RW2 stores one black level per color. BlackLevel uses sensor positions in row order.
++fn rw2_blacklevel(cfa: &CFA, rgb: [u16; 3], offset: u16) -> Result<BlackLevel> {
++  if (cfa.width, cfa.height) != (2, 2) || !cfa.is_rgb() {
++    return Err("RW2: Expected an RGB Bayer pattern for black levels".into());
++  }
++  let levels: [u32; 4] = std::array::from_fn(|i| u32::from(rgb[cfa.color_at(i / 2, i % 2)]) + u32::from(offset));
++  Ok(BlackLevel::new(&levels, 2, 2, 1))
++}
++
+ fn normalize_wb(raw_wb: [f32; 4]) -> [f32; 4] {
+   log::debug!("RW2 raw wb: {:?}", raw_wb);
+   let div = raw_wb[1];
+@@ -460,3 +464,23 @@ pub enum CameraIfdTag {
+   LensTypeMake = 0x1201,
+   LensTypeModel = 0x1202,
+ }
++
++#[cfg(test)]
++mod tests {
++  use super::*;
++
++  #[test]
++  fn black_levels_follow_the_file_cfa_with_or_without_the_legacy_offset() {
++    for (pattern, expected) in [
++      ("RGGB", [136, 131, 131, 138]),
++      ("GRBG", [131, 136, 138, 131]),
++      ("GBRG", [131, 138, 136, 131]),
++      ("BGGR", [138, 131, 131, 136]),
++    ] {
++      for offset in [0, 15] {
++        let levels = rw2_blacklevel(&CFA::new(pattern), [136, 131, 138], offset).unwrap();
++        assert_eq!(levels.as_bayer_array(), expected.map(|v| f32::from(v + offset)), "{pattern}");
++      }
++    }
++  }
++}
+diff --git a/src/decoders/rw2/v4decompressor.rs b/src/decoders/rw2/v4decompressor.rs
+index 2d2e205..0c1afe1 100644
+--- a/src/decoders/rw2/v4decompressor.rs
++++ b/src/decoders/rw2/v4decompressor.rs
+@@ -76,7 +76,14 @@ impl<'a> BitPump for BitPumpPanasonic<'a> {
+     if self.split {
+       byte = (byte + 0x4000 - 0x2008) % 0x4000;
+     }
+-    let bits = LEu16(self.buffer, byte as usize + self.pos - 0x4000) as u32;
++    // A split block is rotated. A sample spanning the last byte continues
++    // at the start of this block, even if another block follows it.
++    let base = self.pos - 0x4000;
++    let bits = if byte == 0x3fff {
++      u16::from_le_bytes([self.buffer[base + 0x3fff], self.buffer[base]])
++    } else {
++      LEu16(self.buffer, base + byte as usize)
++    } as u32;
+     (bits >> ((self.nbits - num) & 7)) & (0x0ffffffffu32 >> (32 - num))
+   }
+ 
+@@ -84,3 +91,20 @@ impl<'a> BitPump for BitPumpPanasonic<'a> {
+     self.nbits -= num;
+   }
+ }
++
++#[cfg(test)]
++mod tests {
++  use super::*;
++
++  #[test]
++  fn split_sample_wraps_inside_its_own_block() {
++    let mut input = [0_u8; 0x4001];
++    input[0] = 0x0d;
++    input[0x3fff] = 0xe0;
++    input[0x4000] = 0x05; // The next block must not affect this sample.
++    let mut pump = BitPumpPanasonic::new(&input, true);
++    pump.get_bits(4);
++    pump.consume_bits(0x2007 * 8);
++    assert_eq!(pump.get_bits(8), 0xde);
++  }
++}
+diff --git a/src/decoders/rw2/v6decompressor.rs b/src/decoders/rw2/v6decompressor.rs
+index 5396b38..9f23d98 100644
+--- a/src/decoders/rw2/v6decompressor.rs
++++ b/src/decoders/rw2/v6decompressor.rs
+@@ -137,17 +137,10 @@ pub(crate) fn decode_panasonic_v6(buf: &[u8], width: usize, height: usize, bps:
+               epixel = nonzero[pix % 2];
+             }
+           }
+-          let spix = (epixel as i32).wrapping_sub(0xf);
+-          if spix <= spix_compare {
+-            out[pix] = (spix & spix_compare) as u16;
+-          } else {
+-            // FIXME: this is a convoluted way to compute zero.
+-            // What was this code trying to do, actually?
+-            epixel = ((epixel as i32).wrapping_add(0x7ffffff1) >> 0x1f) as u16;
+-            //epixel = static_cast<int>(epixel + 0x7ffffff1) >> 0x1f;
+-            //out(row, col) = epixel & 0x3fff;
+-            out[pix] = (epixel & pixel_mask) as u16;
+-          }
++          // Subtract the pedestal only on output, after updating the predictor.
++          // Masking a negative result would turn a dark sample into a highlight.
++          let spix = epixel.saturating_sub(15);
++          out[pix] = if spix <= spix_compare { spix } else { pixel_mask };
+         }
+ 
+         /*
+@@ -189,3 +182,24 @@ pub(crate) fn decode_panasonic_v6(buf: &[u8], width: usize, height: usize, bps:
+     }),
+   )
+ }
++
++#[cfg(test)]
++mod tests {
++  use super::decode_panasonic_v6;
++
++  #[test]
++  fn pedestal_subtraction_does_not_turn_shadows_into_highlights() {
++    for (bits, width) in [(12, 14), (14, 11)] {
++      let max = (1_u16 << bits) - 1;
++      // The first two absolute samples occupy the high bits of a V6 block.
++      for (a, b, expected) in [(0_u16, 0, [0, 0]), (1, 14, [0, 0]), (15, 16, [0, 1]), (256, max, [241, max - 15])] {
++        let block = (u128::from(a) << (128 - bits)) | (u128::from(b) << (128 - 2 * bits));
++        let decoded = decode_panasonic_v6(&block.to_le_bytes(), width, 1, bits, false).unwrap();
++        assert_eq!(&decoded.pixels()[..2], &expected);
++        if (a, b) == (0, 0) {
++          assert!(decoded.pixels().iter().all(|&x| x == 0));
++        }
++      }
++    }
++  }
++}

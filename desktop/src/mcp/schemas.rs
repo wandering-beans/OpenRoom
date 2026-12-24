@@ -113,7 +113,7 @@ fn build_tools() -> Vec<Tool> {
             json!({"id":id}), vec!["id"]),
         ("rename_history", "Rename an existing development history entry.",
             json!({"id":id,"photo_id":id,"name":text}), vec!["id", "photo_id", "name"]),
-        ("start_denoise", "Start a Bayer RAW AI denoise trial on a supported installation. Poll get_job. Each new trial replaces the previous MCP trial.",
+        ("start_denoise", "Start a local, RAW denoise trial for Bayer or X-Trans. No trained weights are used. Poll get_job. Each new trial replaces the previous MCP trial.",
             json!({"id":id,"strength":{"type":"integer","minimum":0,"maximum":100}}), vec!["id"]),
         ("denoise_comparison", "Return the before or after image from the completed denoise trial.",
             json!({"token":text,"image":{"enum":["before","after"]}}), vec!["token", "image"]),

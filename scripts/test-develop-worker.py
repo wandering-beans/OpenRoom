@@ -30,28 +30,30 @@ def tiff_tags(path):
                 (struct.unpack(endian + 'HHII', stream.read(12)) for _ in range(count))}
 
 
+def float_cache_samples(path):
+    tags = tiff_tags(path)
+    assert tags[259][2] == 1, 'Expected uncompressed TIFF'
+    data = path.read_bytes()
+    endian = '<' if data[:2] == b'II' else '>'
+    def values(tag):
+        kind, count, value = tags[tag]
+        assert kind in (3, 4)
+        code, size = ('H', 2) if kind == 3 else ('I', 4)
+        packed = struct.pack(endian + 'I', value) if count * size <= 4 else data[value:value + count * size]
+        return struct.unpack_from(endian + code * count, packed)
+    assert all(v == 32 for v in values(258)) and all(v == 3 for v in values(339))
+    pixels = array.array('f')
+    for offset, count in zip(values(273), values(279)):
+        pixels.frombytes(data[offset:offset + count])
+    if (endian == '<') != (sys.byteorder == 'little'):
+        pixels.byteswap()
+    return pixels
+
+
 def float_cache_difference(reference, actual):
     if digest(reference) == digest(actual):
         return 0.0
-    def samples(path):
-        tags = tiff_tags(path)
-        assert tags[259][2] == 1, 'Expected uncompressed TIFF'
-        data = path.read_bytes()
-        endian = '<' if data[:2] == b'II' else '>'
-        def values(tag):
-            kind, count, value = tags[tag]
-            assert kind in (3, 4)
-            code, size = ('H', 2) if kind == 3 else ('I', 4)
-            packed = struct.pack(endian + 'I', value) if count * size <= 4 else data[value:value + count * size]
-            return struct.unpack_from(endian + code * count, packed)
-        assert all(v == 32 for v in values(258)) and all(v == 3 for v in values(339))
-        pixels = array.array('f')
-        for offset, count in zip(values(273), values(279)):
-            pixels.frombytes(data[offset:offset + count])
-        if (endian == '<') != (sys.byteorder == 'little'):
-            pixels.byteswap()
-        return pixels
-    expected, found = samples(reference), samples(actual)
+    expected, found = float_cache_samples(reference), float_cache_samples(actual)
     assert len(expected) == len(found)
     assert all(math.isfinite(v) for v in found)
     return max(abs(a - b) for a, b in zip(expected, found))

@@ -38,7 +38,7 @@ export interface McpStatus {
 export interface DenoisePreview {
   before: string;
   after: string;
-  metrics: { provider: 'none' | 'cached' | 'cpu' | 'coreml' | 'directml' | 'webgpu'; tiles: number; denoise_ms: number; peak_rss_bytes: number | null; swap_delta_bytes: number | null };
+  metrics: { provider: 'none' | 'cached' | 'analytic'; tiles: number; denoise_ms: number; peak_rss_bytes: number | null; swap_delta_bytes: number | null };
 }
 
 export interface Commands {

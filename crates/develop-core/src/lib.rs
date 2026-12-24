@@ -36,13 +36,6 @@ use orientation::orient_pixels;
 pub use mask_space::MaskSpace;
 use mask_space::CanvasMap;
 
-#[cfg(all(target_os = "linux", feature = "vulkan"))]
-pub fn has_vulkan_gpu() -> bool {
-    unsafe extern "C" {
-        fn openroom_has_vulkan_gpu() -> bool;
-    }
-    unsafe { openroom_has_vulkan_gpu() }
-}
 use std::{borrow::Cow, io::Write, path::Path, time::Instant};
 
 #[cfg(all(desktop_rtengine, feature = "rtengine"))]
@@ -1034,6 +1027,31 @@ pub fn render(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RenderedImage> {
     render_working(Cow::Borrowed(working), settings, cancelled, None, 0, None)
+}
+
+/// One-shot, full-size DNG comparison. Apply the recipe in the first native
+/// projection and free the sensor before allocating the display image.
+#[cfg(all(desktop_rtengine, feature = "rtengine"))]
+pub fn render_dng_comparison(
+    source: &Path,
+    saved: &Path,
+    settings: &Settings,
+) -> Result<RenderedImage> {
+    settings.validate()?;
+    let mut working = rtengine::prepare_export(source, settings, None)?;
+    if source != saved && settings.film_look.is_some() {
+        // The uncompressed working copy has different bytes, but the film
+        // pattern must match the file that will be reopened after saving.
+        working.info.grain_seed = film::source_seed(saved)?;
+    }
+    render_working(
+        Cow::Owned(working),
+        &rtengine::remaining(settings, true),
+        &|| false,
+        None,
+        0,
+        None,
+    )
 }
 
 fn render_working(

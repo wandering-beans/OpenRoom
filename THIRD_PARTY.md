@@ -11,7 +11,8 @@ not a claim that every listed dependency is shipped in executable form.
 - React, React DOM and Scheduler: https://github.com/facebook/react (MIT). Versions are pinned in `desktop/package-lock.json`; the macOS bundle includes their license texts in `Contents/Resources/licenses/`.
 - Vite (MIT), TypeScript (Apache-2.0), and Playwright (Apache-2.0) are development and test tools. They are not shipped as application runtimes.
 
-- rawler 0.8.0 (source in `native/rawler`, local changes in `OPENROOM_PATCH.txt` and `no-prefetch.patch`): https://github.com/dnglab/dnglab/tree/main/rawler — LGPL-2.1 (see upstream LICENSE).
+- rawler 0.8.0 (source in `native/rawler`, local changes in `OPENROOM_PATCH.txt` and the accompanying `.patch` files): https://github.com/dnglab/dnglab/tree/main/rawler — LGPL-2.1 (see upstream LICENSE).
+- ticoraw 0.2.0 decodes Nikon High Efficiency NEFs for regular development and denoising. See [upstream notes](https://github.com/lukaj99/ticoraw#patent-notice) and [license texts](licenses/rust/ticoraw-0.2.0).
 - libheif / libheif-rs: https://github.com/strukturag/libheif and https://github.com/Cykooz/libheif-rs . Rust wrapper uses the system libheif API (minimum 1.17).
 - HEVC decode: libde265 https://github.com/strukturag/libde265 .
 
@@ -176,7 +177,3 @@ Before distributing the linked application, provide its complete corresponding s
 and the covered libraries' corresponding source, exact revisions, local modifications,
 build/install scripts, notices and applicable relinking materials. The bundled pin,
 patch and notice inventory alone are not complete corresponding source.
-
-## AI denoise
-
-OpenRoom uses Benoit Brummer's RawNIND UtNet2 Bayer model under GPL-3.0. The model and Microsoft ONNX Runtime 1.23.2 are downloaded and verified during the macOS arm64, Windows x64 and Ubuntu x86_64 builds. The Windows and Ubuntu builds use the native libraries from Microsoft’s onnxruntime-node 1.23.2 package. Windows also ships DirectML 1.15.4 and the app-local Microsoft Visual C++ runtime required by ONNX Runtime. [DirectML notices](licenses/native/directml-1.15.4/) · [Native runtime package](https://www.npmjs.com/package/onnxruntime-node/v/1.23.2). Inference runs locally. The installer pins both the archive and extracted file hashes. [RawNIND](https://github.com/trougnouf/rawnind_jddc) · [darktable ONNX export](https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind) · [ONNX Runtime notices](licenses/native/onnxruntime-1.23.2/ThirdPartyNotices.txt)

@@ -13,7 +13,7 @@ on:
       - .github/workflows/ubuntu-release-build.yml
       - crates/develop-core/**
       - scripts/build-ubuntu.sh
-      - scripts/prepare-ai-denoise.py
+      - crates/noise-reduction/**
       - scripts/test-ai-denoise-worker.py
       - desktop/src/ai_denoise*
       - desktop/src/ai_denoise/**
@@ -70,7 +70,7 @@ jobs:
           python3 scripts/test-highlight-recovery.py target/release/openroom-desktop
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -f "$VK_ICD_FILENAMES"
-          VK_DRIVER_FILES="$VK_ICD_FILENAMES" python3 scripts/test-ai-denoise-worker.py target/release/openroom-desktop --software-vulkan
+          VK_DRIVER_FILES="$VK_ICD_FILENAMES" python3 scripts/test-ai-denoise-worker.py target/release/openroom-desktop
           unset VK_ICD_FILENAMES
           cargo test --locked --manifest-path crates/develop-core/Cargo.toml
           OPENROOM_TEST_CLI="$PWD/dist/ubuntu/openroomctl" xvfb-run -a cargo test -p openroom-desktop -p openroomctl --locked
@@ -112,6 +112,7 @@ jobs:
           "$image" --appimage-extract >/dev/null
           test -s squashfs-root/usr/share/openroom/rtengine/camconst.json
           test -s squashfs-root/usr/share/doc/openroom/LICENSE
+          test ! -e squashfs-root/usr/share/openroom/ai-denoise
           test -s squashfs-root/usr/lib/libopenroom_rtengine.so
           squashfs-root/usr/bin/openroomctl --version
           export APPIMAGE_EXTRACT_AND_RUN=1
@@ -120,7 +121,7 @@ jobs:
           echo "$NEF_SHA  /tmp/写真/nikon.nef" | sha256sum -c -
           mkdir /tmp/denoise
           "$image" --ai-denoise /tmp/写真/nikon.nef /tmp/denoise auto --crop > /tmp/denoise.json
-          python3 -c 'import json; m=json.load(open("/tmp/denoise.json")); assert m["tiles"] == 1 and m["provider"] in ("cpu", "webgpu"), m'
+          python3 -c 'import json; m=json.load(open("/tmp/denoise.json")); assert m["tiles"] == 0 and m["provider"] == "analytic", m'
           test -s /tmp/denoise/result.dng
           "$image" --develop-base /tmp/写真/nikon.nef /tmp/base.tif 1600 > /tmp/base.json
           python3 -c 'import json; d=json.load(open("/tmp/base.json")); assert d["source_kind"] == "raw-rtengine-linear" and max(d["width"], d["height"]) == 1600, d'

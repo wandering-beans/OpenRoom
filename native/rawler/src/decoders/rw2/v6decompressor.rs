@@ -137,17 +137,10 @@ pub(crate) fn decode_panasonic_v6(buf: &[u8], width: usize, height: usize, bps: 
               epixel = nonzero[pix % 2];
             }
           }
-          let spix = (epixel as i32).wrapping_sub(0xf);
-          if spix <= spix_compare {
-            out[pix] = (spix & spix_compare) as u16;
-          } else {
-            // FIXME: this is a convoluted way to compute zero.
-            // What was this code trying to do, actually?
-            epixel = ((epixel as i32).wrapping_add(0x7ffffff1) >> 0x1f) as u16;
-            //epixel = static_cast<int>(epixel + 0x7ffffff1) >> 0x1f;
-            //out(row, col) = epixel & 0x3fff;
-            out[pix] = (epixel & pixel_mask) as u16;
-          }
+          // Subtract the pedestal only on output, after updating the predictor.
+          // Masking a negative result would turn a dark sample into a highlight.
+          let spix = epixel.saturating_sub(15);
+          out[pix] = if spix <= spix_compare { spix } else { pixel_mask };
         }
 
         /*
@@ -188,4 +181,25 @@ pub(crate) fn decode_panasonic_v6(buf: &[u8], width: usize, height: usize, bps: 
       Ok(())
     }),
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::decode_panasonic_v6;
+
+  #[test]
+  fn pedestal_subtraction_does_not_turn_shadows_into_highlights() {
+    for (bits, width) in [(12, 14), (14, 11)] {
+      let max = (1_u16 << bits) - 1;
+      // The first two absolute samples occupy the high bits of a V6 block.
+      for (a, b, expected) in [(0_u16, 0, [0, 0]), (1, 14, [0, 0]), (15, 16, [0, 1]), (256, max, [241, max - 15])] {
+        let block = (u128::from(a) << (128 - bits)) | (u128::from(b) << (128 - 2 * bits));
+        let decoded = decode_panasonic_v6(&block.to_le_bytes(), width, 1, bits, false).unwrap();
+        assert_eq!(&decoded.pixels()[..2], &expected);
+        if (a, b) == (0, 0) {
+          assert!(decoded.pixels().iter().all(|&x| x == 0));
+        }
+      }
+    }
+  }
 }

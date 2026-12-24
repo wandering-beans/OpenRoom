@@ -56,7 +56,7 @@ impl Catalog {
             } else {
                 format!("-{n}")
             };
-            record.name = format!("{stem}-AI-Denoise{suffix}.dng");
+            record.name = format!("{stem}-Analytic-Denoise{suffix}.dng");
             let path = parent.join(&record.name);
             record.path = path
                 .strip_prefix(&root.path)?
@@ -74,7 +74,7 @@ impl Catalog {
             }
             let copy_id = insert_file(&tx, root.id, &record)?;
             let edit = HistoryEdit {
-                label: "AIノイズ除去".into(),
+                label: "ノイズ除去（数理モデル）".into(),
                 recipe: recipe.into(),
             };
             Self::store_develop_steps(tx.savepoint()?, copy_id, &[edit], 0, false)?;
@@ -119,16 +119,17 @@ mod tests {
         let recipe = r#"{"version":1,"exposure":1}"#;
         catalog.save_develop_recipe(id, recipe, 0)?;
         let before = catalog.develop_history(id, None)?.len();
-        fs::write(photos.join("image-AI-Denoise.dng"), b"unrelated")?;
+        fs::write(photos.join("image-Analytic-Denoise.dng"), b"unrelated")?;
         assert!(catalog.save_denoised_copy(id, &raw, &staged, "{}").is_err());
         assert_eq!(catalog.count(&Query::default())?, 1);
-        assert!(!photos.join("image-AI-Denoise-2.dng").exists());
+        assert!(!photos.join("image-Analytic-Denoise-2.dng").exists());
         let copy = catalog.save_denoised_copy(id, &raw, &staged, recipe)?;
         assert_ne!(id, copy);
+        assert_eq!(catalog.develop_history(copy, None)?[0].label, "ノイズ除去（数理モデル）");
         let destination = catalog.source_path(copy)?;
-        assert!(destination.ends_with("image-AI-Denoise-2.dng"));
+        assert!(destination.ends_with("image-Analytic-Denoise-2.dng"));
         assert_eq!(fs::read(destination)?, b"denoised");
-        assert_eq!(fs::read(photos.join("image-AI-Denoise.dng"))?, b"unrelated");
+        assert_eq!(fs::read(photos.join("image-Analytic-Denoise.dng"))?, b"unrelated");
         assert_eq!(fs::read(&raw)?, b"original");
         assert_eq!(catalog.develop_recipe(id)?, (Some(recipe.into()), 1));
         assert_eq!(catalog.develop_history(id, None)?.len(), before);

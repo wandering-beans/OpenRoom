@@ -215,8 +215,8 @@ fn nas_pipeline() {
 
 #[cfg(ai_denoise)]
 #[test]
-#[ignore = "requires AE_PREVIEW_PHOTO (Bayer RAW) and matching AE_TEST_EXECUTABLE with model"]
-fn denoise_strength_reuses_inference_and_discards_private_files() {
+#[ignore = "requires AE_PREVIEW_PHOTO (Bayer RAW) and matching AE_TEST_EXECUTABLE"]
+fn denoise_strength_reuses_filtered_pixels_and_discards_private_files() {
     use crate::ai_denoise::*;
     use tauri::Manager;
     let (_dir, state, root) = super::tests::fixture();
@@ -239,7 +239,7 @@ fn denoise_strength_reuses_inference_and_discards_private_files() {
     let first_token = "a".repeat(36);
     let next_token = "b".repeat(36);
     let first = preview(60, first_token.clone(), None);
-    assert!(first["metrics"]["tiles"].as_u64().unwrap() > 0);
+    assert_eq!(first["metrics"]["provider"], "analytic");
     let path = |frame: &serde_json::Value, name: &str| PathBuf::from(frame[name].as_str().unwrap());
     let before = std::fs::read(path(&first, "before")).unwrap();
     let first_after = crc32fast::hash(&std::fs::read(path(&first, "after")).unwrap());
@@ -253,10 +253,15 @@ fn denoise_strength_reuses_inference_and_discards_private_files() {
     // A fresh 80% trial is the reference for the exact comparison pixels.
     let fresh_token = "c".repeat(36);
     let fresh = preview(80, fresh_token.clone(), None);
-    assert!(fresh["metrics"]["tiles"].as_u64().unwrap() > 0);
+    assert_eq!(fresh["metrics"]["provider"], "analytic");
     assert!(std::fs::read(path(&fresh, "after")).unwrap() == after);
     assert!(tauri::async_runtime::block_on(accept_ai_denoise(app.state(), app.state(), id, next_token)).is_err());
-    let saved = tauri::async_runtime::block_on(accept_ai_denoise(app.state(), app.state(), id, fresh_token)).unwrap();
-    assert!(catalog.source_path(saved).unwrap().is_file());
+    let last_token = "d".repeat(36);
+    let last = preview(60, last_token.clone(), Some(fresh_token));
+    assert_eq!(last["metrics"]["provider"], "cached");
+    assert_eq!(crc32fast::hash(&std::fs::read(path(&last, "after")).unwrap()), first_after);
     assert!(!path(&fresh, "after").parent().unwrap().exists());
+    let saved = tauri::async_runtime::block_on(accept_ai_denoise(app.state(), app.state(), id, last_token)).unwrap();
+    assert!(catalog.source_path(saved).unwrap().is_file());
+    assert!(!path(&last, "after").parent().unwrap().exists());
 }

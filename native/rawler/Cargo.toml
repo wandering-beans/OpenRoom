@@ -132,6 +132,10 @@ features = ["derive"]
 [dependencies.thiserror]
 version = "2.0"
 
+[dependencies.ticoraw]
+version = "0.2"
+optional = true
+
 [dependencies.toml]
 version = "0.8"
 

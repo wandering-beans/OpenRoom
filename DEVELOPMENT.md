@@ -149,44 +149,25 @@ node scripts/test-desktop-ui.cjs
 
 依存ライブラリの出典と配布時の注意は[THIRD_PARTY.md](THIRD_PARTY.md)を参照してください。
 
-## AIノイズ除去
+## ノイズ除去
 
-現像画面の「ディテール」から「AIノイズ除去」を開き、「ノイズ除去の強さ」を決めて「実行」を押します。0%ではデモザイクのみ、100%（初期値）では従来どおりのAI処理になります。中間の値では、デモザイクした原画像とAI処理後の画像を、現像前のリニアRGBで混ぜます。強さを変更したら再度「実行」を押すと、その結果を比較・保存できます。「処理前」には現在の現像設定が反映されます。比較画像の同じ位置を等倍で切り替えられます。「採用して保存」を押すと、元のRAWと同じフォルダーに16ビットのリニアDNGができます。元の写真と編集履歴は保持されます。新しい写真には現在の現像設定を引き継ぎ、輝度・カラーノイズ低減を0にします。
+0.7.38から、現像画面の「ディテール」→「AIノイズ除去…」でOpenRoomの数理モデルを使います。ボタンの名前と操作方法は従来どおりです。BayerとX-Trans配列のRAWに対応し、写真ごとにノイズの量を推定してCPUで処理します。学習済みの重みや推論ライブラリのダウンロードは不要です。[処理の仕組みと実写での比較](docs/noise-reduction-plan.md)も参照してください。
 
-開発ビルドでは最初に `python3 scripts/prepare-ai-denoise.py` を実行してください。パッケージ作成時にはこのスクリプトが自動で動きます。撮影データの読み込みから推論、プレビューの生成まで、すべて端末内で行います。
+強さを選んで「実行」を押すと、現在の現像設定を反映した処理前後の画像を等倍で比較できます。強さ0%では色補間だけを行い、100%（初期値）ではノイズ除去の結果をそのまま使います。強さを下げると、色の斑点が目立たないように元の明暗の変化を優先して戻します。同じ写真で強さを変えて再度「実行」を押すと、処理済みの画素を再利用します。
 
-Apple Silicon版は起動後に、`~/Library/Caches/local.openroom.desktop/coreml/` をバックグラウンドで整理します。ローカルの保存先からモデルがなくなった場合は、そのモデルのキャッシュを削除します。同じ場所でモデルを更新した場合は、新しいモデルのキャッシュを確認できてから旧版を削除します。AI処理で使用中のキャッシュ、`/Volumes/` 以下のモデルのキャッシュ、macOSが管理する推論用キャッシュは残します。
+「採用して保存」を押すと、元のRAWと同じフォルダーに16ビットのリニアDNGを保存します。ファイル名の末尾は `-Analytic-Denoise.dng` で、同名の写真があれば連番を付けます。元の写真と編集履歴、旧版で作ったDNGは保持します。新しい写真には現在の現像設定を引き継ぎ、輝度とカラーのノイズ低減を0にします。
 
-RawNIND UtNet2のBayer版は、RGGB順にまとめた512×512画素の4チャンネル入力から、1024×1024画素のカメラRGBを生成します。各辺で128画素を重ね代として取り、中央の768×768画素を使います。外周はセンサーの配色を保つように折り返し、露出の倍率は画像全体で一度だけ求めます。対応する入力は1億2,000万画素までの2×2 Bayer RAWです。Core MLではML ProgramにCPUとGPUの使用を許可し、GPUの低精度積算を無効にしています。Apple SiliconではCore ML、Windows x64ではDirectML（DirectX 12）、Ubuntu x86_64ではWebGPU（Vulkan）を優先します。対応するGPUがない場合はCPUを使います。セッションの作成や推論に失敗した場合、または出力に無効な画素値が含まれる場合は、CPUで画像全体を自動的に再処理します。モデルの配布元も、低精度演算でのオーバーフローについて説明しています。[モデル仕様](https://github.com/darktable-org/darktable-ai/tree/release-5.6.0/models/rawdenoise-nind)
+Mac版は、旧版が残したCore MLのキャッシュのうち、元のモデルがなくなったものや古いものを起動時に整理します。システムのキャッシュは変更しません。
 
-切り出しで動作を確かめるには、空の作業フォルダーを用意し、次のコマンドを実行します。`--crop` は中央の最大766×766画素を1タイルで処理します。原寸で実行するときは作業フォルダーに現像レシピ `settings.json`（例 `{"version":1,"noise_luma":25,"noise_color":25}`）を置き、`--crop` を外します。実行ごとに空の作業フォルダーを使ってください。
+ワーカーを単体で試すには空の出力先を用意します。`--crop` は中央の最大766×766画素だけを処理します。旧版の引数 `auto` と `cpu` も数理モデルを使います。結果の `provider` は通常 `analytic`、再利用時は `cached`、強さ0%では `none` です。
 
 ```sh
-mkdir trial-auto trial-cpu
-target/release/openroom-desktop --ai-denoise sample.nef trial-auto auto --crop
-target/release/openroom-desktop --ai-denoise sample.nef trial-cpu cpu --crop
+mkdir trial
+target/release/openroom-desktop --ai-denoise sample.nef trial analytic --crop
+python3 scripts/test-ai-denoise-worker.py target/release/openroom-desktop
 ```
 
-ワーカーが返すJSONの `provider` で実際に使った処理系を確認できます。GPU搭載機では `python3 scripts/test-ai-denoise-worker.py <実行ファイル> --require-gpu` で、自動選択の結果とCPU出力との差を検証できます。
-
-### M1 Mac miniでの試作結果
-
-メモリ16 GiBのM1 Mac mini（macOS 27.0）で、Nikon D750の本棚の作例を使いました。同じ構図のISO 6400とISO 100のNEFです。ISO 6400の有効領域6032×4032画素を48タイルに分けて処理しました。写真はビルドにもGitにも含めていません。[公開作例](https://www.photographyblog.com/previews/nikon_d750_photos) · [ISO 6400のNEF](https://img.photographyblog.com/reviews/nikon_d750/photos/nikon_d750_07.nef) · [ISO 100のNEF](https://img.photographyblog.com/reviews/nikon_d750/photos/nikon_d750_01.nef)
-
-最適化ビルドのOpenRoomで、実行ボタンを押してから、等倍の処理前後の画像を両方とも復号し、画面に描画できるまでを測りました。Core MLを2回、CPUを2回の順に同じRAWで実行しています。各方式の1回目と2回目は同じアプリ起動中の測定で、OSのファイルキャッシュは消去していません。メモリはワーカープロセスの最大RSS、スワップはワーカー開始時と終了時のシステム全体の使用量の差です。
-
-| 推論に使った処理系 | 等倍表示まで（1回目／2回目） | ピークRSS（1回目／2回目） | スワップ増減（1回目／2回目） |
-| --- | --- | --- | --- |
-| Core ML | 17.3秒／15.5秒 | 3537／3144 MiB | 0／0 MiB |
-| CPU | 29.5秒／31.8秒 | 3092／2942 MiB | 0／0 MiB |
-
-766×766画素の切り出しでも原寸でも、CPUとCore MLの出力差は16ビットの各色で最大1階調でした。本棚の暗部128×128画素で、8×8画素ごとの平均を引いた色差（R−G、B−G）のRMSを8ビット値で測ると、ISO 6400の無処理は14.85、輝度・カラーノイズ低減を各25にすると6.19、AI処理後は0.50でした。ISO 100の基準は1.55です。等倍では背表紙の文字は読めますが、細い輪郭は低ISOの写真よりやや柔らかく見えます。今回の被写体で確認できた細部は印刷文字です。
-
-中央付近のタイル境界を横切る切り出しを、境界の位置を変えて再処理しました。露出をそろえた16ビットRGBの平均絶対差は、境界を含む幅8画素で9.9階調、左右の比較帯の平均で18.4階調でした。この境界では目立つ筋は見えませんでした。採用後はカタログにDNGが1枚増え、元のNEFのハッシュ値と編集リビジョンは採用前と一致しました。
-
 ## 配布前の確認
-
-Apple Silicon版に同梱するONNX Runtimeには、配布元のCIがビルド時に記録したパスが857か所あります。検査では、公開wheelのライブラリとSHA-256が一致する場合に限り、そのCIアカウントのパスを別に集計します。認証情報はこのライブラリ内も含めて検査します。
 
 RAW検証用の写真はリポジトリに同梱せず、`reports/raw-heif-samples.json`に固定した公開サンプルを必要時に取得します。同梱テスト画像の出典は[fixtureの説明](crates/media-core/tests/fixtures/README.md)に記載しています。
 
@@ -221,7 +202,7 @@ macOSではインストール先と同じボリュームに新版を展開し、
 
 Windowsのアプリ内更新はNSISでインストールしたアプリから実行します。署名と形式の検証後にプレビュー用のプロセスを終了し、起動中のアプリと同じフォルダを更新先に指定します。インストーラーが起動するとアプリを終了し、更新後に自動で開きます。開発用の実行ファイルからは更新できません。
 
-Windowsのリリースビルドでは、0.7.35を既定と異なる場所にインストールし、AI用フォルダにDLLがあることを確認してから更新します。既存のショートカットのリンク先、旧実行ファイルと移動済みのDLLの削除、新版のウインドウの表示を確認します。さらに、レジストリに古いインストール先が残った状態でも同じフォルダを更新できるか検証します。
+Windowsのリリースビルドでは、0.7.35を既定と異なる場所にインストールし、AI用フォルダにDLLがあることを確認してから更新します。既存のショートカットのリンク先、旧実行ファイルと旧AIのモデル、DLLの削除、新版のウインドウの表示を確認します。さらに、レジストリに古いインストール先が残った状態でも同じフォルダを更新できるか検証します。
 
 Tauriの更新用署名と、WindowsのAuthenticode署名、macOSのDeveloper ID署名・公証は別です。WindowsインストーラーにAuthenticode署名は付けていません。現在のmacOSアプリはアドホック署名で、Developer ID署名・公証は行っていません。最初のインストール時のmacOSの確認は、更新用署名では省略されません。
 
@@ -242,7 +223,7 @@ Tauriの更新用署名と、WindowsのAuthenticode署名、macOSのDeveloper ID
 | 取り込み・索引 | `add_root`、`import_photos`、`relink_folder`、`start_scan`、`start_metadata_index`、`index_photo_colors` |
 | 整理 | `update_photo_attributes`、`update_annotations` |
 | 現像・同期 | `get_develop_settings`、`preview_photo`、`update_develop_settings`、`measure_photo`、`develop_action`、`sync_develop_settings` |
-| AIノイズ除去 | `start_denoise`、`denoise_comparison`、`finish_denoise` |
+| ノイズ除去 | `start_denoise`、`denoise_comparison`、`finish_denoise` |
 | プリセット・スナップショット | `list_presets`、`save_preset`、`apply_preset`、`preset_file`、`save_snapshot`、`list_snapshots`、`restore_snapshot`、`rename_recipe`、`delete_recipe` |
 | 履歴 | `list_develop_history`、`restore_develop_history`、`rename_history` |
 | カタログ・設定 | `backup_catalog`、`request_photo_removal`、`request_catalog_switch`、`request_update`、`preferences_action` |
@@ -256,10 +237,10 @@ Tauriの更新用署名と、WindowsのAuthenticode署名、macOSのDeveloper ID
 
 変更と画面操作は直列に処理し、実行前に現像の自動保存を完了させます。未保存のタグ・メモ、保存失敗、モーダル表示中は内容を保持してエラーを返します。画面操作の開始期限は通常30秒です。削除、カタログ切り替え、更新、環境設定の依頼では、確認やファイル選択を含めて120秒です。クライアントが依頼を取り消すか、期限内に承認されなければ実行しません。変更の保存後に画面更新だけが失敗した場合は、結果に`ui_updated: false`と`ui_error`を返します。応答を失った場合は保存済み状態を確認し、同じ変更を無条件に再送しないでください。
 
-走査・メタデータ索引・一括書き出し・AIノイズ除去はジョブIDを返します。`get_job`で完了まで確認し、結果の写真ごとのエラーも確認してください。索引作成は`query`のルート・フォルダ範囲が対象で、他の絞り込み条件は使いません。書き出しは開始時に対象と現像設定を固定し、指定した既存の絶対パスのディレクトリへ`<元の名前>-<ID>-edited.<拡張子>`で保存します。既定の出力名がすでにある場合は、その写真の失敗を返します。命名規則を指定した場合とRAWコピーでは、同名ファイルがあれば連番を付けます。中止までに保存した編集や出力は残ります。ジョブの記録は起動中に最大100件保持します。
+走査・メタデータ索引・一括書き出し・ノイズ除去はジョブIDを返します。`get_job`で完了まで確認し、結果の写真ごとのエラーも確認してください。索引作成は`query`のルート・フォルダ範囲が対象で、他の絞り込み条件は使いません。書き出しは開始時に対象と現像設定を固定し、指定した既存の絶対パスのディレクトリへ`<元の名前>-<ID>-edited.<拡張子>`で保存します。既定の出力名がすでにある場合は、その写真の失敗を返します。命名規則を指定した場合とRAWコピーでは、同名ファイルがあれば連番を付けます。中止までに保存した編集や出力は残ります。ジョブの記録は起動中に最大100件保持します。
 
 `measure_photo` はグレーポイント、フィルム下地、自動水平補正、修復ブラシの参照元を測定し、写真ID、版番号、補正値の `patch` を返します。採用する場合は、返った版番号と補正値を `update_develop_settings` に渡します。座標は左上が `[0,0]`、右下が `[1,1]` です。グレーポイントは現在の切り抜きを含む画像、フィルム下地は切り抜く前のスキャン画像で指定します。
 
-AIノイズ除去は対応環境のBayer RAWが対象です。`start_denoise` のジョブが完了すると、結果に試行を識別する `token` が入ります。同じ `token` で `denoise_comparison` に `before` と `after` を指定すると、比較用のPNGを取得できます。`finish_denoise` の `accept` は別のDNGを作成してカタログに登録し、`discard` は試行を破棄します。
+`start_denoise` はGUIと同じ数理モデルでBayerまたはX-TransのRAWを処理します。`start_denoise` のジョブが完了すると、結果に試行を識別する `token` が入ります。同じ `token` で `denoise_comparison` に `before` と `after` を指定すると、比較用のPNGを取得できます。`finish_denoise` の `accept` は別のDNGを作成してカタログに登録し、`discard` は試行を破棄します。
 
 カタログ切り替えと更新の応答は、OpenRoomで承認した依頼の受付を示します。再起動後は再接続してカタログやバージョンを確認してください。接続の停止、ポート変更、トークン再発行、自動更新の有効化もOpenRoomで確認します。

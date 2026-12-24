@@ -421,10 +421,12 @@ fn interpolate_border_pixel(input: &[f32], width: usize, height: usize, cfa: &CF
   let mut rgb = [0.0f32; 3];
   let mut count = [0u32; 3];
 
-  let y_lo = y.saturating_sub(1);
-  let y_hi = (y + 1).min(height - 1);
-  let x_lo = x.saturating_sub(1);
-  let x_hi = (x + 1).min(width - 1);
+  // At the outer edge a clipped 2×2 X-Trans neighborhood can be all green.
+  // Shift the 3×3 window inwards so each color has at least one observation.
+  let y_lo = y.saturating_sub(1).min(height.saturating_sub(3));
+  let y_hi = (y_lo + 2).min(height - 1);
+  let x_lo = x.saturating_sub(1).min(width.saturating_sub(3));
+  let x_hi = (x_lo + 2).min(width - 1);
 
   for ny in y_lo..=y_hi {
     for nx in x_lo..=x_hi {
@@ -434,11 +436,13 @@ fn interpolate_border_pixel(input: &[f32], width: usize, height: usize, cfa: &CF
     }
   }
 
-  *output.at_mut(y, x) = [
+  let pixel = output.at_mut(y, x);
+  *pixel = [
     if count[0] > 0 { rgb[0] / count[0] as f32 } else { 0.0 },
     if count[1] > 0 { rgb[1] / count[1] as f32 } else { 0.0 },
     if count[2] > 0 { rgb[2] / count[2] as f32 } else { 0.0 },
   ];
+  pixel[cfa.color_at(y, x)] = input[y * width + x];
 }
 
 #[allow(clippy::too_many_arguments)]

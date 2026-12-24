@@ -11,7 +11,7 @@ import tempfile
 
 
 def vc_runtime():
-    # The desktop app, CLI and ONNX Runtime share the release MSVC runtime.
+    # The desktop app and CLI share the release MSVC runtime.
     if os.environ.get('VCToolsRedistDir'):
         root = Path(os.environ['VCToolsRedistDir'])
     else:
@@ -30,7 +30,6 @@ def main():
         raise SystemExit('Build this installer on Windows with scripts/windows-dev.ps1 loaded.')
     root = Path(__file__).resolve().parents[1]
     subprocess.run([sys.executable, str(root / "scripts/check-lensfun-release.py")], check=True)
-    subprocess.run([sys.executable, str(root / 'scripts/prepare-ai-denoise.py')], check=True)
     result = subprocess.check_output([sys.executable, str(root / 'scripts/build-rtengine.py')], cwd=root)
     native = json.loads(result)
     target = root / '.tools/windows-bundle'
@@ -42,11 +41,7 @@ def main():
                                                    '--no-deps', '--format-version', '1'], cwd=root))
     with tempfile.TemporaryDirectory(prefix='windows-bundle-', dir=target.parent) as temporary:
         staging = Path(temporary) / 'resources'
-        assets = staging / 'ai-denoise'
-        assets.mkdir(parents=True)
-        for name in ['model_bayer.onnx', 'onnxruntime.dll', 'DirectML.dll']:
-            shutil.copy2(root / '.tools/ai-denoise' / name, assets / name)
-        # Windows resolves the desktop executable's imports before the AI worker runs.
+        staging.mkdir()
         crt = vc_runtime()
         for name in ['msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']:
             shutil.copy2(crt / name, staging / name)
@@ -58,6 +53,10 @@ def main():
         shutil.copytree(root / 'licenses', notices / 'third-party')
         for name in ['LICENSE', 'COPYRIGHT.md', 'THIRD_PARTY.md', 'DISCLAIMER.md', 'TERMS.md']:
             shutil.copy2(root / name, notices / name)
+        rawler = root / 'native/rawler'
+        shutil.copy2(rawler / 'LICENSE', notices / 'Rawler-LGPL-2.1.txt')
+        for source in [rawler / 'OPENROOM_PATCH.txt', *rawler.glob('*.patch')]:
+            shutil.copy2(source, notices / source.name)
         for name in ['source.json', 'float-preview.patch', 'metadata-time.patch', 'lens-candidates.patch',
                      'preview-region.patch', 'lens-map.patch', 'lens-batch.patch', 'denoise-region.patch',
                      'decoded-thumbnail.patch', 'mosaic-prepare.patch', 'amaze-tiles.patch',

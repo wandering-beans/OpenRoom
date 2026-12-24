@@ -571,7 +571,7 @@ impl Operations {
                 struct Input { id: i64, strength: Option<u8> }
                 let input: Input = serde_json::from_value(args)?;
                 let strength = input.strength.unwrap_or(100);
-                ensure!(crate::ai_denoise::SUPPORTED && strength <= 100, "Unsupported AI denoise request");
+                ensure!(crate::ai_denoise::SUPPORTED && strength <= 100, "Unsupported denoise request");
                 self.jobs.start("denoise", self.app.clone(), move |cancel, _| {
                     let (recipe, revision) = operations.state.with_catalog(|catalog| settings(catalog, input.id))?;
                     let token = format!("mcp-{:032x}", rand::random::<u128>());

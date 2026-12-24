@@ -76,11 +76,35 @@ impl<'a> BitPump for BitPumpPanasonic<'a> {
     if self.split {
       byte = (byte + 0x4000 - 0x2008) % 0x4000;
     }
-    let bits = LEu16(self.buffer, byte as usize + self.pos - 0x4000) as u32;
+    // A split block is rotated. A sample spanning the last byte continues
+    // at the start of this block, even if another block follows it.
+    let base = self.pos - 0x4000;
+    let bits = if byte == 0x3fff {
+      u16::from_le_bytes([self.buffer[base + 0x3fff], self.buffer[base]])
+    } else {
+      LEu16(self.buffer, base + byte as usize)
+    } as u32;
     (bits >> ((self.nbits - num) & 7)) & (0x0ffffffffu32 >> (32 - num))
   }
 
   fn consume_bits(&mut self, num: u32) {
     self.nbits -= num;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn split_sample_wraps_inside_its_own_block() {
+    let mut input = [0_u8; 0x4001];
+    input[0] = 0x0d;
+    input[0x3fff] = 0xe0;
+    input[0x4000] = 0x05; // The next block must not affect this sample.
+    let mut pump = BitPumpPanasonic::new(&input, true);
+    pump.get_bits(4);
+    pump.consume_bits(0x2007 * 8);
+    assert_eq!(pump.get_bits(8), 0xde);
   }
 }

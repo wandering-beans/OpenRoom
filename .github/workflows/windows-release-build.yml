@@ -115,6 +115,7 @@ jobs:
           foreach ($dll in $runtime) {
             if (-not (Test-Path (Join-Path $ai $dll) -PathType Leaf)) { throw "Legacy runtime missing: $dll" }
           }
+          $obsolete = 'model_bayer.onnx', 'onnxruntime.dll', 'DirectML.dll'
           Set-Content (Join-Path $ai 'keep.txt') 'untouched'
           foreach ($fromLegacy in $true, $false) {
             $updateArgs = @('/P', '/UPDATE', '/R', '/ARGS')
@@ -122,12 +123,17 @@ jobs:
               # The current updater passes its own directory even if another installation was registered.
               Set-Item 'HKCU:\Software\advanced-explorer\OpenRoom' -Value (Join-Path $env:RUNNER_TEMP 'Stale OpenRoom')
               Set-Content $marker 'awaiting replacement'
+              # Also exercise the 0.7.36/37 layout after the binary was renamed.
+              foreach ($file in $obsolete) { Set-Content (Join-Path $ai $file) 'obsolete' }
               $updateArgs += "/D=$dir"
             }
             $update = Start-Process $installer[0].FullName -ArgumentList $updateArgs -PassThru
             if (-not $update.WaitForExit(120000) -or $update.ExitCode -ne 0) { throw 'NSIS update failed' }
             if ((Get-Content $marker -Raw).Trim() -ne $expected) { throw 'NSIS did not update the original directory' }
             if ((Test-Path $oldExe) -or $shell.CreateShortcut($shortcut).TargetPath -ne $exe) { throw 'Stale executable or shortcut' }
+            foreach ($file in $obsolete) {
+              if (Test-Path (Join-Path $ai $file)) { throw "Retained legacy denoise asset: $file" }
+            }
             # The installer must start the GUI. Starting it ourselves would hide restart failures.
             $deadline = (Get-Date).AddSeconds(30)
             do {
@@ -149,8 +155,8 @@ jobs:
             if (Test-Path (Join-Path $ai $dll)) { throw "Obsolete AI runtime was retained: $dll" }
           }
           if ((Get-Content (Join-Path $ai 'keep.txt')) -ne 'untouched') { throw 'Unexpected AI directory cleanup' }
-          # Catch additional VC imports introduced by a toolchain or AI runtime update.
-          foreach ($binary in $exe, "$dir/openroomctl.exe", "$ai/onnxruntime.dll", "$ai/DirectML.dll") {
+          # Catch additional VC imports introduced by a toolchain update.
+          foreach ($binary in $exe, "$dir/openroomctl.exe") {
             $imports = & "$env:OPENROOM_MSYS2_PREFIX/bin/objdump.exe" -p $binary
             if ($LASTEXITCODE) { throw "Could not inspect $binary" }
             foreach ($line in $imports) {
@@ -162,7 +168,7 @@ jobs:
           & (Join-Path $dir 'openroomctl.exe') --version
           if ($LASTEXITCODE -ne 0) { throw 'Packaged CLI failed to start' }
           python scripts/test-ai-denoise-worker.py "$exe"
-          if ($LASTEXITCODE -ne 0) { throw 'Packaged AI denoise failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged RAW denoise failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release

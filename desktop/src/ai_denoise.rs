@@ -19,8 +19,7 @@ use {crate::develop, std::path::Path};
 mod bayer;
 #[cfg(all(ai_denoise, target_os = "macos"))]
 pub(crate) mod coreml_cache;
-#[cfg(ai_denoise)]
-pub use bayer::GPU_PROVIDER;
+const PIXEL_CACHE: &str = "analytic.u16";
 pub const SUPPORTED: bool = cfg!(ai_denoise);
 
 struct Candidate {
@@ -132,7 +131,7 @@ pub async fn preview_ai_denoise(
 
 pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, token: String,
     previous_token: Option<String>, strength: u8, settings: Settings, cancelled: Arc<AtomicBool>) -> Result<Comparison> {
-    ensure!(strength <= 100 && SUPPORTED && token.len() == 36, "Unsupported AI denoise request");
+    ensure!(strength <= 100 && SUPPORTED && token.len() == 36, "Unsupported denoise request");
     let previous = {
         let mut trial = denoise.trial.lock().unwrap();
         let previous = trial.as_mut()
@@ -150,7 +149,7 @@ pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, t
             let request = current(state, id)?;
             ensure!(
                 openroom_media::is_raw(&request.source),
-                "AIノイズ除去にはBayer配列のRAWが必要です。"
+                "ノイズ除去にはBayerまたはX-Trans配列のRAWが必要です。"
             );
             let directory = tempfile::Builder::new()
                 .prefix("ai-denoise-")
@@ -159,18 +158,24 @@ pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, t
             if let Some(prior) = previous.filter(|prior| prior.id == id && prior.key == request.image) {
                 // Transfer only reusable files; each result gets a fresh URL in the WebView.
                 let reuse = |name: &str| std::fs::rename(prior.directory.path().join(name), path.join(name));
-                let _ = reuse("inference.u16");
+                let _ = reuse(PIXEL_CACHE);
                 if prior.settings == settings {
                     let _ = reuse("before.png");
                 }
             }
             std::fs::write(path.join("settings.json"), settings.catalog_recipe()?)?;
             let mut command = std::process::Command::new(media::worker_executable()?);
+            // This one-shot worker renders both previews after freeing its RAW
+            // buffers. Let macOS reclaim those large blocks between stages.
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("MallocLargeCache").is_none() {
+                command.env("MallocLargeCache", "0");
+            }
             command
                 .arg("--ai-denoise-session")
                 .arg(&request.source)
                 .arg(path)
-                .arg("auto")
+                .arg("analytic")
                 .arg(strength.to_string());
             let metrics =
                 media::run_worker_with_timeout(command, None, &obsolete, Duration::from_secs(900))?;
@@ -252,7 +257,6 @@ pub(crate) fn accept_trial(state: &AppState, denoise: &DenoiseState, id: i64, to
 pub fn run_worker(
     source: &Path,
     directory: &Path,
-    provider: &str,
     crop: bool,
     strength: u8,
     session: bool,
@@ -295,7 +299,15 @@ pub fn run_worker(
     let swap = swap_used();
     let start = Instant::now();
     let result = directory.join("result.dng");
-    let cache = session.then(|| directory.join("inference.u16"));
+    let cache = session.then(|| directory.join(PIXEL_CACHE));
+    let settings = if crop {
+        None
+    } else {
+        let settings: Settings =
+            serde_json::from_slice(&std::fs::read(directory.join("settings.json"))?)?;
+        settings.validate()?;
+        Some(settings)
+    };
     let reuse_before = session && directory.join("before.png").is_file();
     // Both views need the same sensor bounds, orientation and lens correction at 1:1.
     let reference_dir = if !crop && !reuse_before && strength != 0 {
@@ -304,22 +316,33 @@ pub fn run_worker(
         None
     };
     let reference = reference_dir.as_ref().map(|d| d.path().join("original.dng"));
-    let (tiles, provider) = bayer::denoise(
-        source, &result, provider, crop, strength, cache.as_deref(), reference.as_deref(),
+    let (provider, preview) = bayer::denoise(
+        source, &result, crop, strength, cache.as_deref(),
+        reference.as_deref().zip(settings.as_ref()),
     )?;
     let denoise_ms = start.elapsed().as_millis() as u64;
-    if !crop {
-        let settings: Settings =
-            serde_json::from_slice(&std::fs::read(directory.join("settings.json"))?)?;
-        settings.validate()?;
+    if let Some(settings) = settings {
         for (path, recipe, name) in [
             (reference.as_deref().unwrap_or(&result), settings.clone(), "before.png"),
-            (result.as_path(), ai_settings(settings), "after.png"),
+            (preview.as_deref().unwrap_or(&result), ai_settings(settings), "after.png"),
         ] {
             if reuse_before && name == "before.png" {
                 continue;
             }
-            let (frame, _) = develop::render_source_preview(path, 0, &recipe, None, &|| false)?;
+            let saved = if preview.as_deref() == Some(path) { &result } else { path };
+            let regular = || develop::render_source_preview(saved, 0, &recipe, None, &|| false)
+                .map(|(frame, _)| frame);
+            let frame = if session {
+                openroom_develop::render_dng_comparison(path, saved, &recipe).or_else(|_| regular())?
+            } else {
+                regular()?
+            };
+            if path != result {
+                // Release each disposable DNG before encoding its full-size PNG.
+                // The owning temp guard retries cleanup if the decoder still has it open.
+                let _ = std::fs::remove_file(path);
+            }
+            let _encode = openroom_develop::timing::start("denoise-png");
             openroom_media::write_preview(&directory.join(name), &frame.image)?;
         }
     }
@@ -359,9 +382,9 @@ pub fn run_worker(
     println!(
         "{}",
         serde_json::to_string(&Metrics {
-            tiles,
+            tiles: 0,
             denoise_ms,
-            provider,
+            provider: provider.into(),
             peak_rss_bytes,
             swap_delta_bytes: swap.zip(swap_used()).map(|(before, after)| after - before)
         })?
