@@ -471,6 +471,27 @@ mod tests {
     }
 
     #[test]
+    fn xtrans_preview_preserves_corner_samples_for_every_crop_phase() {
+        let sensor = CFA::new("GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG");
+        let (width, height) = (64, 65);
+        let levels = [0.25, 0.5, 0.75];
+        for y in 0..6 {
+            for x in 0..6 {
+                let cfa = sensor.shift(x, y);
+                let pixels = (0..width * height)
+                    .map(|i| levels[cfa.color_at(i / width, i % width)])
+                    .collect();
+                let mosaic = Mosaic { pixels, width, height, bayer: false };
+                let mut output = vec![0; width * height * 3];
+                mosaic.blend_with_original(&cfa, &PlaneColor::default(), &mut output, 0, None);
+                for i in [0, width - 1, width * (height - 1), width * height - 1] {
+                    assert_eq!(&output[i * 3..i * 3 + 3], &[16384, 32768, 49151], "phase {x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn strength_mixes_linear_channels_for_every_bayer_phase() {
         for pattern in ["RGGB", "GRBG", "GBRG", "BGGR"] {
             let cfa = CFA::new(pattern);

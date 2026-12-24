@@ -287,8 +287,10 @@ fn build_hex_lut(cfa: &CFA) -> HexLut {
         // g=1 if center is green, 0 otherwise → selects which PATT row to use
         let g: usize = if cfa.color_at(row as usize, col as usize) == CFA_COLOR_G { 1 } else { 0 };
 
-        // Probe neighbor in current cardinal direction using ORTH rotation
-        if cfa.color_at((row + ORTH[d]) as usize, (col + ORTH[d + 2]) as usize) == CFA_COLOR_G {
+        // Wrap negative neighbors within the 6x6 X-Trans cell before converting to usize.
+        let y = (row + ORTH[d]).rem_euclid(6) as usize;
+        let x = (col + ORTH[d + 2]).rem_euclid(6) as usize;
+        if cfa.color_at(y, x) == CFA_COLOR_G {
           ng = 0; // green neighbor resets the counter
         } else {
           ng += 1; // non-green neighbor increments
