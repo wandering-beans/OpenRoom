@@ -1,11 +1,11 @@
 {
-  "version": "0.7.37",
-  "notes": "ライブラリと現像で、RAW写真を等倍（100%）に拡大したときの待ち時間を短くしました。画面に見える範囲から先に現像し、写真をドラッグして同じ場所に戻るときは、読み込み済みの部分を再利用します。\n\n拡大したままスライダーを続けて動かすときは、画面外の先読みよりも調整結果の表示を優先します。色域マスクで色を選ぶときも、拡大表示中の画素から色を取得するようにしました。\n\n0.7.30以前から更新すると、初回起動時にカタログの形式が変わります。以前のバージョンでも同じカタログを使う場合は、更新前にカタログのコピーを保存してください。",
+  "version": "0.7.38",
+  "notes": "「現像」画面の「ディテール」で「AIノイズ除去…」を押すと、OpenRoom独自の数理モデルでRAW写真のノイズを除去します。ボタン名と使い方はこれまでと同じです。\n\nBayer配列とX-Trans配列のRAWに対応しています。処理はすべて端末内で行い、従来の学習済みモデルとAIの実行ライブラリは配布版から外しました。\n\n元のRAWと以前に作成したDNGはそのまま残ります。新しい処理結果は、ファイル名の末尾に「-Analytic-Denoise.dng」を付けて保存します。",
   "minimum_macos": "26.0",
   "platforms": {
     "darwin-aarch64": {
-      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.37/OpenRoom-0.7.37-macos-arm64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTako4RXNXcFFUNlRPTHQrbThXOUozOWRaMG5vMmIyU0RiRStrRmk5cGZkVkQ2alREeWRHQXVVMXBCZmdxSVB4OG0rTzRwOEExNWNucjFKeUJwaCtrLys4L3BCN09yU3dZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3NTkyMjY0CWZpbGU6T3BlblJvb20tMC43LjM3LW1hY29zLWFybTY0LmFwcC50YXIuZ3oJdmVyc2lvbjowLjcuMzcKLzV4Z3VMcks4UmRhRm9ybmI5eWo2dGRoSjFkVTVieDdQaHRiZkVjSzY3OG85ZTZYK1l4YWowR09vSTlQRVJ2SzdoWjdmL2NVYzlQeE5xZW5ldUlxQUE9PQo="
+      "url": "https://github.com/wandering-beans/OpenRoom/releases/download/v0.7.38/OpenRoom-0.7.38-macos-arm64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTako4RXNXcFFUNmV1RmVCUDMvY2xGUlovUlFpMTdVWUd1Y2ZTZHE5bGN3VnQrTk4ycmNHUENBemJvWFAxbnpRdWdVZGlPY21pRU5wR3l2M240RXU3VWVRaGpPOW1vREFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDc2MDg5CWZpbGU6T3BlblJvb20tMC43LjM4LW1hY29zLWFybTY0LmFwcC50YXIuZ3oJdmVyc2lvbjowLjcuMzgKekl6RDJSbXFVY2dydDd6MllRbmJrbUxHdEVzdmRYUWlQQ0QxMjhRQ041NWNYTzNwMS80T2U0MGdnK0xOazF3bVZzSXZZeGl1dHNkL1FrN1VRMEhsQVE9PQo="
     }
   }
 }
