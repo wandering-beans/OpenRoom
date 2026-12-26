@@ -16,7 +16,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::State;
-use tauri_plugin_dialog::DialogExt;
 
 pub mod gray_point;
 pub mod prefetch;
@@ -368,7 +367,10 @@ fn cached(request: &Request) -> Option<DevelopedPreview> {
     {
         return None;
     }
-    if !engine::raw_profile_is_current(&result.base) {
+    // A cached PNG may already contain the result of an invalid working base.
+    if result.base.native_source.as_ref() != Some(&request.source)
+        || !engine::raw_profile_is_current(&result.base)
+    {
         return None;
     }
     Some(result)
@@ -381,13 +383,9 @@ fn read_cached_base(request: &Request) -> Option<WorkingImage> {
         return None;
     }
     let info = serde_json::from_slice::<BaseInfo>(&std::fs::read(&request.base_info).ok()?).ok()?;
-    if !engine::raw_profile_is_current(&info) {
-        return None;
-    }
-    if info
-        .native_source
-        .as_ref()
-        .is_some_and(|source| request.source.canonicalize().ok().as_ref() != Some(source))
+    // A source-less raster would silently skip native detail corrections.
+    if !engine::raw_profile_is_current(&info)
+        || info.native_source != Some(request.source.canonicalize().ok()?)
     {
         return None;
     }
@@ -495,8 +493,9 @@ fn load_base_into(
     if let Some(image) = cached_base(request, bound, resident, retain, cancelled)? {
         return Ok(image);
     }
+    #[cfg(test)]
     if openroom_media::is_raw(&request.source) {
-        let image = crate::develop_worker::prepare(&request.source, bound, None, cancelled)?;
+        let image = engine::prepare(&request.source, bound)?;
         return remember_base(image, request, bound, resident, retain, cancelled);
     }
     let temp = output.with_extension(format!("{}.tmp", nonce()?));
@@ -666,6 +665,9 @@ async fn render_preview(
             let request = request.clone();
             let display = entry.clone();
             if let Ok(mut frame) = work(move || display.preview()).await {
+                if generation.load(Ordering::SeqCst) != version {
+                    return Err("Preview cancelled".into());
+                }
                 frame.source_version = request.source_version(&frame.base);
                 if entry.has_editable_tiff()
                     && let Ok(owner) = develop.prefetch.base_job.clone().try_lock_owned() {
@@ -841,7 +843,7 @@ async fn render_preview(
                     }
                     Ok((rendered.info, info))
                 };
-                let (frame_info, mut info) = if matches!(bound, 0 | 1600..=4096) && uses_raw_worker(&request.source) {
+                let (frame_info, mut info) = if uses_raw_worker(&request.source) {
                     let interrupt = || interrupt_generation.load(Ordering::SeqCst) != interrupt_version;
                     if binary && matches!(bound, 0 | 1601..=4096) {
                         crate::develop_worker::write_raw_display(&request.source, bound,
@@ -1130,6 +1132,8 @@ pub(super) fn library_pixels(
         result.camera_profile,
     ))
 }
+
+/// Single-photo IPC accepts unsaved settings, independently of the batch queue.
 #[tauri::command]
 pub async fn export_develop(
     app: tauri::AppHandle,
@@ -1140,54 +1144,31 @@ pub async fn export_develop(
     format: String,
     options: Option<engine::ExportOptions>,
 ) -> Reply<Option<String>> {
+    use crate::batch_export::{extension, render_to};
+    use tauri_plugin_dialog::DialogExt;
+
     let db = state.db.clone();
     work(move || {
         settings.validate()?;
         let options = options.unwrap_or_default();
         options.validate()?;
-        let extension = match format.as_str() {
-            "jpeg" => "jpg",
-            "png" => "png",
-            "tiff" => "tif",
-            _ => anyhow::bail!("Unsupported export format"),
-        };
-        let source = Catalog::open(&db)?.source_path(id)?;
-        let name = format!(
-            "{}-edited.{extension}",
-            source.file_stem().unwrap_or_default().to_string_lossy()
-        );
-        let Some(destination) = app
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .add_filter(
-                crate::preferences::text(&app, "写真", "Photos"),
-                &[extension],
-            )
-            .set_file_name(name)
+        let ext = extension(&format)?;
+        let source = Catalog::open_existing(&db)?.original(id)?.for_export()?;
+        let stem = source.path.file_stem().unwrap_or_default().to_string_lossy();
+        let Some(file) = app.dialog().file().set_parent(&window)
+            .add_filter(crate::preferences::text(&app, "写真", "Photos"), &[ext])
+            .set_file_name(format!("{stem}-edited.{ext}"))
             .blocking_save_file()
         else {
             return Ok(None);
         };
-        let destination = destination
-            .into_path()
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        ensure!(
-            !destination.exists(),
-            "既存ファイルは上書きしません。別の名前を指定してください。"
-        );
-        crate::batch_export::export_to(
-            &source,
-            &settings,
-            &format,
-            &options,
-            &destination,
-            &|| false,
-        )?;
+        let destination = file.into_path().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        ensure!(!destination.exists(), "既存ファイルは上書きしません。別の名前を指定してください。");
+        render_to(&source, &settings, &format, &options, &destination, &|| false)?;
         Ok(Some(destination.to_string_lossy().into_owned()))
-    })
-    .await
+    }).await
 }
+
 /// Worker flags are handled before initializing Tauri, on every supported OS.
 pub fn agent_preview(
     source: &Path,
@@ -1249,11 +1230,8 @@ pub(super) fn render_source_preview(
     source: &Path, bound: u32, settings: &Settings, gain: Option<f32>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(engine::RenderedImage, BaseInfo)> {
-    if bound == 1600 && openroom_media::is_raw(source) {
-        ensure!(!cancelled(), "Preview cancelled");
-        let result = engine::render_raw_display(source, settings, gain)?;
-        ensure!(!cancelled(), "Preview cancelled");
-        return Ok(result);
+    if openroom_media::is_raw(source) {
+        return engine::render_raw_display(source, bound, settings, gain, cancelled);
     }
     let prepare = engine::timing::start("prepare");
     let base = engine::prepare_with_camera_saturation(source, bound, gain)?;
@@ -2491,6 +2469,27 @@ mod tests {
     }
 
     #[test]
+    fn cached_raster_base_and_preview_require_the_original_source() -> Result<()> {
+        let (_directory, state, id) = fixture();
+        let request = request(&state, id, &Settings::default(), 1600)?;
+        let develop = DevelopState::new()?;
+        let mut frame = tauri::async_runtime::block_on(preview_inner(
+            &state, &develop, id, Settings::default(), 1600,
+        )).unwrap();
+        std::fs::write(&request.image, preview_bytes(&frame))?;
+        std::fs::write(&request.metadata, serde_json::to_vec(&frame)?)?;
+        assert!(cached(&request).is_some());
+        for source in [None, Some(request.base.clone())] {
+            frame.base.native_source = source;
+            std::fs::write(&request.base_info, serde_json::to_vec(&frame.base)?)?;
+            std::fs::write(&request.metadata, serde_json::to_vec(&frame)?)?;
+            assert!(read_cached_base(&request).is_none());
+            assert!(cached(&request).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn background_thumbnail_keeps_foreground_resident_and_corrupt_base_is_a_miss() {
         let (_directory, state, id) = fixture();
         let request = request(&state, id, &Settings::default(), 1600).unwrap();
@@ -2583,6 +2582,10 @@ mod tests {
         let catalog = Catalog::open(&state.db).unwrap();
         let library = state.library.lookup(&catalog, id, 1600).unwrap().unwrap();
         std::fs::write(&library.path, b"not development input").unwrap();
+        let request = request(&state, id, &Settings::default(), 1600).unwrap();
+        let mut info = read_cached_base(&request).unwrap().info;
+        info.native_source = None;
+        std::fs::write(&request.base_info, serde_json::to_vec(&info).unwrap()).unwrap();
         let develop = DevelopState::new().unwrap();
         tauri::async_runtime::block_on(preview_inner(
             &state,
@@ -2592,6 +2595,7 @@ mod tests {
             1600,
         ))
         .unwrap();
+        assert_eq!(read_cached_base(&request).unwrap().info.native_source, Some(source.canonicalize().unwrap()));
         std::fs::File::create(state.cache.join("recent-other-preview.png"))
             .unwrap()
             .set_len(200_000_000)

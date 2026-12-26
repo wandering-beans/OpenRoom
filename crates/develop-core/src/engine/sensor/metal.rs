@@ -12,15 +12,16 @@ struct Site {
 #[repr(C)]
 struct Parameters {
     source: [u32; 4],
+    active: [u32; 4],
     width: u32,
     height: u32,
     stride: u32,
     period: u32,
-    sensor_height: u32,
     orientation: u32,
     first_sample: u32,
-    padding: u32,
+    padding: [u32; 2],
     sites: [[Site; 6]; 6],
+    neutral: [f32; 4],
 }
 
 #[repr(C)]
@@ -33,7 +34,6 @@ struct Taps {
 #[repr(C)]
 struct Interpolation {
     image: Parameters,
-    neutral: [f32; 4],
     taps: [[[Taps; 3]; 6]; 6],
     axes: [[i16; 6]; 6],
     padding: [i16; 4],
@@ -41,7 +41,7 @@ struct Interpolation {
 
 // Fits Metal's 4 KiB inline constant limit.
 const _: () = assert!(
-    std::mem::size_of::<Parameters>() == 480 && std::mem::size_of::<Interpolation>() == 4032
+    std::mem::size_of::<Parameters>() == 512 && std::mem::size_of::<Interpolation>() == 4048
 );
 
 // 16 KiB, also aligned on systems with 4 KiB pages.
@@ -71,21 +71,16 @@ pub(super) fn project(
     let full = width as usize == rect[2];
     let (swap, x, y) =
         rawler::decoders::Orientation::from_u16(grid.orientation.to_exif().into()).to_flips();
-    let sensor_height = data.len() / grid.stride;
-    let sites = if full {
-        grid.balanced_sites()
-    } else {
-        grid.sites
-    };
+    let [_, first_row, _, last_row] = grid.active;
     // Only expose the rows the shader reads. Reduction is confined to the
     // crop. Interpolation also reads a four-row halo on the last 16-row group
     // and may wrap into a complete CFA period at the top or bottom edge.
     let (top, end) = if full {
         (
-            rect[1].saturating_sub(4).min(sensor_height - grid.period),
-            (rect[1] + rect[3].next_multiple_of(16) + 4)
-                .max(grid.period)
-                .min(sensor_height),
+            rect[1]
+                .saturating_sub(4)
+                .clamp(first_row, last_row - grid.period),
+            (rect[1] + rect[3].next_multiple_of(16) + 4).clamp(first_row + grid.period, last_row),
         )
     } else {
         (rect[1], rect[1] + rect[3])
@@ -94,15 +89,16 @@ pub(super) fn project(
     let rows = first..end * grid.stride;
     let image = Parameters {
         source: rect.map(|v| v as u32),
+        active: grid.active.map(|v| v as u32),
         width,
         height,
         stride: grid.stride as u32,
         period: grid.period as u32,
-        sensor_height: sensor_height as u32,
         orientation: u32::from(swap) | (u32::from(x) << 1) | (u32::from(y) << 2),
         first_sample: first as u32,
-        padding: 0,
-        sites: sites.map(|row| {
+        padding: [0; 2],
+        neutral: [grid.neutral[0], grid.neutral[1], grid.neutral[2], 1.],
+        sites: grid.balanced_sites().map(|row| {
             row.map(|s| Site {
                 channel: s.channel as u32,
                 black: s.black,
@@ -137,7 +133,6 @@ pub(super) fn project(
                 image,
                 taps,
                 axes,
-                neutral: [grid.neutral[0], grid.neutral[1], grid.neutral[2], 1.],
                 padding: [0; 4],
             },
         )
@@ -156,6 +151,7 @@ fn metal_projection_matches_cpu_for_bayer_and_xtrans() {
             samples: RawImageData::Integer(data),
             stride: 800,
             area: [0, 0, 800, 600],
+            active: [0, 0, 800, 600],
             neutral: [0.51, 1., 0.63],
             period,
             orientation: image::metadata::Orientation::NoTransforms,
@@ -171,12 +167,17 @@ fn metal_projection_matches_cpu_for_bayer_and_xtrans() {
         };
         for (width, height) in [
             (303, 207),
+            (1, 1),
+            (2, 3),
+            (129, 65),
             (117, 87),
             (64, 48),
             (24, 18),
             (791, 597),
             (13, 9),
             (800, 600),
+            (19, 7),
+            (27, 35),
         ] {
             let RawImageData::Integer(data) = &grid.samples else {
                 unreachable!()
@@ -185,6 +186,14 @@ fn metal_projection_matches_cpu_for_bayer_and_xtrans() {
                 800 => [0, 0, 800, 600],
                 64 => [531, 389, 257, 193],
                 13 => [787, 591, 13, 9],
+                19 | 27 => {
+                    grid.active = [13, 27, 788, 585];
+                    if width == 19 {
+                        [769, 578, 19, 7]
+                    } else {
+                        [13, 27, 27, 35]
+                    }
+                }
                 _ => [3, 1, 791, 597],
             };
             let mut cpu = Rgba32FImage::new(width, height);
@@ -196,6 +205,7 @@ fn metal_projection_matches_cpu_for_bayer_and_xtrans() {
                 assert!(project(&grid, data, rect, &mut metal));
                 let expected = grid.orient(cpu.clone());
                 for (a, b) in expected.as_raw().iter().zip(metal.as_raw()) {
+                    assert!(a.is_finite() && b.is_finite());
                     max = max.max((a - b).abs());
                 }
             }

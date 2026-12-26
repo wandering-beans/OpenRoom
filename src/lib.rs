@@ -7,10 +7,11 @@ pub mod previews;
 pub mod removal;
 pub mod relink;
 mod scan_moves;
+mod schema;
 mod workflow;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter, types::Value,
+    Connection, Transaction, TransactionBehavior, params, params_from_iter, types::Value,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,7 +22,7 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
-pub use workflow::SavedRecipe;
+pub use workflow::{ExportPlan, SavedRecipe};
 
 #[derive(Debug)]
 pub struct DevelopRevisionConflict;
@@ -37,13 +38,6 @@ impl std::error::Error for DevelopRevisionConflict {}
 pub fn normalize(s: &str) -> String {
     s.nfkc().flat_map(char::to_lowercase).collect()
 }
-/// Signed nanoseconds for catalog timestamps and source fingerprints.
-pub fn unix_nanos(time: SystemTime) -> i128 {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos() as i128,
-        Err(error) => -(error.duration().as_nanos() as i128),
-    }
-}
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -51,18 +45,7 @@ fn now() -> i64 {
         .as_millis()
         .min(i64::MAX as u128) as i64
 }
-pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "dng", "cr2", "cr3", "crw", "arw", "sr2", "srf", "raf", "nef", "nrw", "rw2", "orf", "pef",
-    "rwl", "srw", "3fr", "fff", "iiq", "heic", "heif", "hif", "jpg", "jpeg", "png", "tif", "tiff",
-    "avif", "psd", "psb",
-];
-pub const RAW_EXTENSIONS: &[&str] = &[
-    "dng", "cr2", "cr3", "crw", "arw", "sr2", "srf", "raf", "nef", "nrw", "rw2", "orf", "pef",
-    "rwl", "srw", "3fr", "fff", "iiq",
-];
-pub fn supported(s: &str) -> bool {
-    SUPPORTED_EXTENSIONS.contains(&s)
-}
+pub use openroom_photo_files::{FileStamp, FileVersion, RAW_EXTENSIONS, SUPPORTED_EXTENSIONS, supported, unix_nanos};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Root {
@@ -177,6 +160,51 @@ pub struct AnnotationPatch {
     pub memo: Option<String>,
 }
 
+/// A catalog location and its expected identity. Looking up this record never accesses the photo.
+pub struct Original {
+    root: String,
+    path: String,
+    stamp: FileStamp,
+}
+
+/// A specific revision of the file at a verified catalog location. This
+/// includes change time, which is not part of a persistent catalog identity.
+#[derive(Debug, PartialEq)]
+pub struct SourceFile {
+    pub path: PathBuf,
+    pub version: FileVersion,
+}
+
+impl Original {
+    fn resolve(&self) -> Result<SourceFile> {
+        let root = &self.root;
+        let relative = &self.path;
+        let base = std::fs::canonicalize(root).with_context(|| {
+            format!("写真の保存先にアクセスできません。ドライブ・共有フォルダの接続を確認してください：{root}")
+        })?;
+        ensure!(scan_moves::direct_path(Path::new(root), &base), "登録フォルダーの参照先が変わりました。");
+        let requested = base.join(relative);
+        let path = std::fs::canonicalize(&requested).with_context(|| {
+            format!(
+                "元の写真にアクセスできません。保存場所とアクセス権を確認してください：{relative}"
+            )
+        })?;
+        ensure!(
+            path.starts_with(base) && scan_moves::direct_path(&requested, &path),
+            "登録フォルダーの外やリンク先にはアクセスできません。"
+        );
+        let version = FileVersion::read(&path).with_context(|| path.display().to_string())?;
+        Ok(SourceFile { path, version })
+    }
+
+    pub fn for_export(self) -> Result<SourceFile> {
+        let source = self.resolve()?;
+        ensure!(source.version.stamp(&source.path)? == self.stamp,
+            "原本が変更されました。フォルダーを再読み込みしてください。{}", self.path);
+        Ok(source)
+    }
+}
+
 pub struct Catalog {
     conn: Connection,
 }
@@ -231,164 +259,6 @@ fn is_original_entry(entry: &walkdir::DirEntry) -> bool {
 }
 
 impl Catalog {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let catalog = Self { conn: Connection::open(path)? };
-        let conn = &catalog.conn;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        // Identify the format before any journal-mode change or migration.
-        let application_id: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
-        let (version, indexed_previews): (i64, bool) = conn.query_row(
-            "SELECT user_version, EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='foreign_preview_owner') FROM pragma_user_version",
-            [], |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        ensure!(
-            application_id == 0 || application_id == CATALOG_APPLICATION_ID,
-            "This is not an OpenRoom catalog"
-        );
-        ensure!(
-            (0..=11).contains(&version),
-            "unsupported database schema {version}"
-        );
-        if version == 0 {
-            let tables: i64 = conn.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
-                [],
-                |r| r.get(0),
-            )?;
-            ensure!(tables == 0, "This is not an OpenRoom catalog");
-        } else if application_id == 0 {
-            // Older OpenRoom catalogs have no application_id.
-            ensure!(version <= 3, "Unrecognized catalog format");
-            conn.prepare("SELECT i.id,i.root_id,i.path,i.identity,i.rating,i.tags,i.memo,r.path,s.generation,t.tag FROM items i,roots r,state s,item_tags t LIMIT 0")?;
-        }
-        for (migration, suffix) in [(8, ".before-previews.openroom"), (9, ".before-history-limit.openroom")] {
-            if version == 0 || version >= migration { continue; }
-            let mut name = path.file_name().unwrap_or_default().to_os_string();
-            name.push(suffix);
-            let backup = path.with_file_name(name);
-            if !backup.exists() {
-                catalog.backup(backup)?;
-            }
-        }
-        conn.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
-        )?;
-        if version == 0 {
-            conn.execute_batch("BEGIN IMMEDIATE;
-CREATE TABLE state (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL);
-INSERT INTO state VALUES(1,0);
-CREATE TABLE roots(id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE);
-CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT,root_id INTEGER NOT NULL REFERENCES roots(id),path TEXT NOT NULL,name TEXT NOT NULL,name_norm TEXT NOT NULL,extension TEXT NOT NULL,size INTEGER NOT NULL,modified INTEGER NOT NULL,added INTEGER NOT NULL,identity TEXT NOT NULL,missing INTEGER NOT NULL DEFAULT 0,rating INTEGER NOT NULL DEFAULT 0 CHECK(rating BETWEEN 0 AND 5),tags TEXT NOT NULL DEFAULT '[]',tags_norm TEXT NOT NULL DEFAULT '',memo TEXT NOT NULL DEFAULT '',memo_norm TEXT NOT NULL DEFAULT '',UNIQUE(root_id,path));
-CREATE TABLE item_tags(item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,tag TEXT NOT NULL,PRIMARY KEY(item_id,tag));
-CREATE INDEX tags_lookup ON item_tags(tag,item_id);
-CREATE INDEX item_identity ON items(identity);
-CREATE INDEX item_name ON items(missing,name_norm,id);
-CREATE INDEX item_added ON items(missing,added,id);
-CREATE INDEX item_modified ON items(missing,modified,id);
-CREATE INDEX item_size ON items(missing,size,id);
-CREATE INDEX item_root ON items(root_id,missing);
-CREATE INDEX item_extension ON items(extension,missing);
-CREATE VIRTUAL TABLE search USING fts5(name_norm,tags_norm,memo_norm,content='items',content_rowid='id',tokenize='trigram');
-CREATE TRIGGER items_ai AFTER INSERT ON items BEGIN INSERT INTO search(rowid,name_norm,tags_norm,memo_norm) VALUES(new.id,new.name_norm,new.tags_norm,new.memo_norm); END;
-CREATE TRIGGER items_ad AFTER DELETE ON items BEGIN INSERT INTO search(search,rowid,name_norm,tags_norm,memo_norm) VALUES('delete',old.id,old.name_norm,old.tags_norm,old.memo_norm); END;
-CREATE TRIGGER items_au AFTER UPDATE OF name_norm,tags_norm,memo_norm ON items BEGIN INSERT INTO search(search,rowid,name_norm,tags_norm,memo_norm) VALUES('delete',old.id,old.name_norm,old.tags_norm,old.memo_norm); INSERT INTO search(rowid,name_norm,tags_norm,memo_norm) VALUES(new.id,new.name_norm,new.tags_norm,new.memo_norm); END;
-PRAGMA user_version=1; COMMIT;")?;
-        }
-        if version < 2 {
-            conn.execute_batch(
-                "BEGIN IMMEDIATE;
-CREATE INDEX IF NOT EXISTS item_extension_name ON items(extension,missing,name_norm,id);
-PRAGMA user_version=2; COMMIT;",
-            )?;
-        }
-        if version < 3 {
-            conn.execute_batch("BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS develop_edits(item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,recipe TEXT NOT NULL,revision INTEGER NOT NULL,updated INTEGER NOT NULL);
-PRAGMA user_version=3; COMMIT;")?;
-        }
-        if version < 4 {
-            conn.execute_batch(&format!(
-                "BEGIN IMMEDIATE; PRAGMA application_id={CATALOG_APPLICATION_ID}; PRAGMA user_version=4; COMMIT;"
-            ))?;
-        }
-        if version < 5 {
-            conn.execute_batch("BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS develop_history(id INTEGER PRIMARY KEY AUTOINCREMENT,item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,recipe TEXT NOT NULL,label TEXT NOT NULL,created INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS history_item ON develop_history(item_id,id);
-INSERT INTO develop_history(item_id,recipe,label,created)
-SELECT item_id,recipe,'移行時の設定',updated FROM develop_edits d WHERE NOT EXISTS(SELECT 1 FROM develop_history h WHERE h.item_id=d.item_id);
-PRAGMA user_version=5; COMMIT;")?;
-        }
-        if version < 6 {
-            conn.execute_batch("BEGIN IMMEDIATE;
-CREATE TABLE saved_recipes(id INTEGER PRIMARY KEY AUTOINCREMENT,item_id INTEGER REFERENCES items(id) ON DELETE CASCADE,name TEXT NOT NULL,recipe TEXT NOT NULL,created INTEGER NOT NULL);
-CREATE INDEX saved_recipe_item ON saved_recipes(item_id);
-PRAGMA user_version=6; COMMIT;")?;
-        }
-        if version < 7 {
-            conn.execute_batch("BEGIN IMMEDIATE;
-ALTER TABLE items ADD COLUMN flag INTEGER NOT NULL DEFAULT 0 CHECK(flag BETWEEN -1 AND 1);
-ALTER TABLE items ADD COLUMN label TEXT NOT NULL DEFAULT '';
-CREATE INDEX items_flag_rating ON items(flag,rating);
-CREATE INDEX items_label ON items(label);
-CREATE TABLE photo_metadata(item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,source_size INTEGER NOT NULL,source_modified INTEGER NOT NULL,date TEXT NOT NULL,camera TEXT NOT NULL,lens TEXT NOT NULL,iso TEXT NOT NULL,aperture TEXT NOT NULL,focal TEXT NOT NULL,fields TEXT NOT NULL,error TEXT);
-CREATE INDEX metadata_date ON photo_metadata(date,item_id);
-CREATE INDEX metadata_camera ON photo_metadata(camera,item_id);
-CREATE INDEX metadata_lens ON photo_metadata(lens,item_id);
-PRAGMA user_version=7; COMMIT;")?;
-        }
-        if version < 8 {
-            conn.execute_batch("BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS library_previews(item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,stamp TEXT NOT NULL,data TEXT,error TEXT,updated INTEGER NOT NULL);
-PRAGMA user_version=8; COMMIT;")?;
-        }
-        if version < 9 {
-            conn.execute_batch("BEGIN IMMEDIATE;
-DELETE FROM develop_history WHERE id IN (SELECT id FROM (SELECT id,row_number() OVER (PARTITION BY item_id ORDER BY id DESC) AS position FROM develop_history) WHERE position>11);
-CREATE TABLE IF NOT EXISTS develop_preview_updates(item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,revision INTEGER NOT NULL,ready INTEGER NOT NULL DEFAULT 0);
-PRAGMA user_version=9; COMMIT;")?;
-        }
-        if version < 10 {
-            photo_colors::migrate(conn)?;
-        }
-        if version < 10 || !indexed_previews {
-            library::migrate(conn)?;
-        }
-        if version < 11 {
-            conn.execute_batch("BEGIN IMMEDIATE;
-                CREATE TABLE IF NOT EXISTS photo_only_roots(root_id INTEGER PRIMARY KEY REFERENCES roots(id) ON DELETE CASCADE);
-                PRAGMA user_version=11; COMMIT;")?;
-        }
-        photo_colors::register(conn)?;
-        Ok(catalog)
-    }
-    /// A consistent, compact, standalone snapshot, including committed WAL changes.
-    /// Includes preview records; desktop backup also copies their companion images.
-    pub fn backup(&self, destination: impl AsRef<Path>) -> Result<()> {
-        let destination = destination.as_ref();
-        ensure!(
-            !destination.exists(),
-            "保存先はすでに存在します。別の名前を指定してください。"
-        );
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let temporary = tempfile::Builder::new()
-            .prefix(".openroom-")
-            .tempfile_in(parent)?;
-        self.conn.execute(
-            "VACUUM INTO ?",
-            [temporary
-                .path()
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("non-UTF8 catalog path"))?],
-        )?;
-        temporary.as_file().sync_all()?;
-        temporary.persist_noclobber(destination)?;
-        Ok(())
-    }
     pub fn roots(&self) -> Result<Vec<Root>> {
         Ok(self
             .conn
@@ -626,18 +496,19 @@ PRAGMA user_version=9; COMMIT;")?;
     ) -> Result<ScanReport> {
         let mut report = ScanReport::default();
         let scoped = !folder.as_os_str().is_empty();
-        let prefix = if scoped {
-            format!("{}{}", folder.to_str().context("non-UTF8 folder")?, std::path::MAIN_SEPARATOR)
-        } else {
-            String::new()
-        };
-        for root in roots {
+        let mut changes = scan_moves::Changes::default();
+        for root in &roots {
             if cancel.load(Ordering::Relaxed) {
                 report.cancelled = true;
                 break;
             }
-            // A derived photo can be published while WalkDir is enumerating this root.
-            let last_id: i64 = self.conn.query_row("SELECT coalesce(max(id),0) FROM items", [], |r| r.get(0))?;
+            let mut args = Vec::new();
+            let scope = root_scope(root.id, folder, &mut args)?;
+            // The walk happens outside the write transaction, including on network volumes.
+            let (last_id, generation): (i64, i64) = self.conn.query_row(
+                "SELECT (SELECT coalesce(max(id),0) FROM items),generation FROM state",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let errors_before = report.errors.len();
             let selected_only: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM photo_only_roots WHERE root_id=?)", [root.id], |r| r.get(0))?;
             let mut directory = PathBuf::from(&root.path);
@@ -649,13 +520,20 @@ PRAGMA user_version=9; COMMIT;")?;
                     "フォルダーを開けません：{}", directory.display()
                 );
             }
-            let mut files = if selected_only {
-                self.selected_files(&root, last_id, cancel, &mut report, &mut progress)?
+            let location = match scan_moves::directory(&directory) {
+                Ok(location) => location,
+                Err(error) => {
+                    report.errors.push(format!("{}: {error}", directory.display()));
+                    continue;
+                }
+            };
+            let files = if selected_only {
+                self.selected_files(root, last_id, cancel, &mut report, &mut progress)?
             } else {
                 let mut files = Vec::new();
-                for entry in WalkDir::new(directory)
+                for entry in WalkDir::new(&directory)
                     .follow_links(false)
-                    .follow_root_links(!scoped)
+                    .follow_root_links(false)
                     .into_iter()
                     .filter_entry(is_original_entry)
                 {
@@ -679,7 +557,7 @@ PRAGMA user_version=9; COMMIT;")?;
                     if !supported(&extension) {
                         continue;
                     }
-                    match file_record(&root, p, extension) {
+                    match file_record(root, p, extension) {
                         Ok(f) => files.push(f),
                         Err(e) => report.errors.push(format!("{}: {e}", p.display())),
                     }
@@ -697,33 +575,22 @@ PRAGMA user_version=9; COMMIT;")?;
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             // A folder import can merge or promote these roots while the filesystem is being read.
-            let same_scope: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM roots WHERE id=?1 AND path=?2 AND
-                EXISTS(SELECT 1 FROM photo_only_roots WHERE root_id=?1)=?3)", params![root.id, root.path, selected_only], |row| row.get(0))?;
-            if !same_scope { continue; }
+            if !same_scan_scope(&tx, root, selected_only)? {
+                continue;
+            }
+            changes.concurrent = tx.query_row("SELECT generation!=? FROM state", [generation], |r| r.get(0))?;
             tx.execute_batch(
                 "CREATE TEMP TABLE IF NOT EXISTS seen(id INTEGER PRIMARY KEY); DELETE FROM seen;",
             )?;
-            // Resolve moves into vacant names before a replacement can claim the old row.
-            let occupied: HashSet<String> = tx.prepare(
-                "SELECT path FROM items WHERE root_id=?1 AND (?2='' OR substr(path,1,length(?2))=?2)"
-            )?.query_map(params![root.id, prefix], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
-            files.sort_by_key(|file| occupied.contains(&file.path));
-            let mut moved = HashSet::new();
-            let mut changed = false;
             let committed_counts = (report.indexed, report.unchanged);
             for (position, f) in files.into_iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     report.cancelled = true;
                     break;
                 }
-                if selected_only && !occupied.contains(&f.path) { continue; }
-                let (id, updated) = index_photo(&tx, &root, &f, &mut moved)?;
-                if updated {
-                    report.indexed += 1;
-                    changed = true;
-                } else {
-                    report.unchanged += 1;
-                }
+                let Some(id) = changes.index(&tx, root, &f, selected_only, &mut report)? else {
+                    continue;
+                };
                 tx.prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?
                     .execute([id])?;
                 if (position + 1).is_multiple_of(1000) {
@@ -738,15 +605,30 @@ PRAGMA user_version=9; COMMIT;")?;
                 tx.rollback()?;
                 break;
             }
+            ensure!(scan_moves::directory(&directory).is_ok_and(|current| location == current),
+                "走査中にフォルダーが移動または変更されました。再読み込みしてください。");
+            let mut changed = report.indexed > committed_counts.0 || changes.missing.len() != report.missing;
             if complete {
-                let n = tx.execute(
-                    "UPDATE items SET missing=1 WHERE root_id=?1 AND id<=?2 AND missing=0
-                     AND (?3='' OR substr(path,1,length(?3))=?3) AND id NOT IN(SELECT id FROM seen)",
-                    params![root.id, last_id, prefix],
-                )?;
-                report.missing += n;
-                changed |= n > 0;
+                args.push(last_id.into());
+                let unseen = format!("{scope} AND id<=? AND missing=0 AND missing!=2 AND id NOT IN(SELECT id FROM seen)");
+                if changes.concurrent {
+                    // A concurrent rename keeps the same ID. Protect the new location
+                    // if the walker had already passed that directory.
+                    let mut check = tx.prepare(&format!("SELECT id,path FROM items WHERE {unseen}"))?;
+                    let mut rows = check.query(params_from_iter(&args))?;
+                    while let Some(row) = rows.next()? {
+                        if Path::new(&root.path).join(row.get_ref(1)?.as_str()?).try_exists().unwrap_or(true) {
+                            tx.prepare_cached("INSERT OR IGNORE INTO seen VALUES(?)")?.execute([row.get::<_, i64>(0)?])?;
+                        }
+                    }
+                }
+                let mut mark = tx.prepare(&format!("UPDATE items SET missing=1 WHERE {unseen} RETURNING id"))?;
+                for id in mark.query_map(params_from_iter(args), |row| row.get(0))? {
+                    changes.missing.insert(id?);
+                    changed = true;
+                }
             }
+            report.missing = changes.missing.len();
             if changed {
                 tx.execute("UPDATE state SET generation=generation+1", [])?;
             }
@@ -828,33 +710,40 @@ PRAGMA user_version=9; COMMIT;")?;
     }
     /// Resolve only the location columns; large notes/tags must never delay image requests.
     pub fn source_path(&self, id: i64) -> Result<PathBuf> {
-        let mut query = self.conn.prepare_cached(
-            "SELECT r.path,i.path,i.missing,i.extension FROM items i JOIN roots r ON r.id=i.root_id WHERE i.id=?",
-        )?;
-        let (root, relative, missing, extension): (String, String, bool, String) =
-            query.query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
-        Self::resolve_source(&root, &relative, missing, &extension)
+        Ok(self.source_file(id)?.path)
     }
 
-    fn resolve_source(root: &str, relative: &str, missing: bool, extension: &str) -> Result<PathBuf> {
-        ensure!(
-            supported(extension),
-            "写真ライブラリの対応形式ではありません。"
-        );
+    pub fn source_file(&self, id: i64) -> Result<SourceFile> {
+        Ok(self.current_source(id, false)?.0)
+    }
+
+    fn unedited(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.prepare_cached(
+            "SELECT 1 FROM items WHERE id=?1 AND rating=0 AND flag=0 AND label=''
+             AND memo='' AND tags='[]'
+             AND NOT EXISTS(SELECT 1 FROM develop_edits WHERE item_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM develop_history WHERE item_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM saved_recipes WHERE item_id=?1)",
+        )?.exists([id])?)
+    }
+
+    fn source_with_stamp(&self, id: i64) -> Result<(PathBuf, FileStamp)> {
+        let (source, stamp, _) = self.current_source(id, false)?;
+        Ok((source.path, stamp))
+    }
+
+    pub fn original(&self, id: i64) -> Result<Original> {
+        let (original, missing, extension) = self.conn.prepare_cached(
+            "SELECT r.path,i.path,i.missing,i.extension,i.size,i.modified,i.identity
+             FROM items i JOIN roots r ON r.id=i.root_id WHERE i.id=?",
+        )?.query_row([id], |row| {
+            Ok((Original { root: row.get(0)?, path: row.get(1)?,
+                stamp: (row.get(4)?, row.get(5)?, row.get(6)?) },
+                row.get::<_, bool>(2)?, row.get::<_, String>(3)?))
+        })?;
+        ensure!(supported(&extension), "写真ライブラリの対応形式ではありません。");
         ensure!(!missing, "ファイルが見つかりません。再走査してください。");
-        let base = std::fs::canonicalize(root).with_context(|| {
-            format!("写真の保存先にアクセスできません。ドライブ・共有フォルダの接続を確認してください：{root}")
-        })?;
-        let path = std::fs::canonicalize(base.join(relative)).with_context(|| {
-            format!(
-                "元の写真にアクセスできません。保存場所とアクセス権を確認してください：{relative}"
-            )
-        })?;
-        ensure!(
-            path.starts_with(base),
-            "登録フォルダの外にはアクセスできません。"
-        );
-        Ok(path)
+        Ok(original)
     }
     pub fn require_photo(&self, id: i64) -> Result<()> {
         let mut query = self.conn.prepare_cached("SELECT 1 FROM items WHERE id=?")?;
@@ -890,7 +779,7 @@ PRAGMA user_version=9; COMMIT;")?;
             sql.push_str(" + (SELECT generation FROM metadata_index_state WHERE id=1)");
         }
         sql.push_str(" FROM state WHERE id=1");
-        Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
+        Ok(self.conn.prepare_cached(&sql)?.query_row([], |r| r.get(0))?)
     }
     pub fn count(&self, q: &Query) -> Result<i64> {
         // A one-off selection check must not displace the paginated color search.
@@ -902,11 +791,8 @@ PRAGMA user_version=9; COMMIT;")?;
             return Ok(count);
         }
         let (sql, args) = filter(q)?;
-        Ok(self.conn.query_row(
-            &format!("SELECT count(*) FROM items WHERE {sql}"),
-            params_from_iter(args),
-            |r| r.get(0),
-        )?)
+        Ok(self.conn.prepare_cached(&format!("SELECT count(*) FROM items WHERE {sql}"))?
+            .query_row(params_from_iter(args), |r| r.get(0))?)
     }
     /// Build folder counts from the catalog without touching mounted drives.
     pub fn folders(&self) -> Result<Vec<Folder>> {
@@ -1009,51 +895,45 @@ PRAGMA user_version=9; COMMIT;")?;
         let statement = format!(
             "SELECT {COLUMNS}, {col} AS sort_key{recipe} FROM {source} WHERE {sql} ORDER BY sort_key {direction},{tie} {direction} LIMIT ?"
         );
-        let mut color_key = None;
-        let mut items = Vec::new();
+        let mut next = None;
+        let mut items = Vec::with_capacity(limit);
         let mut adjusted_ids = Vec::new();
         {
-            let mut stmt = tx.prepare(&statement)?;
+            let mut stmt = tx.prepare_cached(&statement)?;
             let mut rows = stmt.query(params_from_iter(args))?;
             while let Some(row) = rows.next()? {
                 let item = read_item(row)?;
-                if let Some(adjusted) = adjusted
-                    && items.len() < limit
-                {
+                let id = item.id;
+                if let Some(adjusted) = adjusted {
                     let value = row.get_ref("saved_recipe")?;
                     // A damaged recipe still counts as a saved edit.
                     if value != rusqlite::types::ValueRef::Null
                         && workflow::decode_recipe(value).map_or(true, |recipe| adjusted(&recipe))
                     {
-                        adjusted_ids.push(item.id);
+                        adjusted_ids.push(id);
                     }
                 }
                 items.push(item);
-                if items.len() == limit && q.photo_color.is_some() {
-                    color_key = Some(row.get::<_, i64>("sort_key")?);
+                if items.len() == limit {
+                    // Seek from the exact stored key, even if filename normalization has changed.
+                    let key = match (q.photo_color, q.sort) {
+                        (None, Sort::Name) => row.get::<_, String>("sort_key")?.into(),
+                        // Nanoseconds must survive a JavaScript JSON round trip.
+                        (None, Sort::Modified) => row.get::<_, i64>("sort_key")?.to_string().into(),
+                        _ => row.get::<_, i64>("sort_key")?.into(),
+                    };
+                    if rows.next()?.is_some() {
+                        next = Some(Cursor {
+                            generation,
+                            query: q.clone(),
+                            key,
+                            id,
+                        });
+                    }
+                    break;
                 }
             }
         }
-        let more = items.len() > limit;
-        items.truncate(limit);
-        let next = if more {
-            let i = items.last().unwrap();
-            Some(Cursor {
-                generation,
-                query: q.clone(),
-                key: match q.sort {
-                    _ if color_key.is_some() => color_key.into(),
-                    Sort::Name => normalize(&i.name).into(),
-                    Sort::Added => i.added.into(),
-                    // Nanosecond timestamps must survive a JavaScript JSON round trip.
-                    Sort::Modified => i.modified.to_string().into(),
-                    Sort::Size => i.size.into(),
-                },
-                id: i.id,
-            })
-        } else {
-            None
-        };
         tx.commit()?;
         Ok((
             Page {
@@ -1094,6 +974,20 @@ fn read_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
         label: r.get(11)?,
     })
 }
+fn root_scope(root_id: i64, folder: &Path, args: &mut Vec<Value>) -> Result<&'static str> {
+    args.push(root_id.into());
+    if folder.as_os_str().is_empty() {
+        return Ok("root_id=?");
+    }
+    // The next ASCII character after the separator bounds the prefix in the (root_id,path) index.
+    let folder = folder.to_str().context("non-UTF8 folder")?;
+    let separator = std::path::MAIN_SEPARATOR;
+    let end = char::from(separator as u8 + 1);
+    args.push(format!("{folder}{separator}").into());
+    args.push(format!("{folder}{end}").into());
+    Ok("root_id=? AND path>=? AND path<?")
+}
+
 fn filter(q: &Query) -> Result<(String, Vec<Value>)> {
     ensure!(
         !q.text.contains('\0') && q.tags.iter().all(|t| !t.contains('\0')),
@@ -1105,18 +999,7 @@ fn filter(q: &Query) -> Result<(String, Vec<Value>)> {
     } else {
         "missing=0".to_owned()
     }];
-    // Keep legacy asset records and annotations, but exclude them from photo queries.
-    conditions.push(format!(
-        "extension IN ({})",
-        vec!["?"; SUPPORTED_EXTENSIONS.len()].join(",")
-    ));
-    if let Some(rgb) = q.photo_color {
-        conditions.push(format!("{} IS NOT NULL", photo_colors::score_sql(rgb)));
-    }
-    let mut args: Vec<Value> = SUPPORTED_EXTENSIONS
-        .iter()
-        .map(|ext| Value::Text((*ext).into()))
-        .collect();
+    let mut args = Vec::new();
     ensure!(
         q.ids.len() <= 10000 && q.ids.iter().all(|id| *id > 0),
         "Invalid photo IDs"
@@ -1126,13 +1009,11 @@ fn filter(q: &Query) -> Result<(String, Vec<Value>)> {
         conditions.push("id IN (SELECT value FROM json_each(?))".into());
         args.push(Value::Text(serde_json::to_string(&q.ids)?));
     }
-    let terms: Vec<String> = normalize(&q.text)
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
+    let text = normalize(&q.text);
+    let terms = text.split_whitespace();
     let long: Vec<String> = terms
-        .iter()
-        .filter(|t| t.chars().count() >= 3 && !t.contains('\0'))
+        .clone()
+        .filter(|t| t.chars().nth(2).is_some())
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect();
     if !long.is_empty() {
@@ -1140,13 +1021,9 @@ fn filter(q: &Query) -> Result<(String, Vec<Value>)> {
         args.push(Value::Text(long.join(" AND ")));
     }
     for term in terms {
-        conditions
-            .push("(instr(name_norm,?)>0 OR instr(tags_norm,?)>0 OR instr(memo_norm,?)>0)".into());
-        args.extend([
-            Value::Text(term.clone()),
-            Value::Text(term.clone()),
-            Value::Text(term),
-        ]);
+        args.push(Value::Text(term.into()));
+        let n = args.len();
+        conditions.push(format!("(instr(name_norm,?{n}) OR instr(tags_norm,?{n}) OR instr(memo_norm,?{n}))"));
     }
     if !q.extensions.is_empty() {
         ensure!(q.extensions.len() <= 32, "too many extensions");
@@ -1215,12 +1092,12 @@ fn filter(q: &Query) -> Result<(String, Vec<Value>)> {
             clauses.join(" OR ")
         ));
     }
+    ensure!(
+        q.folder.is_none() || q.root_id.is_some(),
+        "folder filtering requires a root"
+    );
     if let Some(root_id) = q.root_id {
-        conditions.push("root_id=?".into());
-        args.push(Value::Integer(root_id));
-    }
-    if let Some(folder) = &q.folder {
-        ensure!(q.root_id.is_some(), "folder filtering requires a root");
+        let folder = q.folder.as_deref().unwrap_or_default();
         ensure!(
             !folder.contains('\0')
                 && Path::new(folder)
@@ -1228,11 +1105,12 @@ fn filter(q: &Query) -> Result<(String, Vec<Value>)> {
                     .all(|part| matches!(part, std::path::Component::Normal(_))),
             "folder must be a relative directory without parent components"
         );
-        if !folder.is_empty() {
-            let prefix = format!("{folder}{}", std::path::MAIN_SEPARATOR);
-            conditions.push("substr(path,1,length(?))=?".into());
-            args.extend([Value::Text(prefix.clone()), Value::Text(prefix)]);
+        let folder: PathBuf = Path::new(folder).components().collect();
+        if !q.include_missing && !folder.as_os_str().is_empty() {
+            // Match the partial location index so a subfolder doesn't scan the whole root.
+            conditions.push("missing!=2".into());
         }
+        conditions.push(root_scope(root_id, &folder, &mut args)?.into());
     }
     for (op, value) in [(">=", q.added_from), ("<=", q.added_to)] {
         if let Some(v) = value {
@@ -1243,6 +1121,16 @@ fn filter(q: &Query) -> Result<(String, Vec<Value>)> {
     for tag in &q.tags {
         conditions.push("id IN (SELECT item_id FROM item_tags WHERE tag=?)".into());
         args.push(Value::Text(normalize(tag.trim())));
+    }
+    // Only repository constants go into this clause. User extensions are bound above.
+    // Check it after narrower filters so legacy assets stay hidden without binding
+    // the entire format list on every page.
+    static PHOTOS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("extension IN ('{}')", SUPPORTED_EXTENSIONS.join("','"))
+    });
+    conditions.push(PHOTOS.clone());
+    if let Some(rgb) = q.photo_color {
+        conditions.push(format!("{} IS NOT NULL", photo_colors::score_sql(rgb)));
     }
     ensure!(args.len() < 900, "too many query parameters");
     Ok((conditions.join(" AND "), args))
@@ -1256,29 +1144,13 @@ struct FileRecord {
     modified: i64,
     identity: String,
 }
-fn index_photo(tx: &Transaction<'_>, root: &Root, f: &FileRecord, moved: &mut HashSet<i64>) -> Result<(i64, bool)> {
-    let old = tx.prepare_cached("SELECT id,size,modified,identity,missing FROM items WHERE root_id=? AND path=?")?
-        .query_row(params![root.id, f.path], |row| Ok((
-            row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
-            row.get::<_, String>(3)?, row.get::<_, bool>(4)?,
-        ))).optional()?;
-    let mut id = old.as_ref().map(|row| row.0);
-    let unchanged = old.as_ref().is_some_and(|(_, size, modified, identity, missing)|
-        *size == f.size && *modified == f.modified && *identity == f.identity && !missing);
-    if old.as_ref().is_none_or(|row| row.3 != f.identity)
-        && let Some(owner) = scan_moves::relocate(tx, root, f, id, moved)?
-    {
-        id = Some(owner);
-    }
-    if let Some(id) = id {
-        if unchanged && !moved.contains(&id) { return Ok((id, false)); }
-        tx.prepare_cached("UPDATE items SET size=?,modified=?,identity=?,missing=0 WHERE id=?")?
-            .execute(params![f.size, f.modified, f.identity, id])?;
-        Ok((id, true))
-    } else {
-        Ok((insert_file(tx, root.id, f)?, true))
-    }
+fn same_scan_scope(tx: &Transaction<'_>, root: &Root, selected_only: bool) -> Result<bool> {
+    Ok(tx.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM roots WHERE id=?1 AND path=?2 AND
+         EXISTS(SELECT 1 FROM photo_only_roots WHERE root_id=?1)=?3)",
+    )?.query_row(params![root.id, root.path, selected_only], |row| row.get(0))?)
 }
+
 fn insert_file(tx: &Transaction<'_>, root_id: i64, f: &FileRecord) -> Result<i64> {
     tx.prepare_cached("INSERT INTO items(root_id,path,name,name_norm,extension,size,modified,added,identity) VALUES(?,?,?,?,?,?,?,?,?)")?
         .execute(params![root_id,f.path,f.name,normalize(&f.name),f.extension,f.size,f.modified,now(),f.identity])?;
@@ -1295,38 +1167,44 @@ fn file_record(root: &Root, p: &Path, extension: String) -> Result<FileRecord> {
     Ok(FileRecord { path, name, extension, size, modified, identity })
 }
 
-type FileStamp = (i64, i64, String);
-
-fn file_stamp(p: &Path) -> Result<FileStamp> {
-    let m = std::fs::metadata(p)?;
-    let modified = unix_nanos(m.modified()?).clamp(i64::MIN.into(), i64::MAX.into()) as i64;
-    #[cfg(unix)]
-    let identity = {
-        use std::os::unix::fs::MetadataExt;
-        format!(
-            "{}:{}:{}",
-            m.dev(),
-            m.ino(),
-            m.created()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        )
-    };
-    #[cfg(windows)]
-    let identity = scan_moves::windows_identity(p).unwrap_or_else(|| format!("path:{}", p.display()));
-    #[cfg(not(any(unix, windows)))]
-    let identity = format!("path:{}", p.display());
-    if m.len() > i64::MAX as u64 {
-        bail!("file too large")
-    }
-    Ok((m.len() as i64, modified, identity))
+fn file_stamp(path: &Path) -> Result<FileStamp> {
+    Ok(FileVersion::read(path)?.stamp(path)?)
 }
 
 #[cfg(test)]
 mod development_tests {
     use super::*;
+    #[test]
+    fn cursors_follow_stored_sort_keys_and_ties_in_both_directions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        let root = catalog.add_root(dir.path())?;
+        // A catalog created with older normalization rules can have different stored keys.
+        for (name, key) in [("a.jpg", "z"), ("b.jpg", "b"), ("c.jpg", "a")] {
+            catalog.conn.execute(
+                "INSERT INTO items(root_id,path,name,name_norm,extension,size,modified,added,identity)
+                 VALUES(?1,?2,?2,?3,'jpg',1,1700000000000000001,1,?2)",
+                params![root.id, name, key],
+            )?;
+        }
+        for sort in [Sort::Name, Sort::Added, Sort::Modified, Sort::Size] {
+            for descending in [false, true] {
+                let query = Query { sort, descending, ..Default::default() };
+                let mut cursor = None;
+                for item in catalog.page(&query, 3, None)?.items {
+                    let page = catalog.page(&query, 1, cursor.as_ref())?;
+                    assert_eq!(page.items, [item]);
+                    cursor = page.next;
+                    if sort == Sort::Modified && let Some(next) = &cursor {
+                        assert_eq!(next.key, "1700000000000000001");
+                    }
+                }
+                assert!(cursor.is_none());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn unavailable_photo_location_explains_how_to_reconnect() {
         let directory = tempfile::tempdir().unwrap();
@@ -1477,7 +1355,7 @@ mod development_tests {
                 .conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            11
+            12
         );
     }
 

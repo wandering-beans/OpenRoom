@@ -21,6 +21,17 @@ pub struct Job {
     #[serde(skip)]
     pub cancel: Arc<AtomicBool>,
 }
+impl Job {
+    fn request_cancel(&self, batch_cancel: Option<&AtomicBool>) {
+        self.cancel.store(true, Ordering::SeqCst);
+        // The scan and its preview workers poll the shared batch flag between progress events.
+        if self.kind == "scan" && self.status == "running"
+            && let Some(flag) = batch_cancel
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
 pub struct Jobs {
     entries: Mutex<BTreeMap<String, Job>>,
     next: AtomicU64,
@@ -43,14 +54,17 @@ impl Jobs {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Job not found"))
     }
-    pub fn cancel(&self, id: &str) -> Result<Job> {
-        let job = self.get(id)?;
-        job.cancel.store(true, Ordering::SeqCst);
-        self.get(id)
+    pub fn cancel(&self, id: &str, batch_cancel: &AtomicBool) -> Result<Job> {
+        let entries = self.entries.lock().unwrap();
+        let job = entries
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("Job not found"))?;
+        job.request_cancel(Some(batch_cancel));
+        Ok(job.clone())
     }
-    pub fn cancel_all(&self) {
+    pub fn cancel_all(&self, batch_cancel: Option<&AtomicBool>) {
         for job in self.entries.lock().unwrap().values() {
-            job.cancel.store(true, Ordering::SeqCst);
+            job.request_cancel(batch_cancel);
         }
     }
     pub fn running(&self) -> bool {
@@ -73,6 +87,15 @@ impl Jobs {
         self: &Arc<Self>,
         kind: &str,
         app: Option<tauri::AppHandle>,
+        action: impl FnOnce(Arc<AtomicBool>, String) -> Result<Value> + Send + 'static,
+    ) -> Result<Job> {
+        self.start_with_batch(kind, app, None, action)
+    }
+    pub fn start_with_batch(
+        self: &Arc<Self>,
+        kind: &str,
+        app: Option<tauri::AppHandle>,
+        batch: Option<tokio::sync::OwnedMutexGuard<()>>,
         action: impl FnOnce(Arc<AtomicBool>, String) -> Result<Value> + Send + 'static,
     ) -> Result<Job> {
         let mut entries = self.entries.lock().unwrap();
@@ -130,10 +153,54 @@ impl Jobs {
                 Ok(value) => job.result = Some(value),
                 Err(error) => job.error = Some(format!("{error:#}")),
             }
+            // A waiting GUI batch can reuse the cancellation flag once the scan is terminal.
+            drop(batch);
             if let Some(app) = app {
                 let _ = app.emit("mcp-job", &*job);
             }
         });
         Ok(job)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancelling_a_finished_scan_spares_the_waiting_preview_batch() {
+        let jobs = Arc::new(Jobs::default());
+        let batch = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = batch.clone().lock_owned().await;
+        let scan = jobs
+            .start_with_batch("scan", None, Some(guard), |_, _| Ok(Value::Null))
+            .unwrap();
+
+        let _preview = tokio::time::timeout(Duration::from_secs(5), batch.lock())
+            .await
+            .unwrap();
+        let batch_cancel = AtomicBool::new(false);
+        let job = jobs.cancel(&scan.id, &batch_cancel).unwrap();
+        assert!(!batch_cancel.load(Ordering::SeqCst));
+        assert_eq!(job.status, "completed");
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_a_scan_error_spares_the_waiting_preview_batch() {
+        let jobs = Arc::new(Jobs::default());
+        let batch = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = batch.clone().lock_owned().await;
+        let scan = jobs
+            .start_with_batch("scan", None, Some(guard), |_, _| bail!("scan failed"))
+            .unwrap();
+
+        let _preview = tokio::time::timeout(Duration::from_secs(5), batch.lock())
+            .await
+            .unwrap();
+        let batch_cancel = AtomicBool::new(false);
+        jobs.cancel_all(Some(&batch_cancel));
+        assert!(!batch_cancel.load(Ordering::SeqCst));
+        assert_eq!(jobs.get(&scan.id).unwrap().status, "failed");
     }
 }

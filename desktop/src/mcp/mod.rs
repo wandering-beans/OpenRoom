@@ -90,25 +90,17 @@ impl McpState {
         }
     }
     pub fn shutdown(&self) {
-        self.jobs.cancel_all();
-        self.bridge.stop();
-        if let Ok(running) = self.running.try_lock()
-            && let Some(running) = running.as_ref()
-        {
-            running.operations.stop.cancel();
-            if self
-                .jobs
-                .list()
-                .iter()
-                .any(|job| job.kind == "scan" && job.status == "running")
-            {
-                running
-                    .operations
-                    .state
-                    .cancel
-                    .store(true, Ordering::SeqCst);
-            }
+        let running = self.running.try_lock().ok();
+        self.stop_requests(running.as_deref().and_then(Option::as_ref));
+    }
+    fn stop_requests(&self, running: Option<&Running>) {
+        if let Some(server) = running {
+            server.operations.stop.cancel();
         }
+        self.bridge.stop();
+        self.jobs.cancel_all(
+            running.map(|server| server.operations.state.library.batch_cancel.as_ref()),
+        );
     }
 }
 fn save_config(data: &Path, config: &Config) -> Result<()> {
@@ -298,21 +290,7 @@ async fn configure(
     ensure!(config.port > 0, "ポートは1〜65535で指定してください");
     let mut running = state.running.lock().await;
     if let Some(previous) = running.take() {
-        previous.operations.stop.cancel();
-        state.bridge.stop();
-        state.jobs.cancel_all();
-        if state
-            .jobs
-            .list()
-            .iter()
-            .any(|job| job.kind == "scan" && job.status == "running")
-        {
-            previous
-                .operations
-                .state
-                .cancel
-                .store(true, Ordering::SeqCst);
-        }
+        state.stop_requests(Some(&previous));
         previous.task.abort();
     }
     if let Err(error) = save_config(&state.data, &config) {
@@ -502,21 +480,11 @@ async fn stop_for_exit(
 ) -> Reply<()> {
     let mut running = state.running.lock().await;
     let was_running = running.is_some();
+    state.stop_requests(running.as_ref());
     if let Some(server) = running.take() {
-        server.operations.stop.cancel();
         server.task.abort();
         let _ = server.task.await;
-        if state
-            .jobs
-            .list()
-            .iter()
-            .any(|job| job.kind == "scan" && job.status == "running")
-        {
-            server.operations.state.library.batch_cancel.store(true, Ordering::SeqCst);
-        }
     }
-    state.jobs.cancel_all();
-    state.bridge.stop();
     state.status.lock().unwrap().running = false;
     drop(running);
     let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {

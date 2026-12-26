@@ -47,7 +47,9 @@ fn main() {
         && std::env::var_os("CARGO_FEATURE_VULKAN").is_some()
     {
         println!("cargo:rerun-if-changed=native/vulkan.cpp");
-        println!("cargo:rerun-if-changed=native/color.hlsl");
+        for shader in ["color.hlsl", "preview.hlsl", "mask_weight.h", "camera.h"] {
+            println!("cargo:rerun-if-changed=native/{shader}");
+        }
         let output =
             std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("color.spv");
         let status = std::process::Command::new("glslangValidator")

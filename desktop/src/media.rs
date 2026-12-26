@@ -1,6 +1,19 @@
 //! Rendering boundary. Search, caching and UI never depend on native frameworks.
 use crate::Preview;
 use std::path::Path;
+
+impl From<openroom_media::RenderInfo> for Preview {
+    fn from(info: openroom_media::RenderInfo) -> Self {
+        Self {
+            path: String::new(),
+            width: info.width,
+            height: info.height,
+            render_width: info.render_width,
+            render_height: info.render_height,
+        }
+    }
+}
+
 pub fn worker_executable() -> std::io::Result<std::path::PathBuf> {
     #[cfg(test)]
     if let Some(path) = std::env::var_os("AE_TEST_EXECUTABLE") {
@@ -33,13 +46,13 @@ impl Renderer {
         #[cfg(target_os = "macos")]
         {
             static KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-                format!("{}-media-v4", macos::HELPER_NAME.as_str())
+                format!("{}-media-v5", macos::HELPER_NAME.as_str())
             });
             &KEY
         }
         #[cfg(not(target_os = "macos"))]
         {
-            "portable-image-media-v4"
+            "portable-image-media-v5"
         }
     }
     pub fn library_pixels(
@@ -49,7 +62,7 @@ impl Renderer {
         let format = openroom_media::source_format(source)?;
         #[cfg(not(target_os = "macos"))]
         if matches!(format.as_str(), "jpeg" | "jpg" | "png") {
-            let (pixels, info) = portable_pixels(source, 1600)?;
+            let (pixels, info) = portable_pixels(source, &format, 1600)?;
             return Ok((pixels.into_rgb8(), info));
         }
         let intermediate = work_dir.join("source.tif");
@@ -88,10 +101,7 @@ impl Renderer {
         {
             #[cfg(test)]
             if std::env::var_os("AE_TEST_EXECUTABLE").is_none() {
-                let info = openroom_media::render(source, destination, bound)?;
-                let mut value = serde_json::to_value(info)?;
-                value["path"] = "".into();
-                return Ok(serde_json::from_value(value)?);
+                return openroom_media::render(source, destination, bound).map(Into::into);
             }
             let mut command = std::process::Command::new(worker_executable()?);
             command
@@ -99,11 +109,8 @@ impl Renderer {
                 .arg(source)
                 .arg(destination)
                 .arg(bound.to_string());
-            let mut value: serde_json::Value = run_worker(command, Some(destination), cancelled)?;
-            {
-                value["path"] = "".into();
-                return Ok(serde_json::from_value(value)?);
-            }
+            return run_worker::<openroom_media::RenderInfo>(command, Some(destination), cancelled)
+                .map(Into::into);
         }
         #[cfg(target_os = "macos")]
         {
@@ -111,7 +118,7 @@ impl Renderer {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            render_portable(source, destination, bound)
+            render_portable(source, ext, destination, bound)
         }
     }
 }
@@ -147,51 +154,20 @@ pub(super) fn confirmed_bad_input(source: &Path) -> bool {
 
 // Compiled and tested on macOS too, so the portable backend cannot silently rot.
 #[cfg(any(not(target_os = "macos"), test))]
-fn render_portable(source: &Path, destination: &Path, bound: u32) -> anyhow::Result<Preview> {
-    let (thumbnail, info) = portable_pixels(source, bound)?;
+fn render_portable(source: &Path, format: &str, destination: &Path, bound: u32) -> anyhow::Result<Preview> {
+    let (thumbnail, info) = portable_pixels(source, format, bound)?;
     openroom_media::write_preview(destination, &thumbnail.into_rgba8())?;
     Ok(info)
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
-fn portable_pixels(source: &Path, bound: u32) -> anyhow::Result<(image::DynamicImage, Preview)> {
-    use image::ImageDecoder;
-    anyhow::ensure!((1..=4096).contains(&bound), "Invalid size");
-    let reader = image::ImageReader::open(source)?.with_guessed_format()?;
-    anyhow::ensure!(
-        matches!(
-            reader.format(),
-            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
-        ),
-        "この描画経路ではPNG/JPEGのみ表示できます。"
-    );
-    let mut decoder = reader.into_decoder()?;
-    let orientation = decoder.orientation()?;
-    let mut image = image::DynamicImage::from_decoder(decoder)?;
-    image.apply_orientation(orientation);
-    let (width, height) = (image.width(), image.height());
-    let thumbnail = if width.max(height) <= bound {
-        image
-    } else {
-        let cpu_thumbnail = || {
-            let _stage = openroom_develop::timing::start("portable-thumbnail-cpu");
-            image.thumbnail(bound, bound)
-        };
-        #[cfg(target_os = "windows")]
-        let thumbnail = openroom_develop::library_thumbnail(&image, bound)
-            .map(image::DynamicImage::ImageRgba8).unwrap_or_else(cpu_thumbnail);
-        #[cfg(not(target_os = "windows"))]
-        let thumbnail = cpu_thumbnail();
-        thumbnail
-    };
-    let info = Preview {
-        path: String::new(),
-        width: width as usize,
-        height: height as usize,
-        render_width: thumbnail.width() as usize,
-        render_height: thumbnail.height() as usize,
-    };
-    Ok((thumbnail, info))
+fn portable_pixels(source: &Path, format: &str, bound: u32) -> anyhow::Result<(image::DynamicImage, Preview)> {
+    #[cfg(target_os = "windows")]
+    let resize = openroom_develop::library_thumbnail;
+    #[cfg(not(target_os = "windows"))]
+    let resize = |_: &image::DynamicImage, _: u32| None;
+    let (pixels, info) = openroom_media::preview_pixels(source, format, bound, resize)?;
+    Ok((pixels, info.into()))
 }
 
 pub(super) fn run_worker<T: serde::de::DeserializeOwned>(
@@ -262,6 +238,28 @@ pub(super) fn run_worker_with_timeout<T: serde::de::DeserializeOwned>(
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+pub const METADATA_BATCH: usize = 16;
+
+/// Amortize worker startup without decoding untrusted media in the UI process.
+/// A failed worker or an overlong command line falls back to one worker per file.
+pub fn metadata_batch(
+    paths: &[&Path], cancelled: &dyn Fn() -> bool,
+) -> Vec<anyhow::Result<openroom_media::metadata::PhotoMetadata>> {
+    type Row = Result<openroom_media::metadata::PhotoMetadata, String>;
+    if paths.len() > 1 && (!cfg!(test) || std::env::var_os("AE_TEST_EXECUTABLE").is_some())
+        && let Ok(executable) = worker_executable()
+    {
+        let mut command = std::process::Command::new(executable);
+        command.arg("--photo-metadata-batch").args(paths);
+        if let Ok(rows) = run_worker::<Vec<Row>>(command, None, cancelled)
+            && rows.len() == paths.len()
+        {
+            return rows.into_iter().map(|r| r.map_err(anyhow::Error::msg)).collect();
+        }
+    }
+    paths.iter().map(|path| read_metadata(path, cancelled)).collect()
 }
 
 /// Each caller supplies its own cancellation signal; selection changes do not cancel MCP reads.
@@ -362,10 +360,10 @@ mod tests {
         DynamicImage::ImageRgba16(rgba).save(&png).unwrap();
         for path in [jpeg, png] {
             let reference = dir.path().join("reference.tif");
-            let info = render_portable(&path, &reference, 1600).unwrap();
+            let info = openroom_media::render(&path, &reference, 1600).unwrap();
             #[cfg(target_os = "macos")]
             let (pixels, direct) = {
-                let (image, info) = portable_pixels(&path, 1600).unwrap();
+                let (image, info) = portable_pixels(&path, &openroom_media::source_format(&path).unwrap(), 1600).unwrap();
                 (image.into_rgb8(), info)
             };
             #[cfg(not(target_os = "macos"))]
@@ -388,10 +386,11 @@ mod tests {
                 .unwrap();
             let before = std::fs::read(&source).unwrap();
             let destination = dir.path().join("output.tmp");
-            let result = render_portable(&source, &destination, 384).unwrap();
+            let format = format.extensions_str()[0];
+            let result = render_portable(&source, format, &destination, 384).unwrap();
             assert_eq!((result.width, result.height), (800, 400));
             assert_eq!((result.render_width, result.render_height), (384, 192));
-            let (full, info) = portable_pixels(&source, 1600).unwrap();
+            let (full, info) = portable_pixels(&source, format, 1600).unwrap();
             assert_eq!((full.width(), full.height()), (800, 400));
             assert_eq!((info.render_width, info.render_height), (800, 400));
             assert_eq!(
@@ -405,12 +404,12 @@ mod tests {
                 384
             );
             assert_eq!(before, std::fs::read(&source).unwrap());
-            assert!(render_portable(&source, &destination, 0).is_err());
-            assert!(render_portable(&source, &destination, 384).is_err());
+            assert!(render_portable(&source, format, &destination, 0).is_err());
+            assert!(render_portable(&source, format, &destination, 384).is_err());
             std::fs::remove_file(&destination).unwrap();
         }
         let bad = dir.path().join("broken.png");
         std::fs::write(&bad, b"broken").unwrap();
-        assert!(render_portable(&bad, &dir.path().join("bad.tmp"), 384).is_err());
+        assert!(render_portable(&bad, "png", &dir.path().join("bad.tmp"), 384).is_err());
     }
 }

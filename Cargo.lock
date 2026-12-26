@@ -35,15 +35,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ag-psd"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6470c6a2f96a00a8d4154504020b34807c2282438c98f90f5069ef3f8cb0e7bf"
-dependencies = [
- "flate2",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3829,13 +3820,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "openroom-photo-files",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
  "unicode-normalization",
  "walkdir",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3905,12 +3897,12 @@ dependencies = [
 name = "openroom-media"
 version = "0.1.0"
 dependencies = [
- "ag-psd",
  "anyhow",
  "flate2",
  "image",
  "libheif-rs",
  "moxcms",
+ "openroom-photo-files",
  "rawler",
  "rayon",
  "serde",
@@ -3924,6 +3916,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rayon",
+]
+
+[[package]]
+name = "openroom-photo-files"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

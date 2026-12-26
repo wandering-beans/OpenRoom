@@ -63,6 +63,8 @@ struct Images {
     camera_fallback: bool,
     #[serde(default)]
     jpeg_fallback: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rejected_large_avif: bool,
     extension: String,
     width: usize,
     height: usize,
@@ -93,13 +95,11 @@ impl StoredPair {
     }
 
     fn outdated_development(&self) -> bool {
-        (self.photo.raw || self.photo.revision.is_some())
-            && self.images.as_ref().is_some_and(|images| images.outdated(self.photo.raw))
+        self.images.as_ref().is_some_and(|images| images.outdated(self.photo.raw))
     }
 
-    fn outdated(&self) -> bool {
-        self.outdated_development()
-            || self.photo.record.as_ref().is_some_and(|record| record.stamp != self.photo.stamp)
+    fn stamp_changed(&self) -> bool {
+        self.photo.record.as_ref().is_some_and(|record| record.stamp != self.photo.stamp)
     }
 }
 
@@ -152,7 +152,8 @@ struct Usage {
     inventoried: bool,
     files: HashMap<PathBuf, u64>,
     bytes: u64,
-    reserved: u64,
+    // Each decoder reserves IMPORT_RESERVE bytes and may need a cached input until commit.
+    reservations: HashMap<i64, Option<PathBuf>>,
 }
 
 impl Usage {
@@ -167,7 +168,7 @@ impl Usage {
         let mut sizes = HashMap::with_capacity(paths.len());
         let mut total = 0;
         for path in paths {
-            let bytes = allocated(&path)?;
+            let bytes = allocated(&std::fs::symlink_metadata(&path)?)?;
             sizes.insert(path, bytes);
             total += bytes;
         }
@@ -177,11 +178,12 @@ impl Usage {
         Ok(())
     }
 
-    fn record(&mut self, path: &Path) -> Result<()> {
-        let bytes = allocated(path)?;
+    fn record(&mut self, path: &Path) -> Result<u64> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        let bytes = allocated(&metadata)?;
         self.bytes -= self.files.insert(path.to_owned(), bytes).unwrap_or(0);
         self.bytes += bytes;
-        Ok(())
+        Ok(metadata.len())
     }
 }
 
@@ -220,7 +222,7 @@ struct Reservation<'a> {
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         self.store.early.lock().unwrap().remove(&self.id);
-        self.store.usage.lock().unwrap().reserved -= IMPORT_RESERVE;
+        self.store.usage.lock().unwrap().reservations.remove(&self.id);
     }
 }
 
@@ -246,8 +248,7 @@ fn share(lock: &std::fs::File) -> Result<()> {
     }
 }
 
-fn allocated(path: &Path) -> Result<u64> {
-    let metadata = std::fs::symlink_metadata(path)?;
+fn allocated(metadata: &std::fs::Metadata) -> Result<u64> {
     ensure!(
         metadata.is_file(),
         "プレビューの保存領域に通常ファイル以外があります。"
@@ -295,17 +296,18 @@ fn working_bytes(cache: &Path) -> Result<u64> {
     files(cache, &mut paths)?;
     paths
         .iter()
-        .try_fold(0, |total, path| Ok(total + allocated(path)?))
+        .try_fold(0, |total, path| Ok(total + allocated(&std::fs::symlink_metadata(path)?)?))
 }
 
 fn database_bytes(db: &Path) -> Result<u64> {
-    let mut total = allocated(db)?;
+    let mut total = allocated(&std::fs::symlink_metadata(db)?)?;
     for suffix in ["-wal", "-shm"] {
         let mut path = db.as_os_str().to_os_string();
         path.push(suffix);
-        let path = PathBuf::from(path);
-        if path.exists() {
-            total += allocated(&path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => total += allocated(&metadata)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(total)
@@ -433,7 +435,7 @@ impl Store {
         // On filesystems without advisory locks, retain the existing startup cleanup.
         if exclusive != Some(false) {
             if db.is_file() {
-                let catalog = Catalog::open(db)?;
+                let catalog = Catalog::open_existing(db)?;
                 if let Err(err) = store.finish_trash_cleanup(&catalog, &working, true) {
                     eprintln!("Pending trash preview cleanup: {err:#}");
                 }
@@ -535,7 +537,20 @@ impl Store {
         self.checked_preview(catalog, &pair, bound, revision, allow_previous_renderer)
     }
 
+    fn browser_rejects(&self, pair: &StoredPair, bound: u32) -> bool {
+        pair.images.as_ref().is_some_and(|images| images.extension == "avif"
+            && (!self.avif.load(Ordering::SeqCst) || (bound == 1600 && images.rejected_large_avif)))
+    }
+
     fn checked_preview(
+        &self, catalog: &Catalog, pair: &StoredPair, bound: u32,
+        revision: Option<i64>, allow_previous_renderer: bool,
+    ) -> Result<Option<Preview>> {
+        if self.browser_rejects(pair, bound) { return Ok(None); }
+        self.stored_preview(catalog, pair, bound, revision, allow_previous_renderer)
+    }
+
+    fn stored_preview(
         &self, catalog: &Catalog, pair: &StoredPair, bound: u32,
         revision: Option<i64>, allow_previous_renderer: bool,
     ) -> Result<Option<Preview>> {
@@ -576,9 +591,6 @@ impl Store {
             && photo.raw
             && catalog.source_path(id).is_ok()
         {
-            return Ok(None);
-        }
-        if images.extension == "avif" && !self.avif.load(Ordering::SeqCst) {
             return Ok(None);
         }
         let dimensions = if bound == 384 {
@@ -686,12 +698,16 @@ impl Store {
         Ok(())
     }
 
-    fn reserve(&self, state: &AppState, usage: &mut Usage, bytes: u64, evict: bool) -> Result<std::fs::File> {
+    fn reserve(
+        &self, state: &AppState, usage: &mut Usage, id: i64, stored: Option<&Preview>, evict: bool,
+    ) -> Result<std::fs::File> {
+        let bytes = (usage.reservations.len() as u64 + 1) * IMPORT_RESERVE;
+        let input = stored.map(|preview| PathBuf::from(&preview.path));
         let limit = IMAGE_LIMIT.min(TOTAL_LIMIT.saturating_sub(database_bytes(&state.db)?));
         let lock = cache_lock(&self.directory, ".publication.lock")?;
         usage.inventory(&self.directory)?;
-        if usage.bytes + bytes > limit && usage.reserved == 0 && lock.try_lock().is_ok() {
-            self.reclaim_orphans(&Catalog::open(&state.db)?, usage)?;
+        if usage.bytes + bytes > limit && usage.reservations.is_empty() && lock.try_lock().is_ok() {
+            self.reclaim_orphans(&Catalog::open_existing(&state.db)?, usage)?;
             lock.unlock()?;
         }
         // Hold a shared lock until publication or rollback completes. Volumes without
@@ -703,6 +719,8 @@ impl Store {
                 .files
                 .keys()
                 .filter(|path| path.starts_with(&large_dir))
+                .filter(|path| input.as_ref() != Some(*path)
+                    && !usage.reservations.values().flatten().any(|other| other == *path))
                 .filter_map(|path| {
                     std::fs::metadata(path)
                         .and_then(|m| m.modified())
@@ -728,6 +746,7 @@ impl Store {
                 "プレビューの保存容量が上限に達しました。カタログを分けて取り込んでください。"
             )
         );
+        usage.reservations.insert(id, input);
         Ok(lock)
     }
 
@@ -820,12 +839,15 @@ impl Store {
         if images.extension == "avif" {
             // A decodable AVIF can still be rejected by the browser; remember its JPEG fallback.
             images.jpeg_fallback = true;
+            images.rejected_large_avif |= bound == 1600;
             catalog.save_library_preview(
                 id,
                 &record.stamp,
                 Some(&serde_json::to_string(&images)?),
                 None,
             )?;
+            // The native decoder can use this file to repair the pair with the original offline.
+            if bound == 1600 { return Ok(()); }
         }
         self.remove(
             &mut usage,
@@ -853,7 +875,7 @@ impl Store {
     ) -> Result<usize> {
         let _workspace = self.workspace.write().unwrap();
         let mut usage = self.usage.lock().unwrap();
-        Catalog::open(&state.db)?.remove_catalog_items_at_generation(selection, generation, |catalog| {
+        Catalog::open_existing(&state.db)?.remove_catalog_items_at_generation(selection, generation, |catalog| {
             let full = !matches!(selection, openroom_catalog::removal::Removal::Photos { .. });
             self.clean_removed_previews(&state.cache, catalog, &mut usage, full)
         })
@@ -866,7 +888,7 @@ impl Store {
         recycle: impl FnMut(&Path) -> Result<()>,
     ) -> Result<openroom_catalog::removal::TrashReport> {
         let _workspace = self.workspace.write().unwrap();
-        let catalog = Catalog::open(&state.db)?;
+        let catalog = Catalog::open_existing(&state.db)?;
         let result = catalog.trash_photos(plan, recycle);
         let cleanup = self.finish_trash_cleanup(&catalog, &state.cache, false);
         let mut report = result?;
@@ -963,6 +985,7 @@ impl Store {
         let (Some(record), Some(images)) = (&pair.photo.record, &pair.images) else { return false };
         record.error.is_none()
             && record.stamp == pair.photo.stamp
+            && !images.rejected_large_avif
             && images.version == VERSION
             && ["avif", "jpg"].contains(&images.extension.as_str())
             && [(384, images.thumbnail_bytes), (1600, images.large_bytes)]
@@ -1001,7 +1024,7 @@ impl Store {
             !directory(destination).exists(),
             "コピー先のプレビュー保存先はすでに存在します。"
         );
-        Catalog::open(db)?.backup(destination)?;
+        Catalog::open_existing(db)?.backup(destination)?;
         if let Err(error) = copy(db, destination) {
             let _ = std::fs::remove_file(destination);
             return Err(error);
@@ -1135,33 +1158,43 @@ impl Store {
         #[cfg(test)]
         { self.counts.lock().unwrap().entry(id).or_default().requests += 1; }
         // Explicit library edits need their result now; Develop autosaves remain deferred.
-        let deferred = if defer_edits { pair.photo.update } else { None };
-        if deferred
-            .is_some_and(|(_, ready)| !ready || self.updates.active.load(Ordering::SeqCst) == id)
-        {
+        let held = |pair: &StoredPair| defer_edits && pair.photo.update
+            .is_some_and(|(_, ready)| !ready || self.updates.active.load(Ordering::SeqCst) == id);
+        if held(&pair) {
             return Ok(false);
         }
+        let deferred = defer_edits && pair.photo.update.is_some();
         let generation = self.updates.generation.load(Ordering::SeqCst);
         let cancelled = &|| {
             cancelled()
-                || (deferred.is_some()
+                || (deferred
                     && self.updates.generation.load(Ordering::SeqCst) != generation)
         };
-        let outdated = pair.outdated();
-        if outdated && catalog.source_path(id).is_err() {
-            return Ok(false);
+        let stamp_changed = pair.stamp_changed();
+        let outdated = stamp_changed || pair.outdated_development();
+        let large = if stamp_changed { None } else { self.checked_preview(catalog, &pair, 1600, None, false)? };
+        // Offline repairs may keep an older renderer, never a different edit or original.
+        let mut source_error = None;
+        if outdated && let Err(error) = catalog.source_path(id) {
+            if stamp_changed || (large.is_none() && !self.browser_rejects(&pair, 1600)) {
+                return Ok(false);
+            }
+            source_error = Some(error);
         }
-        let large = self.checked_preview(catalog, &pair, 1600, None, false)?;
-        if !outdated && large.is_some() && self.checked_preview(catalog, &pair, 384, None, false)?.is_some() {
+        if (!outdated || source_error.is_some()) && large.is_some()
+            && self.checked_preview(catalog, &pair, 384, None, false)?.is_some()
+        {
             if let Some(record) = pair.photo.record.filter(|record| record.error.is_some()) {
                 catalog.clear_verified_preview_error(id, &record)?;
             }
             return Ok(false);
         }
-        drop(pair);
-        if large.is_none() {
-            catalog.refresh_preview_source(id)?;
+        // Prefer the current original over another lossy encode. Only fall back to AVIF offline.
+        if large.is_none() && source_error.is_none() && let Err(error) = catalog.refresh_preview_source(id) {
+            if outdated || !self.browser_rejects(&pair, 1600) { return Err(error); }
+            source_error = Some(error);
         }
+        drop(pair);
         let wait = openroom_develop::timing::start("queue");
         let (rank, view_version) = match priority {
             PreviewPriority::Import => (0, None),
@@ -1178,26 +1211,35 @@ impl Store {
         let mut usage = self.usage.lock().unwrap();
         // Recheck after another import, repair, or edit-save job released the writer.
         let pair = StoredPair::require(catalog, id)?;
-        let stored = if pair.outdated() { None } else {
+        if held(&pair) {
+            return Ok(false);
+        }
+        let convert_avif = source_error.is_some() && self.browser_rejects(&pair, 1600);
+        let stored = if pair.stamp_changed() || (source_error.is_none() && pair.outdated_development()) {
+            None
+        } else if convert_avif {
+            self.stored_preview(catalog, &pair, 1600, None, false)?
+        } else {
             self.checked_preview(catalog, &pair, 1600, None, false)?
         };
-        if stored.is_some() && self.checked_preview(catalog, &pair, 384, None, false)?.is_some() {
+        if stored.is_some() && !convert_avif && self.checked_preview(catalog, &pair, 384, None, false)?.is_some() {
             return Ok(false);
+        }
+        if stored.is_none() && let Some(error) = source_error {
+            return Err(error);
         }
         let PreviewSnapshot { raw, stamp, revision, record: old, .. } = pair.photo;
         let previous = pair.images;
         ensure!(!cancelled(), "プレビュー生成を中止しました。");
-        let required = usage.reserved + IMPORT_RESERVE;
         // Concurrent import workers own their directories; only tidy shared render outputs
         // before the first job starts. Working bytes never consume the stored-preview budget.
-        if usage.reserved == 0
+        if usage.reservations.is_empty()
             && let Ok(displayed) = self.shared_outputs.try_lock()
         {
             let keep = displayed.as_ref().map(|paths| paths.each_ref().map(PathBuf::as_path));
             reclaim_work_space(&state.cache, keep.as_ref().map_or(&[], |paths| paths.as_slice()))?;
         }
-        let _publication = self.reserve(state, &mut usage, required, evict)?;
-        usage.reserved += IMPORT_RESERVE;
+        let _publication = self.reserve(state, &mut usage, id, stored.as_ref(), evict)?;
         drop(usage);
         let _reservation = Reservation { store: self, id };
         let temporary = tempfile::Builder::new().prefix("import-").tempdir_in(&state.cache)?;
@@ -1213,18 +1255,18 @@ impl Store {
                 },
                 None => None,
             }.unzip();
-            let mut camera_fallback = stored.is_some()
-                && previous.as_ref().is_some_and(|images| images.camera_fallback);
-            let mut raw_developed = raw && !camera_fallback;
-            let render_version = if stored.is_some() {
-                previous.as_ref().unwrap().render_version.clone()
+            let cached = previous.as_ref().filter(|_| stored.is_some());
+            let mut camera_fallback = cached.is_some_and(|images| images.camera_fallback);
+            let mut raw_developed = cached.map_or(raw, |images| images.raw_developed);
+            let render_version = if let Some(images) = cached {
+                images.render_version.clone()
             } else if raw {
                 format!("{}-raw-library-v1", openroom_develop::RAW_RENDER_VERSION)
             } else {
                 openroom_develop::RENDER_VERSION.into()
             };
             let jpeg_fallback = previous.as_ref().is_some_and(|images| images.jpeg_fallback);
-            let avif = !jpeg_fallback
+            let avif = !jpeg_fallback && !convert_avif
                 && stored
                     .as_ref()
                     .map_or(self.avif.load(Ordering::SeqCst), |preview| {
@@ -1334,6 +1376,7 @@ impl Store {
                 raw_developed,
                 camera_fallback,
                 jpeg_fallback,
+                rejected_large_avif: false,
                 extension: extension.into(),
                 width: info.width,
                 height: info.height,
@@ -1368,13 +1411,13 @@ impl Store {
                     bytes.len() < 16 * 1024 * 1024,
                     "プレビューが保存予約量を超えています。"
                 );
+                let _publish = openroom_develop::timing::start("publish");
+                let file = temporary.path().join(format!("{bound}.{extension}"));
+                std::fs::write(&file, bytes)?;
                 let mut usage = self.usage.lock().unwrap();
                 let target = self.path(images.disk_stamp(&stamp), extension, bound, &render_version);
                 self.check_cache_path(&target)?;
                 std::fs::create_dir_all(target.parent().unwrap())?;
-                let _publish = openroom_develop::timing::start("publish");
-                let file = temporary.path().join(format!("{bound}.{extension}"));
-                std::fs::write(&file, bytes)?;
                 // A large-image repair can replace a still-valid thumbnail at the same path.
                 let backup = if target.try_exists()? {
                     ensure!(std::fs::symlink_metadata(&target)?.is_file(), "Invalid preview file");
@@ -1388,11 +1431,11 @@ impl Store {
                 };
                 std::fs::rename(&file, &target)?;
                 written.push((target.clone(), backup));
-                usage.record(&target)?;
+                let size = usage.record(&target)?;
                 if bound == 384 {
-                    images.thumbnail_bytes = std::fs::metadata(&target)?.len();
+                    images.thumbnail_bytes = size;
                 } else {
-                    images.large_bytes = std::fs::metadata(&target)?.len();
+                    images.large_bytes = size;
                 }
                 // Preserve the old file references until a replacement pair commits.
                 if old.is_none() && bound == 384 {
@@ -1513,7 +1556,7 @@ pub fn prepare_pending(
     state: &AppState,
     progress: impl Fn(&Progress),
 ) -> Result<Progress> {
-    let catalog = Catalog::open(&state.db)?;
+    let catalog = Catalog::open_existing(&state.db)?;
     let ids = catalog.pending_library_preview_items(None, VERSION, &failure_decoder(state))?;
     prepare_batch(state, None, false, Some(ids), progress)
 }
@@ -1533,7 +1576,7 @@ pub(super) fn prepare_batch(
     pending_ids: Option<Vec<i64>>,
     progress: impl Fn(&Progress),
 ) -> Result<Progress> {
-    let catalog = Catalog::open(&state.db)?;
+    let catalog = Catalog::open_existing(&state.db)?;
     let total = match &pending_ids {
         Some(ids) => ids.len(),
         None => catalog.count(&crate::Query {
@@ -1578,7 +1621,7 @@ pub(super) fn prepare_batch(
                     crate::develop_worker::begin_batch();
                     let cancelled =
                         || state.cancel.load(Ordering::SeqCst) || stopped.load(Ordering::SeqCst);
-                    let catalog = match Catalog::open(&state.db) {
+                    let catalog = match Catalog::open_existing(&state.db) {
                         Ok(catalog) => catalog,
                         Err(error) => {
                             let _ = send.send((0, Err(error)));
@@ -1740,6 +1783,24 @@ mod tests {
             assert!(clear_work_space(dir.path()).is_err());
             assert_eq!(std::fs::read(&base).unwrap(), b"active prefetch");
         }
+    }
+
+    #[test]
+    fn queued_import_respects_an_autosave_before_admission() {
+        let (_dir, state, _) = fixture();
+        let mut catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        let queued = StoredPair::require(&catalog, id).unwrap();
+        catalog.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0).unwrap();
+        assert_eq!(catalog.preview_update(id).unwrap(), Some((1, false)));
+        let generated = state.library.generate_inner(
+            &state, &catalog, queued, &|| false, false, true, PreviewPriority::Import,
+        ).unwrap();
+        assert!(!generated);
+        assert_eq!(state.library.counts.lock().unwrap()[&id].renders, 0);
+        assert!(catalog.library_preview(id).unwrap().is_none());
+        catalog.release_preview_updates(0).unwrap();
+        assert!(state.library.generate(&state, id, &|| false, true).unwrap());
     }
 
     #[test]
@@ -2466,7 +2527,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(state.library.usage.lock().unwrap().reserved, 0);
+        assert!(state.library.usage.lock().unwrap().reservations.is_empty());
         state.cancel.store(false, Ordering::SeqCst);
         assert!(state.library.generate_explicit(&state, id).unwrap());
         let preview = state
@@ -2534,6 +2595,141 @@ mod tests {
         assert!(!state.library.generate_explicit(&state, id).unwrap(), "unchanged previews must work offline without another render");
     }
 
+    fn set_preview_render_version(state: &AppState, catalog: &Catalog, id: i64, version: &str) {
+        let record = catalog.library_preview(id).unwrap().unwrap();
+        let mut images: Images = serde_json::from_str(record.data.as_ref().unwrap()).unwrap();
+        for bound in [384, 1600] {
+            let path = |version| state.library.path(images.disk_stamp(&record.stamp), &images.extension, bound, version);
+            let target = path(version);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::rename(path(&images.render_version), target).unwrap();
+        }
+        images.render_version = version.into();
+        assert!(catalog.save_library_preview(id, &record.stamp, Some(&serde_json::to_string(&images).unwrap()), None).unwrap());
+    }
+
+    #[test]
+    fn offline_edited_avif_keeps_its_renderer_until_the_source_returns() {
+        let (dir, state, root) = fixture();
+        let mut catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        catalog.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0).unwrap();
+        catalog.release_preview_updates(0).unwrap();
+        assert!(state.library.generate_explicit(&state, id).unwrap());
+        let offline = dir.path().join("offline");
+        for version in ["develop-fast-v1", "develop-rtengine-5.13-19241791-v14", ""] {
+            set_preview_render_version(&state, &catalog, id, version);
+            let avif = state.library.lookup(&catalog, id, 1600).unwrap().unwrap();
+            assert!(avif.path.ends_with(".avif"));
+            let renders = state.library.counts.lock().unwrap()[&id].renders;
+            std::fs::rename(&root, &offline).unwrap();
+            if version.is_empty() {
+                state.library.invalidate(&catalog, id, 384).unwrap();
+            } else {
+                state.library.set_avif_supported(false);
+            }
+            let queued = StoredPair::require(&catalog, id).unwrap();
+            assert!(state.library.generate_visible(&state, &catalog, id, false, None).unwrap(), "{version}");
+            assert!(!state.library.generate_inner(
+                &state, &catalog, queued, &|| false, true, true, PreviewPriority::Interactive(None),
+            ).unwrap(), "a queued viewer should reuse the converted pair");
+            for bound in [384, 1600] {
+                let preview = state.library.lookup(&catalog, id, bound).unwrap().unwrap();
+                assert!(preview.path.ends_with(".jpg"));
+                assert!(image::open(preview.path).is_ok());
+            }
+            assert_eq!(state.library.counts.lock().unwrap()[&id].renders, renders);
+            let pair = StoredPair::require(&catalog, id).unwrap();
+            assert_eq!(pair.images.unwrap().render_version, version);
+            assert_eq!(pair.photo.record.unwrap().stamp, pair.photo.stamp);
+            std::fs::rename(&offline, &root).unwrap();
+            state.library.set_avif_supported(true);
+            assert!(state.library.lookup_recipe(&catalog, id, 1600, Some(1), false).unwrap().is_none());
+            assert!(state.library.refresh_viewed(&state, id, &|| false).unwrap());
+            assert!(state.library.lookup_recipe(&catalog, id, 1600, Some(1), false).unwrap().is_some());
+            assert_eq!(state.library.counts.lock().unwrap()[&id].renders, renders + 1);
+        }
+    }
+
+    #[test]
+    fn offline_edited_avif_rechecks_the_source_and_edit_after_queueing() {
+        let (dir, state, root) = fixture();
+        let mut catalog = Catalog::open(&state.db).unwrap();
+        let ids = catalog.preview_items(None, 0).unwrap();
+        for &id in &ids {
+            catalog.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0).unwrap();
+            assert!(state.library.generate_explicit(&state, id).unwrap());
+            set_preview_render_version(&state, &catalog, id, "develop-fast-v1");
+        }
+        catalog.release_preview_updates(0).unwrap();
+        let queued: Vec<_> = ids.iter().map(|&id| StoredPair::require(&catalog, id).unwrap()).collect();
+        catalog.save_develop_recipe(ids[0], r#"{"version":1,"exposure":2}"#, 1).unwrap();
+        catalog.release_preview_updates(0).unwrap();
+        image::RgbImage::new(90, 60).save(catalog.source_path(ids[1]).unwrap()).unwrap();
+        assert!(catalog.refresh_preview_source(ids[1]).unwrap());
+        std::fs::rename(root, dir.path().join("offline")).unwrap();
+        state.library.set_avif_supported(false);
+        for pair in queued {
+            let id = pair.photo.id;
+            let stamp = pair.photo.stamp.clone();
+            assert_ne!(stamp, catalog.preview_stamp(id).unwrap());
+            assert!(!state.library.generate_visible(&state, &catalog, id, true, None).unwrap());
+            let result = state.library.generate_inner(
+                &state, &catalog, pair, &|| false, true, true, PreviewPriority::Background,
+            );
+            assert!(!matches!(result, Ok(true)));
+            assert_eq!(catalog.library_preview(id).unwrap().unwrap().stamp, stamp);
+            assert_eq!(state.library.counts.lock().unwrap()[&id].encodes, 2);
+        }
+    }
+
+    #[test]
+    fn unedited_rasters_refresh_only_when_viewed_with_the_original_online() {
+        let (dir, state, root) = fixture();
+        let mut catalog = Catalog::open(&state.db).unwrap();
+        for name in ["short.tif", "long.TIFF"] {
+            image::RgbImage::new(90, 60).save(root.join(name)).unwrap();
+        }
+        catalog.scan(&state.cancel, |_| {}).unwrap();
+        state.library.set_avif_supported(false);
+        assert_eq!(prepare_pending(&state, |_| {}).unwrap().generated, 4);
+        let ids = catalog.preview_items(None, 0).unwrap();
+        for &id in &ids {
+            set_preview_render_version(&state, &catalog, id, "develop-fast-v1");
+        }
+        assert_eq!(prepare_pending(&state, |_| {}).unwrap().total, 0);
+        let offline = dir.path().join("offline");
+        std::fs::rename(&root, &offline).unwrap();
+        for &id in &ids {
+            assert!(!state.library.generate_explicit(&state, id).unwrap());
+            assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_some());
+            state.library.invalidate(&catalog, id, 384).unwrap();
+            assert!(state.library.generate_explicit(&state, id).unwrap());
+            assert!(state.library.lookup(&catalog, id, 384).unwrap().is_some());
+        }
+        std::fs::rename(&offline, &root).unwrap();
+        for id in ids {
+            let name = catalog.detail(id).unwrap().item.name;
+            assert!(state.library.refresh_viewed(&state, id, &|| false).unwrap(), "{name}");
+            assert!(!state.library.refresh_viewed(&state, id, &|| false).unwrap());
+        }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn working_cache_detects_in_place_rewrite_with_restored_timestamp() -> Result<()> {
+        let (_dir, state, _root) = fixture();
+        let catalog = Catalog::open(&state.db)?;
+        let id = catalog.preview_items(None, 0)?[0];
+        let request = state.original(&catalog, id)?;
+        let source = &request.source;
+        let before = source.metadata()?;
+        std::fs::write(source, vec![0; before.len() as usize])?;
+        std::fs::File::options().write(true).open(source)?.set_modified(before.modified()?)?;
+        assert_ne!(state.original(&catalog, id)?.image, request.image);
+        Ok(())
+    }
+
     #[test]
     fn old_development_preview_is_retained_offline_and_refreshed_when_source_returns() {
         let (dir, state, root) = fixture();
@@ -2565,34 +2761,7 @@ mod tests {
             .library
             .generate(&state, id, &|| false, false)
             .unwrap();
-        let record = catalog.library_preview(id).unwrap().unwrap();
-        let mut images: Images = serde_json::from_str(record.data.as_ref().unwrap()).unwrap();
-        let old_version = images.render_version.clone();
-        images.render_version = String::new();
-        for bound in [384, 1600] {
-            let legacy = state.library.path(
-                images.disk_stamp(&record.stamp),
-                &images.extension,
-                bound,
-                &images.render_version,
-            );
-            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-            std::fs::rename(
-                state
-                    .library
-                    .path(images.disk_stamp(&record.stamp), &images.extension, bound, &old_version),
-                legacy,
-            )
-            .unwrap();
-        }
-        catalog
-            .save_library_preview(
-                id,
-                &record.stamp,
-                Some(&serde_json::to_string(&images).unwrap()),
-                None,
-            )
-            .unwrap();
+        set_preview_render_version(&state, &catalog, id, "");
         let preview = state.library.lookup(&catalog, id, 1600).unwrap().unwrap();
         let bytes = std::fs::read(&preview.path).unwrap();
         assert!(!catalog.pending_library_preview_items(None, VERSION, openroom_develop::RENDER_VERSION).unwrap().contains(&id));
@@ -2676,7 +2845,7 @@ mod tests {
         assert!(working_bytes(&state.cache).unwrap() > 1_000_000_000);
         assert!(base.exists() && output.exists());
         let mut usage = state.library.usage.lock().unwrap();
-        assert!(state.library.reserve(&state, &mut usage, IMPORT_RESERVE, false).is_err(),
+        assert!(state.library.reserve(&state, &mut usage, 1, None, false).is_err(),
             "stored previews must still respect their own budget");
     }
 
@@ -2847,9 +3016,9 @@ mod tests {
         let active = owned.path().join("source.tif");
         // Include enough working bytes to exceed even TOTAL_LIMIT, without filling the disk.
         std::fs::File::create(&active).unwrap().set_len(TOTAL_LIMIT + 1).unwrap();
-        state.library.usage.lock().unwrap().reserved = IMPORT_RESERVE;
+        state.library.usage.lock().unwrap().reservations.insert(id + 1, None);
         assert!(state.library.generate(&state, id, &|| false, false).unwrap());
-        assert_eq!(state.library.usage.lock().unwrap().reserved, IMPORT_RESERVE);
+        assert_eq!(state.library.usage.lock().unwrap().reservations.len(), 1);
         assert!(active.exists(), "another decoder's inputs must remain untouched");
         assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_some());
         assert!(state.library.lookup(&catalog, id, 384).unwrap().is_some());
@@ -3095,31 +3264,7 @@ mod tests {
             )
             .unwrap();
         // A completed older render must not be rebuilt just because its folder is re-imported.
-        let record = catalog.library_preview(ids[0]).unwrap().unwrap();
-        let mut images: Images = serde_json::from_str(record.data.as_ref().unwrap()).unwrap();
-        for bound in [384, 1600] {
-            let old = state.library.path(
-                images.disk_stamp(&record.stamp),
-                &images.extension,
-                bound,
-                &images.render_version,
-            );
-            let previous =
-                state
-                    .library
-                    .path(images.disk_stamp(&record.stamp), &images.extension, bound, "previous-render");
-            std::fs::create_dir_all(previous.parent().unwrap()).unwrap();
-            std::fs::rename(old, previous).unwrap();
-        }
-        images.render_version = "previous-render".into();
-        catalog
-            .save_library_preview(
-                ids[0],
-                &record.stamp,
-                Some(&serde_json::to_string(&images).unwrap()),
-                None,
-            )
-            .unwrap();
+        set_preview_render_version(&state, &catalog, ids[0], "previous-render");
         let snapshot = || {
             let mut paths = Vec::new();
             files(&state.library.directory, &mut paths).unwrap();
@@ -3230,6 +3375,29 @@ mod tests {
     }
 
     #[test]
+    fn quota_counts_sidecars_and_uses_logical_preview_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("catalog.db");
+        std::fs::write(&db, b"db").unwrap();
+        let mut usage = Usage::default();
+        assert_eq!(usage.record(&db).unwrap(), 2);
+        assert_eq!(database_bytes(&db).unwrap(), usage.bytes);
+        for suffix in ["wal", "shm"] {
+            let sidecar = db.with_file_name(format!("catalog.db-{suffix}"));
+            std::fs::write(&sidecar, b"test").unwrap();
+            assert_eq!(usage.record(&sidecar).unwrap(), 4);
+            assert_eq!(database_bytes(&db).unwrap(), usage.bytes);
+        }
+        #[cfg(unix)]
+        {
+            let wal = db.with_file_name("catalog.db-wal");
+            std::fs::remove_file(&wal).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("missing"), wal).unwrap();
+            assert!(database_bytes(&db).is_err());
+        }
+    }
+
+    #[test]
     fn storage_budget_pauses_bulk_import_and_only_evicts_large_previews() {
         let (_dir, mut state, _) = fixture();
         let large = state.library.directory.join("large/old.avif");
@@ -3289,6 +3457,41 @@ mod tests {
     }
 
     #[test]
+    fn offline_thumbnail_repair_does_not_evict_its_only_source() {
+        let (dir, state, root) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        state.library.set_avif_supported(false);
+        state.library.generate_explicit(&state, id).unwrap();
+        let large = state.library.lookup_stored(&catalog, id, 1600).unwrap().unwrap();
+        let original = std::fs::read(&large.path).unwrap();
+        state.library.invalidate(&catalog, id, 384).unwrap();
+        std::fs::rename(root, dir.path().join("offline")).unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::File::options().write(true).open(&large.path).unwrap().set_modified(old).unwrap();
+        let pinned = state.library.directory.join("large/repairing.jpg");
+        let other = state.library.directory.join("large/other.jpg");
+        {
+            let mut usage = state.library.usage.lock().unwrap();
+            for (path, age) in [(&pinned, 1), (&other, 2)] {
+                let file = std::fs::File::create(path).unwrap();
+                file.set_len(8).unwrap();
+                file.set_modified(old + std::time::Duration::from_secs(age)).unwrap();
+                usage.record(path).unwrap();
+            }
+            usage.reservations.insert(id + 1, Some(pinned.clone()));
+            usage.bytes = IMAGE_LIMIT - 2 * IMPORT_RESERVE + 1;
+        }
+        let result = state.library.generate_explicit(&state, id);
+        assert!(Path::new(&large.path).is_file(), "evicted repair source: {result:?}");
+        assert!(result.unwrap());
+        assert_eq!(std::fs::read(&large.path).unwrap(), original);
+        assert!(pinned.exists());
+        assert!(!other.exists());
+        assert!(state.library.lookup_stored(&catalog, id, 384).unwrap().is_some());
+    }
+
+    #[test]
     fn cancelled_large_repair_keeps_published_thumbnail_and_its_quota() {
         let (_dir, state, _) = fixture();
         let catalog = Catalog::open(&state.db).unwrap();
@@ -3324,6 +3527,58 @@ mod tests {
             assert!(state.library.lookup(&catalog, id, bound).unwrap().is_some());
         }
         assert!(catalog.library_preview(id).unwrap().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn browser_rejected_large_avif_prefers_the_current_original() {
+        let (_dir, state, _) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        state.library.generate_explicit(&state, id).unwrap();
+        state.library.invalidate(&catalog, id, 1600).unwrap();
+        image::RgbImage::new(90, 60).save(catalog.source_path(id).unwrap()).unwrap();
+        assert!(state.library.generate_visible(&state, &catalog, id, true, None).unwrap());
+        let preview = state.library.lookup(&catalog, id, 1600).unwrap().unwrap();
+        assert!(preview.path.ends_with(".jpg"));
+        assert_eq!((preview.width, preview.height), (90, 60));
+    }
+
+    #[test]
+    fn browser_rejected_large_avif_can_be_repaired_offline() {
+        let (dir, state, root) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        state.library.generate_explicit(&state, id).unwrap();
+        let large = state.library.lookup(&catalog, id, 1600).unwrap().unwrap();
+        assert!(large.path.ends_with(".avif"));
+        std::fs::rename(root, dir.path().join("offline")).unwrap();
+        state.library.invalidate(&catalog, id, 1600).unwrap();
+        assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_none());
+        assert!(state.library.generate_visible(&state, &catalog, id, true, None).unwrap());
+        for bound in [384, 1600] {
+            let preview = state.library.lookup(&catalog, id, bound).unwrap().unwrap();
+            assert!(preview.path.ends_with(".jpg"));
+            assert!(image::open(preview.path).is_ok());
+        }
+        assert!(!Path::new(&large.path).exists());
+        assert_eq!(state.library.counts.lock().unwrap()[&id].renders, 1);
+    }
+
+    #[test]
+    fn browser_without_avif_support_can_reopen_an_offline_library() {
+        let (dir, mut state, root) = fixture();
+        let catalog = Catalog::open(&state.db).unwrap();
+        let id = catalog.preview_items(None, 0).unwrap()[0];
+        state.library.generate_explicit(&state, id).unwrap();
+        std::fs::rename(root, dir.path().join("offline")).unwrap();
+        state.library = Arc::new(Store::new(&state.db).unwrap());
+        state.library.set_avif_supported(false);
+        assert!(state.library.lookup(&catalog, id, 1600).unwrap().is_none());
+        assert!(state.library.generate_visible(&state, &catalog, id, false, None).unwrap());
+        for bound in [384, 1600] {
+            assert!(state.library.lookup(&catalog, id, bound).unwrap().unwrap().path.ends_with(".jpg"));
+        }
+        assert_eq!(state.library.counts.lock().unwrap()[&id].renders, 0);
     }
 
     #[test]

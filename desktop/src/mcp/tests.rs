@@ -190,6 +190,30 @@ fn partial_annotations_and_id_filter_preserve_other_values_and_rollback() {
     assert!(catalog.detail(ids[0]).unwrap().tags.is_empty());
 }
 #[tokio::test]
+async fn search_defaults_to_an_exact_rating_and_pages_the_visible_rating_filter() {
+    let (_directory, operations, ids) = fixture();
+    let run = |name: &str, args| operations.execute(name.to_owned(), args);
+    for (id, rating) in [(ids[0], 4), (ids[1], 5)] {
+        run("update_photo_attributes", json!({"ids":[id],"rating":rating})).await.unwrap();
+    }
+    let default_mode = |name: &str| {
+        let tool = schemas::tools().iter().find(|tool| tool.name == name).unwrap();
+        &tool.input_schema["properties"]["query"]["properties"]["rating_mode"]["default"]
+    };
+    assert_eq!(default_mode("search_photos"), "eq");
+    let exact = run("search_photos", json!({"query":{"rating":4}})).await.unwrap();
+    assert_eq!(exact["items"].as_array().unwrap().len(), 1);
+    assert_eq!(exact["items"][0]["id"], ids[0]);
+
+    let query = json!({"rating":4,"rating_mode":default_mode("set_library_filter")});
+    let first = run("search_photos", json!({"query":query,"limit":1})).await.unwrap();
+    let next = run("search_photos", json!({"query":query,"limit":1,"cursor":first["next"]})).await.unwrap();
+    assert_eq!(first["items"][0]["id"], ids[0]);
+    assert_eq!(next["items"][0]["id"], ids[1]);
+    assert!(next["next"].is_null());
+}
+
+#[tokio::test]
 async fn edits_reject_invalid_values_and_stale_revisions_and_restore_history() {
     let (_directory, operations, ids) = fixture();
     let id = ids[0];
@@ -314,6 +338,59 @@ async fn imports_snapshot_restore_and_backup_use_the_open_catalog() {
 }
 
 #[tokio::test]
+async fn export_returns_a_cancellable_job_before_accessing_the_source_volume() {
+    let (directory, operations, ids) = fixture();
+    let photos = directory.path().join("photos");
+    let offline = directory.path().join("offline");
+    let destination = directory.path().join("exports");
+    std::fs::create_dir(&destination).unwrap();
+    for cancel in [true, false] {
+        std::fs::rename(&photos, &offline).unwrap();
+        let job = operations.execute("start_export".into(),
+            json!({"ids":ids,"format":"png","destination":destination})).await.unwrap();
+        // This current-thread runtime has not yielded to the export worker yet.
+        let id = job["id"].as_str().unwrap();
+        if cancel {
+            operations.jobs.cancel(id, &operations.state.library.batch_cancel).unwrap();
+        }
+        std::fs::rename(&offline, &photos).unwrap();
+        let job = finished(&operations.jobs, id).await;
+        if cancel {
+            assert_eq!(job.status, "cancelled");
+            assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+        } else {
+            assert_eq!(job.status, "completed");
+            let result = job.result.unwrap();
+            assert_eq!(result["errors"], json!([]));
+            assert_eq!(result["files"].as_array().unwrap().len(), ids.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn export_keeps_queued_compressed_settings_and_reports_only_the_invalid_photo() {
+    let (directory, operations, ids) = fixture();
+    let dest = directory.path().join("exports");
+    std::fs::create_dir(&dest).unwrap();
+    let mut catalog = Catalog::open(&operations.state.db).unwrap();
+    let rotated = format!(r#"{{"version":1,"quarter_turns":1}}{}"#, " ".repeat(4096));
+    catalog.save_develop_recipe(ids[0], r#"{"version":1,"unknown":true}"#, 0).unwrap();
+    catalog.save_develop_recipe(ids[1], &rotated, 0).unwrap();
+    let job = operations.execute("start_export".into(),
+        json!({"ids":ids,"format":"png","destination":dest,"naming":"photo"})).await.unwrap();
+    // On the current-thread runtime these writes happen before the export worker starts.
+    for &id in &ids {
+        catalog.save_develop_recipe(id, r#"{"version":1}"#, 1).unwrap();
+    }
+    let result = finished(&operations.jobs, job["id"].as_str().unwrap()).await.result.unwrap();
+    assert_eq!(result["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(result["errors"][0]["id"], ids[0]);
+    let exported = dest.join("photo.png");
+    assert_eq!(result["files"], json!([exported]));
+    assert_eq!(image::image_dimensions(exported).unwrap(), (24, 32));
+}
+
+#[tokio::test]
 async fn export_raw_and_named_files_preserve_existing_outputs() {
     let (directory, operations, ids) = fixture();
     let dest = directory.path().join("exports");
@@ -335,6 +412,53 @@ async fn export_raw_and_named_files_preserve_existing_outputs() {
         if copy.ends_with(".dng") { assert_eq!(std::fs::read(dest.join(copy)).unwrap(), std::fs::read(&raw).unwrap()); }
         else { assert_eq!(image::open(dest.join(copy)).unwrap().width(), 32); }
     }
+}
+
+async fn replace_queued_original(format: &str) {
+    let (directory, operations, ids) = fixture();
+    let folder = directory.path();
+    let dest = folder.join("exports");
+    std::fs::create_dir(&dest).unwrap();
+    let replacement = folder.join("replacement.png");
+    let (ids, second, first_output) = if format == "raw" {
+        let first = folder.join("first.dng");
+        let second = folder.join("second.dng");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"original").unwrap();
+        std::fs::write(&replacement, b"replaced").unwrap();
+        let imported = operations.execute("import_photos".into(), json!({"paths":[first,second]})).await.unwrap();
+        (imported["ids"].clone(), second, dest.join("first.dng"))
+    } else {
+        image::RgbImage::from_pixel(32, 24, image::Rgb([150, 100, 50])).save(&replacement).unwrap();
+        (json!(ids), folder.join("photos/b.png"), dest.join(format!("a-{}-edited.png", ids[0])))
+    };
+    let before = second.metadata().unwrap();
+    assert_eq!(replacement.metadata().unwrap().len(), before.len());
+    std::fs::File::options().write(true).open(&replacement).unwrap()
+        .set_modified(before.modified().unwrap()).unwrap();
+    let job = operations.execute("start_export".into(),
+        json!({"ids":ids,"format":format,"destination":dest})).await.unwrap();
+    // On the current-thread runtime the job cannot start until we yield.
+    std::fs::rename(replacement, second).unwrap();
+    let job = finished(&operations.jobs, job["id"].as_str().unwrap()).await;
+    assert_eq!(job.status, "completed");
+    let result = job.result.unwrap();
+    assert_eq!(result["files"], json!([first_output]));
+    assert_eq!(result["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(result["errors"][0]["id"], ids[1]);
+    assert!(result["errors"][0]["error"].as_str().unwrap().contains("原本が変更"));
+    assert!(first_output.is_file());
+    assert_eq!(std::fs::read_dir(dest).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn queued_raw_export_rejects_replacement() {
+    replace_queued_original("raw").await;
+}
+
+#[tokio::test]
+async fn queued_rendered_export_rejects_replacement() {
+    replace_queued_original("png").await;
 }
 
 #[cfg(ai_denoise)]
@@ -483,6 +607,28 @@ async fn scan_prepares_library_images_and_comparison_loads_both_cold_photos() {
     }
 }
 #[tokio::test]
+async fn shutdown_cancels_the_mcp_scan_before_its_first_progress_event() {
+    let (directory, operations, _) = fixture();
+    let mut state = McpState::new(directory.path().into());
+    state.jobs = operations.jobs.clone();
+    *state.running.get_mut() = Some(Running {
+        operations: operations.clone(),
+        task: tauri::async_runtime::spawn(async {}),
+    });
+    let job = operations.execute("start_scan".into(), json!({})).await.unwrap();
+    state.shutdown();
+    let done = finished(&operations.jobs, job["id"].as_str().unwrap()).await;
+    assert_eq!(done.status, "cancelled");
+    assert_eq!(done.result.unwrap()["cancelled"], true);
+    assert!(!operations.state.cancel.load(Ordering::SeqCst));
+
+    // A retained, completed scan must not stop a subsequent GUI preview batch.
+    operations.state.library.batch_cancel.store(false, Ordering::SeqCst);
+    state.shutdown();
+    assert!(!operations.state.library.batch_cancel.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
 async fn job_controls_do_not_require_an_accessible_catalog() {
     let (directory, mut operations, _) = fixture();
     Arc::get_mut(&mut operations.state).unwrap().db = directory.path().to_owned();
@@ -509,8 +655,10 @@ async fn cancellation_and_duplicate_jobs_are_reported() {
     let restarted = Arc::new(Jobs::default());
     let next = restarted.start("test", None, |_, _| Ok(Value::Null)).unwrap();
     assert_ne!(next.id, first.id);
-    assert!(restarted.cancel(&first.id).is_err());
-    jobs.cancel(&first.id).unwrap();
+    let batch_cancel = AtomicBool::new(false);
+    assert!(restarted.cancel(&first.id, &batch_cancel).is_err());
+    jobs.cancel(&first.id, &batch_cancel).unwrap();
+    assert!(!batch_cancel.load(Ordering::SeqCst));
     let done = finished(&jobs, &first.id).await;
     assert_eq!(done.status, "cancelled");
     assert_eq!(done.result.unwrap()["stopped"], true);

@@ -1,6 +1,6 @@
 //! Persistent preview state uses catalog attributes without touching network originals.
 use crate::{Catalog, now};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 pub struct PreviewRecord {
@@ -107,37 +107,39 @@ impl Catalog {
         )? != 0)
     }
     pub fn refresh_preview_source(&self, id: i64) -> Result<bool> {
-        Ok(self.current_source(id)?.2)
+        Ok(self.current_source(id, true)?.2)
     }
 
-    pub(crate) fn current_source(&self, id: i64) -> Result<(std::path::PathBuf, crate::FileStamp, bool)> {
-        let (root, path, missing, extension, stored) = self.conn.query_row(
-            "SELECT r.path,i.path,i.missing,i.extension,i.size,i.modified,i.identity
-             FROM items i JOIN roots r ON r.id=i.root_id WHERE i.id=?",
-            [id],
-            |row| {
-                let stored: (i64, i64, String) = (row.get(4)?, row.get(5)?, row.get(6)?);
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get(2)?,
-                    row.get::<_, String>(3)?, stored))
-            },
-        )?;
-        let source = Self::resolve_source(&root, &path, missing, &extension)?;
-        let current = crate::file_stamp(&source)?;
-        if current == stored {
+    pub(crate) fn current_source(&self, id: i64, refresh: bool) -> Result<(crate::SourceFile, crate::FileStamp, bool)> {
+        let original = self.original(id)?;
+        let source = original.resolve()?;
+        let crate::Original { root, path, stamp: stored } = original;
+        let current = source.version.stamp(&source.path)?;
+        // Commit a new identity before a preview can prompt the first edit.
+        if current == stored || (!refresh && current.2 == stored.2) {
             return Ok((source, current, false));
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // Do not bind edits to a different original before its new location is scanned.
+        // A plain, unedited file may be atomically rewritten by another application.
+        if stored.2 != current.2 && crate::scan_moves::reliable(&stored.2) && crate::scan_moves::reliable(&current.2) {
+            let replaceable = self.unedited(id)? && tx.prepare_cached(
+                "SELECT 1 FROM items WHERE id=?1
+                 AND NOT EXISTS(SELECT 1 FROM photo_only_roots WHERE root_id=items.root_id)
+                 AND NOT EXISTS(SELECT 1 FROM items WHERE identity=?2)",
+            )?.exists(params![id, current.2])?;
+            ensure!(replaceable, "原本が別の写真に置き換わりました。フォルダーを再読み込みしてください。");
+        }
         // A scan or relink may have replaced the catalog entry while the disk was being read.
         let changed = tx.execute(
             "UPDATE items SET size=?,modified=?,identity=? WHERE id=? AND missing=0 AND path=?
              AND root_id=(SELECT id FROM roots WHERE path=?) AND size=? AND modified=? AND identity=?",
             params![current.0, current.1, current.2, id, path, root, stored.0, stored.1, stored.2],
         )? != 0;
-        if changed {
-            tx.execute("UPDATE state SET generation=generation+1", [])?;
-        }
+        ensure!(changed, "読み込み中に原本の登録情報が変わりました。");
+        tx.execute("UPDATE state SET generation=generation+1", [])?;
         tx.commit()?;
-        Ok((source, current, changed))
+        Ok((source, current, true))
     }
 
     pub fn preview_stamp(&self, id: i64) -> Result<String> {
@@ -230,8 +232,16 @@ impl Catalog {
     }
 
     pub fn preview_items(&self, root_id: Option<i64>, after: i64) -> Result<Vec<i64>> {
-        Ok(self.conn.prepare("SELECT id FROM items WHERE missing=0 AND id>? AND (? IS NULL OR root_id=?) ORDER BY id LIMIT 200")?
-            .query_map(params![after,root_id,root_id], |r| r.get(0))?
+        // Match the batch total and let SQLite seek by root and ID when a root is selected.
+        let (condition, mut args) = crate::filter(&crate::Query {
+            root_id,
+            ..Default::default()
+        })?;
+        args.push(after.into());
+        Ok(self.conn.prepare_cached(&format!(
+            "SELECT id FROM items WHERE {condition} AND id>? ORDER BY id LIMIT 200"
+        ))?
+            .query_map(rusqlite::params_from_iter(args), |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -244,6 +254,7 @@ impl Catalog {
         failure_decoder: &str,
     ) -> Result<Vec<i64>> {
         let raw_extensions = serde_json::to_string(crate::RAW_EXTENSIONS)?;
+        let supported = serde_json::to_string(crate::SUPPORTED_EXTENSIONS)?;
         Ok(self.conn.prepare(
             "WITH recorded AS (
                 SELECT i.id,i.extension,i.path,i.size,i.modified,i.identity,r.path AS root_path,
@@ -255,6 +266,7 @@ impl Catalog {
                 LEFT JOIN develop_edits d ON d.item_id=i.id
                 LEFT JOIN library_previews p ON p.item_id=i.id
                 WHERE i.missing=0 AND (?1 IS NULL OR i.root_id=?1)
+                    AND i.extension IN (SELECT value FROM json_each(?5))
             )
             SELECT id FROM recorded WHERE
                 json_extract(stamp,'$[0]') IS NOT root_path
@@ -277,7 +289,7 @@ impl Catalog {
                         AND COALESCE(json_extract(data,'$.camera_fallback'),0)=0)
                 ))
             ORDER BY id"
-        )?.query_map(params![root_id,version,raw_extensions,failure_decoder], |row| row.get(0))?
+        )?.query_map(params![root_id, version, raw_extensions, failure_decoder, supported], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 }
@@ -286,6 +298,67 @@ impl Catalog {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn first_edit_after_preview_stays_with_the_replacement_on_rescan() -> Result<()> {
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let photo = dir.path().join("a.jpg");
+        let moved = dir.path().join("b.jpg");
+        fs::write(&photo, b"first")?;
+        let mut catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        catalog.add_root(dir.path())?;
+        let cancel = AtomicBool::new(false);
+        catalog.scan(&cancel, |_| {})?;
+        let id = catalog.preview_items(None, 0)?[0];
+
+        fs::rename(&photo, &moved)?;
+        fs::write(&photo, b"other")?;
+        fs::File::options()
+            .write(true)
+            .open(&photo)?
+            .set_modified(moved.metadata()?.modified()?)?;
+        let preview = catalog.source_with_stamp(id)?;
+        assert_eq!(fs::read(&preview.0)?, b"other");
+        assert_eq!(catalog.original(id)?.stamp, preview.1);
+        catalog.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0)?;
+        catalog.scan(&cancel, |_| {})?;
+        assert_eq!(catalog.source_with_stamp(id)?, preview);
+        assert_eq!(catalog.develop_recipe(id)?.1, 1);
+        let original = catalog.preview_items(None, 0)?[1];
+        assert_eq!(catalog.source_path(original)?, moved.canonicalize()?);
+        assert_eq!(catalog.develop_recipe(original)?.1, 0);
+
+        fs::rename(&photo, dir.path().join("edited.jpg"))?;
+        fs::write(&photo, b"third")?;
+        assert!(catalog.source_with_stamp(id).is_err());
+        assert_eq!(catalog.original(id)?.stamp, preview.1);
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn read_only_lookup_requires_the_same_file_identity() -> Result<()> {
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let photo = dir.path().join("a.jpg");
+        fs::write(&photo, b"first")?;
+        let catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        catalog.add_root(dir.path())?;
+        let id = catalog.import_photos(std::slice::from_ref(&photo))?.ids[0];
+        let stored = catalog.preview_stamp(id)?;
+        catalog.conn.execute_batch("PRAGMA query_only=ON")?;
+        fs::write(&photo, b"changed in place")?;
+        assert_eq!(catalog.source_with_stamp(id)?.1, crate::file_stamp(&photo)?);
+        fs::rename(&photo, dir.path().join("b.jpg"))?;
+        fs::write(&photo, b"replacement")?;
+        assert!(catalog.source_with_stamp(id).is_err());
+        assert_eq!(catalog.preview_stamp(id)?, stored);
+        Ok(())
+    }
 
     #[test]
     fn preview_validation_reads_only_source_attributes_and_skips_unchanged_writes() {
@@ -589,6 +662,31 @@ mod tests {
         reopened.release_preview_updates(id + 1).unwrap();
         assert!(reopened.complete_preview_update(id, 3).unwrap());
         assert!(reopened.preview_update(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn preview_jobs_match_the_photo_count_across_roots_and_legacy_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        catalog.conn.execute("INSERT INTO roots VALUES(1,'first'),(2,'second')", [])?;
+        for (id, root, extension, missing) in [
+            (1, 1, "jpg", false),
+            (2, 2, "jpg", false),
+            (3, 1, "pdf", false),
+            (4, 1, "nef", true),
+            (5, 1, "nef", false),
+        ] {
+            catalog.conn.execute(
+                "INSERT INTO items(id,root_id,path,name,name_norm,extension,size,modified,added,identity,missing)
+                 VALUES(?,?,?,'photo','photo',?,1,1,1,'identity',?)",
+                params![id, root, id.to_string(), extension, missing],
+            )?;
+        }
+        assert_eq!(catalog.count(&crate::Query::default())?, 3);
+        assert_eq!(catalog.preview_items(None, 0)?, [1, 2, 5]);
+        assert_eq!(catalog.preview_items(Some(1), 1)?, [5]);
+        assert_eq!(catalog.pending_library_preview_items(None, "v1", "decoder")?, [1, 2, 5]);
+        Ok(())
     }
 
     #[test]

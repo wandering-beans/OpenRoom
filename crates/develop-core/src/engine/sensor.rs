@@ -2,7 +2,12 @@
 use anyhow::{Result, ensure};
 use image::{DynamicImage, Rgb32FImage, Rgba32FImage, metadata::Orientation};
 use openroom_media::develop_input::SensorInput;
-use rawler::{RawImageData, rawimage::RawPhotometricInterpretation};
+use rawler::{
+    RawImage, RawImageData,
+    decoders::FormatHint,
+    imgop::{Dim2, Point, Rect},
+    rawimage::RawPhotometricInterpretation,
+};
 use rayon::prelude::*;
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -24,6 +29,7 @@ pub(super) struct Mosaic {
     samples: RawImageData,
     stride: usize,
     area: [usize; 4],
+    active: [usize; 4],
     orientation: Orientation,
     sites: [[Site; 6]; 6],
     neutral: [f32; 3],
@@ -33,11 +39,10 @@ pub(super) struct Mosaic {
 // Sensor coordinates are also catalog coordinates. Some bodies record only the
 // smaller in-camera JPEG crop. Keep the measured active area for those native
 // readouts. DNG crops and other resolutions must always use their own metadata.
-fn calibrated_area(input: &SensorInput) -> Option<[usize; 4]> {
+fn calibrated_area(raw: &RawImage, format: FormatHint) -> Option<[usize; 4]> {
     use rawler::decoders::FormatHint::*;
-    let raw = &input.raw;
     let model = raw.clean_model.as_str();
-    Some(match (input.format, model, raw.width, raw.height) {
+    Some(match (format, model, raw.width, raw.height) {
         (CRW, "EOS D30", 2224, 1456) => [48, 6, 2176, 1448],
         (CR3, "EOS M50", 6288, 4056) => [264, 36, 6024, 4020],
         (RAF, "X-T2", 6048, 4038) => [0, 5, 6032, 4026],
@@ -60,9 +65,129 @@ fn calibrated_area(input: &SensorInput) -> Option<[usize; 4]> {
     })
 }
 
+/// Active samples and the editor's visible crop, both in unrotated sensor coordinates.
+pub fn denoise_areas(raw: &RawImage, format: FormatHint) -> Result<(Rect, Rect)> {
+    let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
+        anyhow::bail!("Expected a RAW mosaic");
+    };
+    ensure!(
+        matches!(config.cfa.width, 2 | 6) && config.cfa.width == config.cfa.height,
+        "Invalid sensor pattern"
+    );
+    mosaic_areas(raw, format, config.cfa.width, || {
+        let camera = format!("{} {}", raw.clean_make, raw.clean_model);
+        crate::camera_profile::calibration(&camera)?.area(raw.width, raw.height)
+    })
+}
+
+fn mosaic_areas(
+    raw: &RawImage,
+    format: FormatHint,
+    period: usize,
+    profile_area: impl FnOnce() -> Option<[usize; 4]>,
+) -> Result<(Rect, Rect)> {
+    let calibration = if format == FormatHint::DNG {
+        None
+    } else {
+        calibrated_area(raw, format).or_else(profile_area)
+    };
+    let active = calibration
+        .map(|[x, y, w, h]| Rect::new(Point::new(x, y), Dim2::new(w, h)))
+        .or(raw.active_area)
+        .unwrap_or(Rect::new(Point::zero(), raw.dim()));
+    ensure!(
+        active.width() <= raw.width
+            && active.height() <= raw.height
+            && active.x() <= raw.width - active.width()
+            && active.y() <= raw.height - active.height(),
+        "Invalid sensor active area"
+    );
+    // The decoder already translated DNG DefaultCropOrigin from ActiveArea to sensor coordinates.
+    let crop = raw.crop_area.filter(|_| {
+        format == FormatHint::DNG || (calibration.is_none() && raw.active_area.is_none())
+    });
+    let Rect {
+        p: Point { x, y },
+        d: Dim2 { w, h },
+    } = crop.unwrap_or(active);
+    ensure!(
+        w >= period
+            && h >= period
+            && w <= active.width()
+            && h <= active.height()
+            && x >= active.x()
+            && y >= active.y()
+            && x - active.x() <= active.width() - w
+            && y - active.y() <= active.height() - h,
+        "Invalid sensor crop"
+    );
+    // Leave the optical border available for interpolation, including at the outermost tile.
+    let margin = if crop.is_some() {
+        0
+    } else if period == 2 {
+        4
+    } else {
+        7
+    };
+    let margin = margin.min((w.min(h) - period) / 2);
+    let visible = Rect::new(
+        Point::new(x + margin, y + margin),
+        Dim2::new(w - 2 * margin, h - 2 * margin),
+    );
+    Ok((active, visible))
+}
+
+#[test]
+fn denoise_areas_use_native_margins_only_for_the_original_format() {
+    use rawler::{
+        CFA,
+        decoders::Camera,
+        rawimage::{CFAConfig, WhiteLevel},
+    };
+
+    let camera = Camera {
+        clean_model: "EOS M50".into(),
+        active_area: Some([264, 36, 2, 2]),
+        crop_area: Some([276, 48, 12, 8]),
+        cfa: CFA::new("RGGB"),
+        ..Default::default()
+    };
+    let cfa = CFAConfig::new_from_camera(&camera);
+    let mut raw = RawImage::new_with_data(
+        camera,
+        RawImageData::Integer(Vec::new()),
+        6288,
+        4056,
+        1,
+        [1.; 4],
+        RawPhotometricInterpretation::Cfa(cfa),
+        None,
+        Some(WhiteLevel::new([16383])),
+        true,
+    );
+    let (active, visible) = denoise_areas(&raw, FormatHint::CR3).unwrap();
+    assert_eq!(active.as_ltrb(), [264, 36, 6288, 4056]);
+    assert_eq!(visible.as_ltrb(), [268, 40, 6284, 4052]);
+
+    let (active, visible) = denoise_areas(&raw, FormatHint::DNG).unwrap();
+    assert_eq!(Some(active), raw.active_area);
+    assert_eq!(Some(visible), raw.crop_area);
+    raw.crop_area.as_mut().unwrap().p.x = 300;
+    assert!(denoise_areas(&raw, FormatHint::DNG).is_err());
+}
+
 impl Sensor {
-    pub fn new(input: SensorInput, area: Option<[usize; 4]>) -> Result<Self> {
-        let raw = &input.raw;
+    pub fn new(mut input: SensorInput, area: Option<[usize; 4]>) -> Result<Self> {
+        let raw = &mut input.raw;
+        // Normalize uncommon repeat sizes once instead of expanding the 6×6
+        // calibration grid. This keeps the same mosaic crop and tile handling.
+        let fits = |n: usize| matches!(n, 1 | 2 | 3 | 6);
+        if raw.cpp == 1
+            && matches!(raw.photometric, RawPhotometricInterpretation::Cfa(_))
+            && (!fits(raw.blacklevel.width) || !fits(raw.blacklevel.height))
+        {
+            raw.apply_scaling()?;
+        }
         let (RawPhotometricInterpretation::Cfa(cfa), Some(color)) =
             (&raw.photometric, &input.color)
         else {
@@ -75,8 +200,6 @@ impl Sensor {
             || !pattern.is_rgb()
             || !matches!(period, 2 | 6)
             || period != pattern.height
-            || ![1, 2, 3, 6].contains(&raw.blacklevel.width)
-            || ![1, 2, 3, 6].contains(&raw.blacklevel.height)
         {
             return Self::linear(input);
         }
@@ -104,47 +227,7 @@ impl Sensor {
                 };
             }
         }
-        let calibration = calibrated_area(&input).or(area);
-        // DNG DefaultCropOrigin is relative to ActiveArea. The decoder has
-        // already translated it to sensor coordinates, including its margins.
-        let crop = raw.crop_area.filter(|_| {
-            input.format == rawler::decoders::FormatHint::DNG
-                || (calibration.is_none() && raw.active_area.is_none())
-        });
-        if let (Some(rect), Some(active)) = (crop, raw.active_area) {
-            ensure!(
-                rect.x() >= active.x()
-                    && rect.y() >= active.y()
-                    && rect.x() + rect.width() <= active.x() + active.width()
-                    && rect.y() + rect.height() <= active.y() + active.height(),
-                "DNG crop outside active area"
-            );
-        }
-        let [x, y, w, h] = calibration
-            .or_else(|| {
-                crop.or(raw.active_area)
-                    .map(|r| [r.p.x, r.p.y, r.d.w, r.d.h])
-            })
-            .unwrap_or([0, 0, raw.width, raw.height]);
-        ensure!(
-            w >= period
-                && h >= period
-                && w <= raw.width
-                && h <= raw.height
-                && x <= raw.width - w
-                && y <= raw.height - h,
-            "Invalid sensor crop"
-        );
-        // Leave the optical border available for interpolation, including at the outermost tile.
-        let margin = if crop.is_some() {
-            0
-        } else if period == 2 {
-            4
-        } else {
-            7
-        };
-        let margin = margin.min((w.min(h) - period) / 2);
-        let area = [x + margin, y + margin, w - 2 * margin, h - 2 * margin];
+        let (active, visible) = mosaic_areas(raw, input.format, period, || area)?;
         let stride = raw.width;
         let neutral = color.neutral.map(|v| v.clamp(0.125, 8.));
         let samples = input.raw.data;
@@ -152,7 +235,8 @@ impl Sensor {
         let samples = metal::align(samples);
         Ok(Self::Mosaic(Box::new(Mosaic {
             stride,
-            area,
+            area: [visible.x(), visible.y(), visible.width(), visible.height()],
+            active: active.as_ltrb(),
             orientation: input.orientation,
             samples,
             sites,
@@ -162,8 +246,7 @@ impl Sensor {
     }
 
     fn linear(mut input: SensorInput) -> Result<Self> {
-        use rawler::imgop::{Dim2, Point, Rect};
-        if let Some([x, y, w, h]) = calibrated_area(&input) {
+        if let Some([x, y, w, h]) = calibrated_area(&input.raw, input.format) {
             input.raw.active_area = None;
             input.raw.crop_area = Some(Rect {
                 p: Point { x: x + 4, y: y + 4 },
@@ -173,6 +256,16 @@ impl Sensor {
         let pixels = input.develop()?.image.into_rgb32f();
         ensure!(!pixels.is_empty(), "Empty RAW");
         Ok(Self::Linear(pixels))
+    }
+
+    pub fn set_neutral(&mut self, neutral: [f32; 3]) -> bool {
+        if let Self::Mosaic(grid) = self
+            && grid.neutral != neutral
+        {
+            grid.neutral = neutral;
+            return true;
+        }
+        false
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -267,7 +360,9 @@ impl Mosaic {
         let x = left + if flip_x { width - x - w } else { x };
         let y = top + if flip_y { height - y - h } else { y };
         let rect = [x, y, w, h];
-        let reduced = w >= dw as usize * 2 && h >= dh as usize * 2;
+        // A 2x2 X-Trans window can contain only green sites.
+        let reduced =
+            w >= dw as usize * 2 && h >= dh as usize * 2 && (self.period == 2 || w.min(h) >= 3);
         let (ow, oh) = if reduced {
             (dw, dh)
         } else {
@@ -314,8 +409,8 @@ impl Mosaic {
         }
     }
 
-    // A separable tent over each color plane avoids false color at fractional CFA boundaries.
-    // Accumulate directly into the preview instead of expanding the full sensor to RGB.
+    // Integrate the sensor once. Green variance in the spare lane measures how
+    // much the different CFA positions can disagree within this footprint.
     fn reduce<T: Copy + Into<f32> + Sync>(
         &self,
         data: &[T],
@@ -324,7 +419,7 @@ impl Mosaic {
     ) {
         let dw = image.width() as usize;
         let dh = image.height() as usize;
-        let radius = if self.period == 2 { 2. } else { 3. };
+        let radius = if self.period == 2 { 2. } else { 2.5 };
         let axis = |offset: usize, len: usize, out: usize| {
             let scale = len as f32 / out as f32;
             let extent = (scale * 0.85).max(radius);
@@ -348,8 +443,9 @@ impl Mosaic {
         for (sx, wx) in &xs {
             widths[sx % 6] = widths[sx % 6].max(wx.len());
         }
+        let sites = self.balanced_sites();
         let taps = std::array::from_fn::<_, 6, _>(|phase| {
-            self.sites.map(|row| {
+            sites.map(|row| {
                 let mut channels: [Vec<_>; 3] = Default::default();
                 for i in 0..widths[phase] {
                     let site = row[(phase + i) % 6];
@@ -366,6 +462,7 @@ impl Mosaic {
                 for (pixel, (sx, wx)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&xs) {
                     let mut weights = [0f32; 3];
                     let mut samples = [0f32; 3];
+                    let mut squares = [0.; 3];
                     for (j, &v) in wy.iter().enumerate() {
                         let start = (sy + j) * self.stride + sx;
                         let line = &data[start..start + wx.len()];
@@ -374,17 +471,111 @@ impl Mosaic {
                             for &(i, black, scale) in &channels[c] {
                                 let Some(&u) = wx.get(i) else { break };
                                 let weight = u * v;
+                                let sample = (line[i].into() - black) * scale;
                                 weights[c] += weight;
-                                samples[c] += weight * (line[i].into() - black) * scale;
+                                samples[c] += weight * sample;
+                                squares[c] += weight * sample * sample;
                             }
                         }
                     }
                     for c in 0..3 {
                         pixel[c] = samples[c] / weights[c].max(1e-12);
                     }
-                    pixel[3] = 1.;
+                    pixel[3] = (squares[1] / weights[1].max(1e-12) - pixel[1] * pixel[1]).max(0.);
                 }
             });
+        self.filter_chroma(image, w * h);
+    }
+
+    // Match filter_sensor in sensor.metal. Fit color differences to one
+    // luminance, trusting flat patches most at sharp intensity edges.
+    fn filter_chroma(&self, image: &mut Rgba32FImage, area: usize) {
+        let width = image.width() as usize;
+        let pixels = image.as_mut().as_chunks_mut::<4>().0;
+        let height = pixels.len() / width;
+        let fraction = if self.period == 2 { 0.25 } else { 2. / 9. };
+        let luma = |[r, g, b, _]: [f32; 4]| g + fraction * ((r - g) + (b - g));
+        // The separable 1:2:2:2:1 filter cancels alternating and four-pixel chroma.
+        let blur = |a: [f32; 4], b: [f32; 4], c: [f32; 4], d: [f32; 4], e: [f32; 4]| {
+            std::array::from_fn(|k| (a[k] + e[k]) + 2. * (b[k] + d[k] + c[k]))
+        };
+        let reflect = |i: usize, len: usize| {
+            if i < len {
+                i
+            } else {
+                i.abs_diff(2 * (len - 1)).min(len - 1)
+            }
+        };
+
+        // More samples per output pixel reduce the expected CFA error.
+        let threshold = (36. * pixels.len() as f32 / area as f32).min(6.);
+        // Save just the two rows on either side of each in-place strip boundary.
+        const ROWS: usize = 64;
+        let mut edges = Vec::with_capacity(height.div_ceil(ROWS) * 4 * width);
+        for start in (0..height).step_by(ROWS) {
+            let end = (start + ROWS).min(height);
+            for row in [start.abs_diff(2), start.abs_diff(1), end, end + 1] {
+                let y = reflect(row, height);
+                edges.extend_from_slice(&pixels[y * width..(y + 1) * width]);
+            }
+        }
+        pixels
+            .par_chunks_mut(ROWS * width)
+            .zip(edges.par_chunks_exact(4 * width))
+            .for_each_init(
+                || vec![[0.; 4]; (ROWS.min(height) + 4) * width],
+                |scratch, (block, border)| {
+                    let (top, bottom) = border.split_at(2 * width);
+                    let rows = top
+                        .chunks_exact(width)
+                        .chain(block.chunks_exact(width))
+                        .chain(bottom.chunks_exact(width));
+                    for (dst, row) in scratch.chunks_exact_mut(width).zip(rows) {
+                        let tap = |x: usize| {
+                            let p @ [r, g, b, variance] = row[x];
+                            let weight = 1. / (variance + 0.0001);
+                            [
+                                (r - g) * weight,
+                                luma(p).max(0.01) * weight,
+                                (b - g) * weight,
+                                0.,
+                            ]
+                        };
+                        let mut c = tap(0);
+                        let mut d = tap(1.min(width - 1));
+                        let mut b = d;
+                        let mut a = tap(reflect(2, width));
+                        for (x, out) in dst.iter_mut().enumerate() {
+                            let e = tap(reflect(x + 2, width));
+                            *out = blur(a, b, c, d, e);
+                            (a, b, c, d) = (b, c, d, e);
+                        }
+                    }
+
+                    for (j, row) in block.chunks_exact_mut(width).enumerate() {
+                        let [a0, a1, a2, a3, a4] =
+                            std::array::from_fn(|i| &scratch[(j + i) * width..(j + i + 1) * width]);
+                        for (i, p) in row.iter_mut().enumerate() {
+                            let [r, g, b, variance] = *p;
+                            let [red, light, blue, _] = blur(a0[i], a1[i], a2[i], a3[i], a4[i]);
+                            let scale = luma(*p).max(0.01) / light;
+                            let dr = red * scale - (r - g);
+                            let db = blue * scale - (b - g);
+                            // Keep color edges whose signal exceeds the local sampling error.
+                            let spread = dr.max(db).max(0.) - dr.min(db).min(0.);
+                            let keep = (spread * spread / (threshold * variance + 1e-12)).min(1.);
+                            let blend = 1. - keep * keep * keep;
+                            let offset = fraction * (dr + db);
+                            *p = [
+                                (r + blend * (dr - offset)) * self.neutral[0],
+                                (g - blend * offset) * self.neutral[1],
+                                (b + blend * (db - offset)) * self.neutral[2],
+                                1.,
+                            ];
+                        }
+                    }
+                },
+            );
     }
 
     // Scratch covers two pixels for green interpolation and two for color differences.
@@ -399,12 +590,13 @@ impl Mosaic {
         let stride = w + 8;
         let kernels = self.kernels(stride);
         let sites = self.balanced_sites();
-        let sensor_h = data.len() / self.stride;
-        let wrap = |v: usize, len: usize| {
-            if v < 4 {
-                (v + self.period * 2 - 4) % self.period
-            } else if v >= len + 4 {
-                len - self.period + (v - 4 - len) % self.period
+        let [left, top, right, bottom] = self.active;
+        // Repeat the closest complete CFA period, never the optical-black border.
+        let wrap = |v: usize, start: usize, end: usize| {
+            if v < start + 4 {
+                start + (v - start + self.period * 2 - 4) % self.period
+            } else if v >= end + 4 {
+                end - self.period + (v - 4 - end) % self.period
             } else {
                 v - 4
             }
@@ -424,11 +616,11 @@ impl Mosaic {
                     let start_y = y + block * ROWS;
                     let rows = (h - block * ROWS).min(ROWS);
                     for (j, row) in values.chunks_mut(stride).take(rows + 8).enumerate() {
-                        let sy = wrap(start_y + j, sensor_h);
+                        let sy = wrap(start_y + j, top, bottom);
                         let sites = &sites[sy % 6];
                         let input = &data[sy * self.stride..(sy + 1) * self.stride];
                         for (i, p) in row.iter_mut().enumerate() {
-                            let sx = wrap(x + i, self.stride);
+                            let sx = wrap(x + i, left, right);
                             let site = sites[sx % 6];
                             *p = (input[sx].into() - site.black) * site.scale;
                         }
@@ -586,7 +778,8 @@ fn xtrans_green(v: &[f32], n: usize, row: usize, axis: isize) -> f32 {
     let center = v[n];
     let up = n.wrapping_add_signed(axis);
     let down = n.wrapping_add_signed(-axis);
-    let top = v[up.wrapping_add_signed(axis)];
+    let upper = up.wrapping_add_signed(axis);
+    let top = v[upper];
     let bottom = down.wrapping_add_signed(-axis);
     let left = v[n - across];
     let right = v[n + across];
@@ -599,10 +792,12 @@ fn xtrans_green(v: &[f32], n: usize, row: usize, axis: isize) -> f32 {
     let g = (2. * v[up] + v[bottom]) / 3. + 0.25 * ((center - top) + (center - low));
     let dy = (v[up] - v[bottom]).abs() + (center - top).abs() + (center - low).abs() + 1e-5;
     let delta = (h * dy + g * dx) / (dx + dy) - center;
-    // A wider color estimate rejects alternating chroma on fine lines.
-    let guide = 0.25
-        * ((left + right + v[up] + pair(down))
-            - (center + top + low + 0.5 * (v[up - 2 * across] + v[up + 2 * across])));
+    // Compare green and the measured color across the full 5x5 neighborhood.
+    // The two outer rows distinguish a color change from alternating luma.
+    let outer = |m: usize| 0.5 * (v[m - 2 * across] + v[m + 2 * across]);
+    let greens =
+        left + right + v[up] + pair(down) + pair(upper) + 0.5 * (v[bottom] + outer(bottom));
+    let guide = (greens - (center + 2. * (top + low) + outer(up))) / 6.;
     let confidence = (guide * delta.signum()).max(0.) + 0.125 * delta.abs();
     let variation = dx * dy / (dx + dy);
     let strength = (confidence / (0.75 * variation)).min(1.);

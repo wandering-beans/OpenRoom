@@ -68,16 +68,8 @@ pub fn decode(path: &Path) -> Result<DecodedPhoto> {
     let photo = match extension.as_str() {
         ext if crate::RAW_EXTENSIONS.contains(&ext) => return decode_raw(path),
         "heic" | "heif" | "hif" | "avif" => decode_heif(path)?,
-        "psd" | "psb" => super::photoshop_input::decode(path)?,
-        "tif" | "tiff" => {
-            // image 0.25.10 applies TIFF limits before metadata in ImageReader,
-            // which can hide a valid ICC on small images. Read it before setting limits.
-            let file = std::io::BufReader::new(std::fs::File::open(path)?);
-            raster(image::codecs::tiff::TiffDecoder::new(file)?)?
-        }
-        "png" | "jpg" | "jpeg" => {
-            let reader = image::ImageReader::open(path)?.with_guessed_format()?;
-            raster(reader.into_decoder()?)?
+        "psd" | "psb" | "tif" | "tiff" | "png" | "jpg" | "jpeg" => {
+            raster(path, &extension, check_develop_dimensions)?
         }
         _ => anyhow::bail!("Unsupported development input: {extension}"),
     };
@@ -85,23 +77,47 @@ pub fn decode(path: &Path) -> Result<DecodedPhoto> {
     Ok(photo)
 }
 
-fn raster(mut decoder: impl ImageDecoder) -> Result<DecodedPhoto> {
+pub(super) fn raster(
+    path: &Path,
+    format: &str,
+    check_dimensions: fn(u32, u32) -> Result<()>,
+) -> Result<DecodedPhoto> {
+    if matches!(format, "psd" | "psb") {
+        return super::photoshop_input::decode(path, check_dimensions);
+    }
+    let mut decoder = crate::raster_decoder(path, format)?;
     let (width, height) = decoder.dimensions();
-    check_develop_dimensions(width, height)?;
+    check_dimensions(width, height)?;
     let orientation = decoder.orientation()?;
-    let linear = matches!(
-        decoder.color_type(),
-        image::ColorType::Rgb32F | image::ColorType::Rgba32F
-    );
-    let icc = decoder.icc_profile()?;
+    let linear = crate::float_raster(decoder.color_type());
+    let (associated, mut icc) = match format {
+        "tif" | "tiff" => crate::tiff_tags(path)?,
+        _ => (false, decoder.icc_profile()?),
+    };
     ensure!(
         icc.as_ref()
-            .is_none_or(|data| data.len() <= 16 * 1024 * 1024),
+            .is_none_or(|data| data.len() <= crate::MAX_ICC_BYTES),
         "ICC exceeds 16 MiB"
     );
+    // image converts CMYK to RGB. JPEG reports only the output color type.
+    let may_convert_cmyk = match decoder.original_color_type() {
+        image::ExtendedColorType::Cmyk8 | image::ExtendedColorType::Cmyk16 => true,
+        image::ExtendedColorType::Rgb8 => matches!(format, "jpg" | "jpeg"),
+        _ => false,
+    };
+    if may_convert_cmyk
+        && let Some(data) = &icc
+        && data.get(16..20) == Some(b"CMYK")
+    {
+        moxcms::ColorProfile::new_from_slice(data).context("Cannot parse embedded ICC profile")?;
+        icc = None;
+    }
     crate::set_raster_limits(&mut decoder)?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
+    if associated {
+        crate::scale_rgb_by_alpha(&mut image, false);
+    }
     Ok(DecodedPhoto {
         image,
         linear,
@@ -396,7 +412,7 @@ fn native_baseline(make: &str, model: &str) -> f32 {
     }
 }
 
-fn nclx_profile(
+pub(super) fn nclx_profile(
     primaries: libheif_rs::ColorPrimaries,
     transfer: libheif_rs::TransferCharacteristics,
 ) -> Result<Option<Vec<u8>>> {
@@ -432,11 +448,8 @@ fn nclx_profile(
 }
 
 fn decode_heif(path: &Path) -> Result<DecodedPhoto> {
-    use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
-    let reader =
-        libheif_rs::StreamReader::new(std::fs::File::open(path)?, std::fs::metadata(path)?.len());
-    let mut context = HeifContext::read_from_reader(Box::new(reader))?;
-    context.set_max_decoding_threads(2);
+    let lib = libheif_rs::LibHeif::new();
+    let context = crate::heif_context(path)?;
     let handle = context.primary_image_handle()?;
     check_develop_dimensions(handle.width(), handle.height())?;
     let nclx = handle.color_profile_nclx();
@@ -465,18 +478,33 @@ fn decode_heif(path: &Path) -> Result<DecodedPhoto> {
             .is_none_or(|data| data.len() <= 16 * 1024 * 1024),
         "ICC exceeds 16 MiB"
     );
-    let depth = handle.luma_bits_per_pixel();
-    let chroma = if depth > 8 {
+    Ok(DecodedPhoto {
+        image: heif_pixels(&lib, &handle, handle.luma_bits_per_pixel() > 8)?,
+        linear: nclx.is_some_and(|profile| {
+            profile.transfer_characteristics() == libheif_rs::TransferCharacteristics::Linear
+        }),
+        icc,
+        raw: None,
+    })
+}
+
+pub(super) fn heif_pixels(
+    lib: &libheif_rs::LibHeif,
+    handle: &libheif_rs::ImageHandle,
+    high_depth: bool,
+) -> Result<DynamicImage> {
+    use libheif_rs::{ColorSpace, RgbChroma};
+    let chroma = if high_depth {
         RgbChroma::HdrRgbaLe
     } else {
         RgbChroma::Rgba
     };
-    let decoded = LibHeif::new().decode(&handle, ColorSpace::Rgb(chroma), None)?;
+    let decoded = lib.decode(handle, ColorSpace::Rgb(chroma), None)?;
     let planes = decoded.planes();
     let plane = planes.interleaved.context("Missing HEIF pixel plane")?;
     let (width, height) = (decoded.width(), decoded.height());
     let row_samples = width as usize * 4;
-    let image = if depth > 8 {
+    let mut image = if high_depth {
         ensure!(
             (9..=16).contains(&plane.bits_per_pixel),
             "Invalid HEIF bit depth"
@@ -501,14 +529,10 @@ fn decode_heif(path: &Path) -> Result<DecodedPhoto> {
             ImageBuffer::from_raw(width, height, pixels).context("Invalid HEIF dimensions")?,
         )
     };
-    Ok(DecodedPhoto {
-        image,
-        linear: nclx.is_some_and(|profile| {
-            profile.transfer_characteristics() == libheif_rs::TransferCharacteristics::Linear
-        }),
-        icc,
-        raw: None,
-    })
+    if handle.is_premultiplied_alpha() {
+        crate::scale_rgb_by_alpha(&mut image, false);
+    }
+    Ok(image)
 }
 
 #[cfg(test)]

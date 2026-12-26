@@ -13,7 +13,7 @@ use anyhow::{Result, ensure};
 use image::{DynamicImage, Rgba32FImage};
 use openroom_media::develop_input::{RawColor, decode_sensor};
 use rayon::prelude::*;
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 type Rect = [u32; 4];
 type Size = (u32, u32);
@@ -34,6 +34,7 @@ pub(super) struct Session {
 #[derive(PartialEq)]
 struct Projection {
     source: Rect,
+    partial_draft: Option<(Rect, u32)>,
     canvas: Size,
     padded: Rect,
     output: Rect,
@@ -147,11 +148,15 @@ impl Session {
                 }
             }
         }
-        let sensor = Sensor::new(input, area)?;
+        let mut sensor = Sensor::new(input, area)?;
         let (w, h) = sensor.size();
-        let overview = sensor.project([0, 0, w, h], fit((w, h), 384))?;
+        let overview_size = fit((w, h), 384);
+        let mut overview = sensor.project([0, 0, w, h], overview_size)?;
         if auto_wb {
             raw.neutral = estimate_neutral(&overview);
+            if sensor.set_neutral(raw.neutral) {
+                overview = sensor.project([0, 0, w, h], overview_size)?;
+            }
         }
         let mut color_note = raw_color::describe_with(&mut raw, &camera);
         raw.as_shot[0] = raw.as_shot[0].clamp(2000., 60000.);
@@ -210,12 +215,42 @@ impl Session {
         crate::raw_profile_is_current(&self.info)
     }
 
+    fn optics(&mut self, s: &Settings) -> Optics {
+        let (w, h) = self.sensor.size();
+        Optics::select(&self.lenses, s, || {
+            if self.info.auto_ca_supported != Some(true) {
+                return [0.; 2];
+            }
+            *self.auto_ca.get_or_insert_with(|| {
+                self.sensor
+                    .project([0, 0, w, h], fit((w, h), 1024))
+                    .map_or([0.; 2], |frame| lens::estimate_ca(&frame))
+            })
+        })
+    }
+
+    pub(super) fn draft_step(&mut self, s: &Settings, rect: Rect) -> u32 {
+        let spatial = s.needs_native_detail() || self.optics(s).active();
+        draft_step(self.sensor.size(), rect, spatial)
+    }
+
     pub fn render(
         &mut self,
         s: &Settings,
         bound: u32,
         region: Option<Rect>,
         gain: Option<f32>,
+    ) -> Result<(WorkingImage, bool)> {
+        self.render_padded(s, bound, region, gain, None)
+    }
+
+    pub(super) fn render_padded(
+        &mut self,
+        s: &Settings,
+        bound: u32,
+        region: Option<Rect>,
+        gain: Option<f32>,
+        draft: Option<Rect>,
     ) -> Result<(WorkingImage, bool)> {
         let (w, h) = self.sensor.size();
         let all = [0, 0, w, h];
@@ -230,17 +265,7 @@ impl Session {
         if let Some(rect) = region {
             super::validate_region(rect, all)?;
         }
-        let optics = Optics::select(&self.lenses, s, || {
-            if self.info.auto_ca_supported != Some(true) {
-                return [0.; 2];
-            }
-            *self.auto_ca.get_or_insert_with(|| {
-                self.sensor
-                    .project(all, fit((w, h), 1024))
-                    .map_or([0.; 2], |frame| lens::estimate_ca(&frame))
-            })
-        });
-        let geometry = Projection::new((w, h), s, bound, region, optics)?;
+        let geometry = Projection::new((w, h), s, bound, region, self.optics(s), draft)?;
         let [_, _, width, height] = geometry.output;
         let draft = bound == 384;
         let cache = &mut self.previews[usize::from(draft)];
@@ -304,6 +329,15 @@ impl Session {
     }
 }
 
+fn draft_step((w, h): Size, [_, _, rw, rh]: Rect, spatial: bool) -> u32 {
+    let skip = rw.max(rh).div_ceil(384);
+    if spatial {
+        skip.max(w.max(h).div_ceil(1600))
+    } else {
+        skip
+    }
+}
+
 impl Projection {
     fn new(
         (w, h): Size,
@@ -311,21 +345,22 @@ impl Projection {
         bound: u32,
         region: Option<Rect>,
         optics: Optics,
+        draft: Option<Rect>,
     ) -> Result<Self> {
         let all = [0, 0, w, h];
         let spatial = optics.active() || s.needs_native_detail();
+        let mut partial_draft = None;
         let (canvas, output, source) = match region {
-            Some([x, y, rw, rh]) if bound == 384 => {
-                let skip = rw.max(rh).div_ceil(384);
-                let n = if spatial {
-                    skip.max(w.max(h).div_ceil(1600))
-                } else {
-                    skip
-                };
+            Some(rect @ [x, y, rw, rh]) if bound == 384 => {
+                // Padding must never change the sampling grid at a 384-pixel boundary.
+                let n = draft_step((w, h), draft.unwrap_or(rect), spatial);
                 let (ow, oh) = (rw.div_ceil(n), rh.div_ceil(n));
                 if spatial {
                     ((w.div_ceil(n), h.div_ceil(n)), [x / n, y / n, ow, oh], all)
                 } else {
+                    if !rw.is_multiple_of(n) || !rh.is_multiple_of(n) {
+                        partial_draft = draft.map(|center| (center, n));
+                    }
                     ((ow, oh), [0, 0, ow, oh], [x, y, rw, rh])
                 }
             }
@@ -338,12 +373,13 @@ impl Projection {
         let canvas_rect = [0, 0, canvas.0, canvas.1];
         let tile = region.is_some() && bound == 0;
         let padded = if tile {
-            super::padded_region(output, all, margin(s))?
+            super::padded_region(output, all, margin(s), 1)?
         } else {
             canvas_rect
         };
         Ok(Self {
             source,
+            partial_draft,
             canvas,
             padded,
             output,
@@ -363,11 +399,18 @@ impl Projection {
         } else {
             (self.source, self.canvas, canvas)
         };
-        let frame = if source == [0, 0, w, h] && size == overview.dimensions() {
+        let mut frame = if source == [0, 0, w, h] && size == overview.dimensions() {
             overview.clone()
         } else {
             sensor.project(source, size)?
         };
+        // The local sampler fits an odd extent to its rounded output size.
+        // Preserve those exact sample centers when the halo changes that ratio.
+        if let Some((center @ [x, y, width, height], n)) = self.partial_draft {
+            use image::GenericImage;
+            let visible = sensor.project(center, (width.div_ceil(n), height.div_ceil(n)))?;
+            frame.copy_from(&visible, (x - source[0]) / n, (y - source[1]) / n)?;
+        }
         if !self.optics.active() {
             return Ok(frame);
         }
@@ -427,7 +470,7 @@ fn convert(
                     .iter_mut()
                     .zip(tmp.as_chunks_mut::<4>().0)
                 {
-                    let rgb = raw_color::highlights([p[0], p[1], p[2]], raw.neutral);
+                    let rgb = raw_color::recover_sensor(*p, raw.neutral);
                     let balanced: [f32; 3] = std::array::from_fn(|i| rgb[i] * transform.balance[i]);
                     // Keep values inside a LUT profile's domain and restore scene headroom afterwards.
                     let gain = balanced.into_iter().fold(1., f32::max);
@@ -468,12 +511,12 @@ fn convert(
     let matrix = transform.sensor_matrix();
     frame.as_mut().par_chunks_mut(4096).for_each(|block| {
         for pixel in block.as_chunks_mut::<4>().0 {
-            let rgb = raw_color::highlights([pixel[0], pixel[1], pixel[2]], raw.neutral);
+            let rgb = raw_color::recover_sensor(*pixel, raw.neutral);
             let out = match matrix {
                 Some(m) => raw_color::mul(m, rgb),
                 None => transform.sensor_pixel(rgb),
             };
-            pixel[..3].copy_from_slice(&out);
+            *pixel = [out[0], out[1], out[2], 1.];
         }
     });
     Ok(())
@@ -510,15 +553,17 @@ fn detail(mut pixels: Rgba32FImage, s: &Settings, scale: f32) -> Result<Rgba32FI
     crate::detail(pixels, s, scale, &|| false)
 }
 
-pub(super) fn raster(pixels: &Rgba32FImage, s: &Settings, scale: f32) -> Result<Rgba32FImage> {
+pub(super) fn raster(
+    mut pixels: Cow<'_, Rgba32FImage>,
+    s: &Settings,
+    scale: f32,
+) -> Result<Rgba32FImage> {
     let settings = super::projection_key(s, false);
     let optics = Optics::select(&[], &settings, || [0.; 2]);
-    let (w, h) = pixels.dimensions();
-    let all = [0, 0, w, h];
-    let pixels = if optics.active() {
-        optics.map((w, h)).apply(pixels, all, all)
-    } else {
-        pixels.clone()
-    };
-    detail(pixels, &settings, scale)
+    if optics.active() {
+        let (w, h) = pixels.dimensions();
+        let all = [0, 0, w, h];
+        pixels = Cow::Owned(optics.map((w, h)).apply(&pixels, all, all));
+    }
+    detail(pixels.into_owned(), &settings, scale)
 }

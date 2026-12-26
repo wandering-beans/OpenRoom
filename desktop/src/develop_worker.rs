@@ -4,6 +4,7 @@ use openroom_develop::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use openroom_media::FileVersion;
 use std::{
     borrow::Cow,
     io::{BufRead, BufReader, Read, Write},
@@ -15,7 +16,7 @@ use std::{
 
 #[cfg(unix)]
 use std::os::{fd::OwnedFd, unix::net::UnixStream as WorkerInput};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 #[path = "develop_pipe.rs"]
 mod pipe;
 #[cfg(target_os = "windows")]
@@ -51,6 +52,7 @@ struct Header {
 }
 enum Response {
     Interrupted,
+    #[cfg(test)]
     Prepared(Box<WorkingImage>),
     Rendered(RenderedImage, Box<BaseInfo>),
     Written(RenderInfo, Box<BaseInfo>),
@@ -69,9 +71,8 @@ struct Worker {
     input: WorkerInput,
     output: mpsc::Receiver<Frame>,
     reader: Option<std::thread::JoinHandle<()>>,
-    loaded: Option<(PathBuf, u32, u64, std::time::SystemTime)>,
+    loaded: Option<(PathBuf, u32, FileVersion)>,
     draft_only: bool,
-    source_id: Option<String>,
 }
 const KEEP_WARM: Duration = Duration::from_secs(180);
 
@@ -114,8 +115,8 @@ impl Workers {
         }
         let loaded = |worker: &Worker| worker.loaded.as_ref().is_some_and(|key| key.0 == source);
         if self.current.as_ref().is_some_and(loaded) { return; }
-        let retain = self.current.as_ref().is_some_and(|worker| worker.source_id.is_some()
-            && worker.loaded.as_ref().is_some_and(|key| openroom_media::is_raw(&key.0)));
+        let retain = self.current.as_ref().and_then(|w| w.loaded.as_ref())
+            .is_some_and(|(path, _, version)| version.id.is_some() && openroom_media::is_raw(path));
         if retain {
             // Keep only identifiable RAWs; reuse the evicted process for the incoming photo.
             std::mem::swap(&mut self.current, &mut self.previous);
@@ -133,7 +134,7 @@ impl Workers {
             return;
         }
         let Ok(mut draft) = INTERACTIVE.try_lock() else { return };
-        if draft.current.as_ref().is_some_and(|w| w.source_id.is_some()) && source_ready(&draft, source) {
+        if draft.current.as_ref().is_some_and(Worker::identifiable) && source_ready(&draft, source) {
             let selected = draft.current.take();
             drop(draft);
             self.current = selected;
@@ -179,10 +180,12 @@ fn read_frame(reader: &mut impl BufRead) -> Frame {
         anyhow::bail!("{error}");
     }
     let base = header.base.context("Missing develop source metadata")?;
-    let Some(info) = header.info else {
+    #[cfg(test)]
+    if header.info.is_none() {
         return read_base(reader, base, header.bytes)
             .map(|base| Response::Prepared(Box::new(base)));
-    };
+    }
+    let info = header.info.context("Missing develop frame metadata")?;
     let pixels = u64::from(info.width) * u64::from(info.height);
     ensure!(pixels > 0 && pixels <= openroom_media::MAX_DEVELOP_PIXELS, "Invalid develop frame dimensions");
     if header.bytes == 0 {
@@ -259,9 +262,6 @@ impl Worker {
             } else {
                 "--develop-resident"
             })
-            // Imports can run concurrently. A single foreground sensor can use more cores.
-            .env("OPENROOM_OVERVIEW_INTERRUPT", "1")
-            .envs((!import).then_some(("OPENROOM_CACHE_WB", "1")))
             .stdin(child_input)
             .stdout(child_output)
             .stderr(Stdio::inherit())
@@ -294,22 +294,20 @@ impl Worker {
             reader: Some(reader),
             loaded: None,
             draft_only: false,
-            source_id: None,
         })
     }
+    fn identifiable(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|(_, _, version)| version.id.is_some())
+    }
+
     fn request(
         &mut self,
         request: &mut Request,
+        version: FileVersion,
         working: Option<&WorkingImage>,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Frame {
-        let metadata = std::fs::metadata(&request.source)?;
-        let key = (
-            request.source.clone(),
-            request.bound,
-            metadata.len(),
-            metadata.modified()?,
-        );
+        let key = (request.source.clone(), request.bound, version);
         let pixels = if let Some(working) = working.filter(|working| {
             self.loaded.as_ref() != Some(&key) && working.info.source_kind != "raw-fast-linear"
         }) {
@@ -340,7 +338,7 @@ impl Worker {
                     "develop worker timed out"
                 );
                 match self.input.write(bytes) {
-                    Ok(0) => anyhow::bail!("develop worker disconnected"),
+                    Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()),
                     Ok(written) => bytes = &bytes[written..],
                     Err(error)
                         if [
@@ -430,45 +428,6 @@ pub fn render(
     }
 }
 
-pub fn prepare(
-    source: &Path,
-    bound: u32,
-    camera_saturation: Option<f32>,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<WorkingImage> {
-    if cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none() {
-        return engine::prepare_with_camera_saturation(source, bound, camera_saturation);
-    }
-    let source = source.canonicalize()?;
-    match request(
-        &mut Request {
-            library: Some(false),
-            camera_saturation,
-            region: None,
-            display_file: None,
-            shared_draft: false,
-            prepare: true,
-            source: source.clone(),
-            bound,
-            settings: Settings::default(),
-            base: None,
-            bytes: 0,
-        },
-        None,
-        cancelled,
-        cancelled,
-    )? {
-        Response::Prepared(base) => {
-            ensure!(
-                base.info.native_source.as_ref() == Some(&source),
-                "Unexpected prepared source"
-            );
-            Ok(*base)
-        }
-        _ => anyhow::bail!("Expected prepared frame"),
-    }
-}
-
 fn request(
     request: &mut Request,
     working: Option<&WorkingImage>,
@@ -514,30 +473,37 @@ fn exchange(
     working: Option<&WorkingImage>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Frame {
-    let source_id = crate::library_previews::file_id(&request.source);
-    // A same-path replacement can preserve size and mtime in the native session's key.
-    if let Some(current) = worker
-        && current.loaded.as_ref().is_some_and(|(p, _, _, _)| p == &request.source)
-        && current.source_id != source_id
-    {
-        *worker = None;
-    }
-    if worker.is_none() {
-        *worker = Some(Worker::start(import)?);
-    }
-    let current = worker.as_mut().unwrap();
-    current.source_id = source_id;
-    let frame = current.request(request, working, cancelled).and_then(|frame| {
+    let version = FileVersion::read(&request.source)?;
+    // Recover a lost warm process once. A fresh editor crash or a decoder error is final.
+    let mut retry = import || worker.is_some();
+    loop {
+        let mut current = match worker.take() {
+            Some(current) => current,
+            None => Worker::start(import)?,
+        };
+        let frame = match current.request(request, version, working, cancelled) {
+            Ok(frame) => frame,
+            Err(error) => {
+                use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+                let disconnected = error.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| matches!(io.kind(), UnexpectedEof | BrokenPipe | ConnectionReset));
+                if !retry || !disconnected || cancelled()
+                    || request.display_file.as_ref().is_some_and(|path| path.exists())
+                    || FileVersion::read(&request.source).ok() != Some(version)
+                {
+                    return Err(error);
+                }
+                retry = false;
+                continue;
+            }
+        };
         ensure!(
-            current.source_id == crate::library_previews::file_id(&request.source),
+            FileVersion::read(&request.source).ok() == Some(version),
             "生成中に原本が変更されました。"
         );
-        Ok(frame)
-    });
-    if frame.is_err() {
-        *worker = None;
+        *worker = Some(current);
+        return Ok(frame);
     }
-    frame
 }
 
 // Never queue speculative work behind an active slider request.
@@ -605,13 +571,8 @@ fn full_source_ready(slot: &Workers, source: &Path) -> bool {
 }
 
 fn source_ready(slot: &Workers, source: &Path) -> bool {
-    let Some(worker) = &slot.current else { return false };
-    let Some((path, _, len, time)) = &worker.loaded else { return false };
-    if path != source { return false; }
-    let Ok(metadata) = source.metadata() else { return false };
-    let Ok(modified) = metadata.modified() else { return false };
-    *len == metadata.len() && *time == modified
-        && worker.source_id == crate::library_previews::file_id(source)
+    slot.current.as_ref().and_then(|w| w.loaded.as_ref())
+        .is_some_and(|(path, _, version)| path == source && FileVersion::read(source).ok() == Some(*version))
 }
 
 #[cfg(test)]
@@ -734,26 +695,11 @@ pub fn library(
         ensure!(!cancelled(), "Library preview cancelled");
         let mut request = raw_request(source.to_owned(), 1600, gain, settings);
         request.library = Some(true);
-        let reply = exchange(slot, true, &mut request, None, cancelled).or_else(|error| {
-            // Decoder errors arrive as a complete error frame. Retry only a broken transport.
-            use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
-            let disconnected = error.downcast_ref::<std::io::Error>()
-                .is_some_and(|io| matches!(io.kind(), UnexpectedEof | BrokenPipe | ConnectionReset));
-            if disconnected && !cancelled() {
-                exchange(slot, true, &mut request, None, cancelled)
-            } else {
-                Err(error)
-            }
-        });
-        let (frame, base) = match reply {
-            Ok(Response::Rendered(frame, base)) => (frame, base),
-            other => {
-                *slot = None;
-                return Err(other
-                    .err()
-                    .unwrap_or_else(|| anyhow::anyhow!("Missing library pixels")));
-            }
+        let Response::Rendered(frame, base) = exchange(slot, true, &mut request, None, cancelled)? else {
+            *slot = None;
+            anyhow::bail!("Missing library pixels");
         };
+        ensure!(!cancelled(), "Library preview cancelled");
         ensure!(
             base.source_width > 0 && base.source_height > 0 && frame.info.width.max(frame.info.height) <= 1600,
             "Invalid library preview dimensions"
@@ -766,14 +712,13 @@ pub fn library(
             render_height: frame.info.height as usize,
         };
         // Pass the decoded RAW to the selected photo's editor while the library encodes its pixels.
-        if selected() && can_handoff(source) && slot.as_ref().is_some_and(|w| w.source_id.is_some())
+        if selected() && can_handoff(source) && slot.as_ref().is_some_and(Worker::identifiable)
             && !FULL.try_lock().is_ok_and(|display| full_source_ready(&display, source))
             && let Ok(mut editor) = INTERACTIVE.try_lock()
         {
             editor.select_draft(source);
-            let ready = editor.current.as_ref().is_some_and(|w|
-                w.loaded.as_ref().is_some_and(|k| k.0 == source && k.1 == 384)
-                && w.source_id == crate::library_previews::file_id(source));
+            let ready = editor.current.as_ref().and_then(|w| w.loaded.as_ref())
+                .is_some_and(|k| k.1 == 384) && source_ready(&editor, source);
             if !ready {
                 editor.current = slot.take();
                 editor.used(&INTERACTIVE);
@@ -866,8 +811,9 @@ pub fn run(import: bool) -> Result<()> {
                 engine::release_raw_source()?;
                 last_source = Some(request.source.clone());
             }
-            if import && !request.prepare && transferred.is_none() && request.bound == 1600 && openroom_media::is_raw(&request.source) {
-                return engine::render_raw_display(&request.source, &request.settings, request.camera_saturation).map(Some);
+            if import && !request.prepare && transferred.is_none() && request.region.is_none()
+                && matches!(request.bound, 384 | 1600) && openroom_media::is_raw(&request.source) {
+                return engine::render_raw_display(&request.source, request.bound, &request.settings, request.camera_saturation, &|| false).map(Some);
             }
             if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 0 | 384 | 1600..=4096)
                 && openroom_media::is_raw(&request.source) {
@@ -889,12 +835,8 @@ pub fn run(import: bool) -> Result<()> {
             raw_stage = None;
             fit_stage = None;
             draft_stage = None;
-            let metadata = std::fs::metadata(&request.source)?;
             let key = (
-                request.source.clone(),
-                request.bound,
-                metadata.len(),
-                metadata.modified()?,
+                request.source.clone(), request.bound, FileVersion::read(&request.source)?,
                 request.camera_saturation,
             );
             if resident
@@ -1022,7 +964,12 @@ mod tests {
         })
         .save(&source)
         .unwrap();
-        let base = prepare(&source, 384, None, &|| false).unwrap();
+        let mut input = raw_request(source.canonicalize().unwrap(), 384, None, &Settings::default());
+        input.prepare = true;
+        let Response::Prepared(base) = request(&mut input, None, &|| false, &|| false).unwrap() else {
+            panic!("Expected prepared frame");
+        };
+        assert_eq!(base.info.native_source.as_ref(), Some(&input.source));
         assert_eq!(base.pixels, engine::prepare(&source, 384).unwrap().pixels);
         let settings = Settings {
             exposure: 0.5,
@@ -1039,7 +986,6 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
         }
-        assert!(render(&base, &settings, 384, &|| false).is_err());
         assert_eq!(
             render(&base, &settings, 384, &|| false).unwrap().image,
             first.image
@@ -1055,6 +1001,7 @@ mod tests {
             render(&base, &settings, 384, &|| false).unwrap().image,
             first.image
         );
+        clear_workers();
     }
     #[test]
     #[ignore = "requires AE_TEST_EXECUTABLE and AE_PREVIEW_PHOTO pointing to a RAW"]
@@ -1343,10 +1290,14 @@ mod tests {
         // Even an otherwise identical file must not be reused after replacement.
         {
             let mut full = FULL.lock().unwrap();
-            let id = INTERACTIVE.lock().unwrap().current.as_mut().unwrap().source_id.replace("stale".into());
+            let set_stale = || {
+                let mut draft = INTERACTIVE.lock().unwrap();
+                draft.current.as_mut().unwrap().loaded.as_mut().unwrap().2.bytes ^= 1;
+            };
+            set_stale();
             full.take_selected(&source);
             assert!(full.current.is_none());
-            INTERACTIVE.lock().unwrap().current.as_mut().unwrap().source_id = id;
+            set_stale();
         }
         let started = Instant::now();
         let (display, _) = try_prefetch_selected(&source, gain, &settings, &|| false).unwrap().unwrap();

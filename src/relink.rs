@@ -1,7 +1,7 @@
 //! Reconnect catalog entries in place. The search never imports or writes files.
 use crate::{Catalog, FileRecord, Root, file_record};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -23,6 +23,22 @@ pub struct RelinkReport {
     pub conflicts: usize,
     pub unreadable: usize,
     pub first_id: Option<i64>,
+    #[serde(skip)]
+    restorations: Vec<Restoration>,
+}
+
+#[derive(PartialEq)]
+struct Restoration {
+    id: i64,
+    source: crate::SourceFile,
+    identity: String,
+    replacement: Option<i64>,
+}
+
+impl RelinkReport {
+    pub fn restored_paths(&self) -> impl ExactSizeIterator<Item = &Path> {
+        self.restorations.iter().map(|item| item.source.path.as_path())
+    }
 }
 
 struct Original<'a> {
@@ -32,12 +48,41 @@ struct Original<'a> {
     identity: String,
     size: i64,
     modified: i64,
-    missing: bool,
+    missing: u8,
 }
 
 impl Original<'_> {
     fn matches(&self, file: &FileRecord) -> bool {
         self.size == file.size && self.modified == file.modified
+    }
+
+    fn same_file(&self, identity: &str) -> bool {
+        self.identity == identity && crate::scan_moves::reliable(identity)
+    }
+
+    fn can_relink(&self, path: &Path, identity: &str) -> Result<bool> {
+        let previous = Path::new(&self.root.path).join(&self.path);
+        if previous == path {
+            return Ok(self.missing != 2 || self.same_file(identity));
+        }
+        if self.missing != 2 {
+            return Ok(!previous.try_exists()?);
+        }
+        let actual = match previous.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error.into()),
+        };
+        if !crate::scan_moves::direct_path(&previous, &actual) {
+            return Ok(false);
+        }
+        // Neither a restored original nor a hard link to its replacement is a move.
+        let current = crate::file_stamp(&actual)?.2;
+        Ok(
+            crate::scan_moves::reliable(&current)
+                && current != self.identity
+                && current != identity,
+        )
     }
 }
 
@@ -137,8 +182,7 @@ impl Catalog {
             return Ok(report);
         }
 
-        // A candidate claimed by photos in different child roots is still ambiguous.
-        let (candidates, claims) = find_candidates(&search_root, &wanted, &mut report, &cancelled)?;
+        let candidates = find_candidates(&search_root, &wanted, &mut report, &cancelled)?;
         let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         ensure!(
             tx.query_row("SELECT generation FROM state", [], |r| r.get::<_, i64>(0))? == generation,
@@ -147,56 +191,74 @@ impl Catalog {
         let mut roots = self.roots()?;
         let mut photo_only = self.photo_only_roots()?;
         let mut linked_roots = HashMap::new();
+        // Relinking a copy must not free its old identity for another match in this batch.
+        let mut replaced_identities = HashSet::new();
         // Add shallower destination roots first, so nested photos reuse the same root.
         let mut originals: Vec<_> = wanted.into_values().flatten().collect();
         originals.sort_by_key(|original| {
-            let depth = candidates
-                .get(&original.id)
-                .and_then(|paths| paths.first())
-                .map(|file| {
-                    preferred_root(file, &search, Path::new(&original.path))
-                        .components()
-                        .count()
-                });
+            let depth = candidates.get(&original.id).map(|candidate| {
+                preferred_root(&candidate.path, &search, Path::new(&original.path))
+                    .components()
+                    .count()
+            });
             (depth, original.id)
         });
         for original in originals {
             ensure!(!cancelled(), "原本の検索を中止しました。");
-            let Some(paths) = candidates.get(&original.id) else {
+            let Some(candidate) = candidates.get(&original.id) else {
+                if original.missing == 2 && report.unreadable == 0
+                    && Path::new(&original.root.path).join(&original.path).starts_with(&search)
+                    && let Some(item) = self.restoration(original.id)?
+                {
+                    report.restorations.push(item);
+                }
                 report.not_found += 1;
                 continue;
             };
-            if paths.len() != 1 || claims[&paths[0]] != 1 {
+            let identity = candidate.identity.as_str();
+            let changes_identity = original.identity != identity;
+            // A metadata-only match needs a complete search and no known owner elsewhere.
+            if candidate.conflict
+                || (report.unreadable > 0 && !original.same_file(identity))
+                || (changes_identity
+                    && crate::scan_moves::reliable(identity)
+                    && (replaced_identities.contains(identity)
+                        || tx
+                            .prepare_cached("SELECT 1 FROM items WHERE identity=?")?
+                            .exists([identity])?))
+            {
                 report.conflicts += 1;
                 continue;
             }
-            let path = &paths[0];
-            let old_path = Path::new(&original.root.path).join(&original.path);
-            if old_path != *path && old_path.try_exists()? {
+            let path = &candidate.path;
+            let preferred = preferred_root(path, &search, Path::new(&original.path));
+            let selected_file = photo_only.contains(&original.root.id);
+            let Some(destination) =
+                destination_root(path, preferred, &roots, &photo_only, selected_file)
+            else {
                 report.conflicts += 1;
                 continue;
-            }
-            // Recheck the file after walking, including any directory now replaced by a symlink.
-            if path.canonicalize().ok().as_ref() != Some(path) {
+            };
+            let old_stamp = self.preview_stamp(original.id)?;
+            let direct = || path.canonicalize().ok().as_ref() == Some(path);
+            let reusable = self
+                .library_preview(original.id)?
+                .filter(|r| r.stamp == old_stamp && r.error.is_none() && direct())
+                .and_then(|record| reuse_preview(&record, path));
+            // Recheck both locations after the walk and any preview I/O.
+            if !direct() {
                 report.not_found += 1;
                 continue;
             }
             let file = file_record(&search_root, path, String::new())?;
-            if !original.matches(&file) {
+            if !original.matches(&file) || file.identity != identity {
                 report.not_found += 1;
                 continue;
             }
-            // An unreadable subtree might hide a second metadata-only match.
-            if report.unreadable > 0 && original.identity != file.identity {
+            if !original.can_relink(path, &file.identity)? {
                 report.conflicts += 1;
                 continue;
             }
-            let preferred = preferred_root(path, &search, Path::new(&original.path));
-            let selected_file = photo_only.contains(&original.root.id);
-            let Some(destination) = destination_root(path, preferred, &roots, &photo_only, selected_file) else {
-                report.conflicts += 1;
-                continue;
-            };
             let destination_id =
                 if let Some(root) = roots.iter().find(|r| Path::new(&r.path) == destination) {
                     root.id
@@ -218,11 +280,6 @@ impl Catalog {
                 .strip_prefix(destination)?
                 .to_str()
                 .context("non-UTF8 photo path")?;
-            let old_stamp = self.preview_stamp(original.id)?;
-            let reusable = self
-                .library_preview(original.id)?
-                .filter(|r| r.stamp == old_stamp && r.error.is_none())
-                .and_then(|record| reuse_preview(&record, path));
             let changed = tx.execute(
                 "UPDATE OR IGNORE items SET root_id=?,path=?,identity=?,missing=0
                 WHERE id=? AND root_id=? AND path=? AND identity=? AND size=? AND modified=?",
@@ -241,6 +298,9 @@ impl Catalog {
             if changed == 0 {
                 report.conflicts += 1;
                 continue;
+            }
+            if changes_identity {
+                replaced_identities.insert(original.identity);
             }
             let new_stamp = self.preview_stamp(original.id)?;
             if let Some(data) = reusable {
@@ -273,6 +333,73 @@ impl Catalog {
         Ok(report)
     }
 
+    // A backup restored in place has a new file ID. A name, size and timestamp
+    // are enough to offer it for confirmation, never to transfer edits silently.
+    fn restoration(&self, id: i64) -> Result<Option<Restoration>> {
+        let Some((root_id, original)) = self.conn.prepare_cached(
+            "SELECT i.root_id,r.path,i.path,i.size,i.modified,i.identity
+             FROM items i JOIN roots r ON i.root_id=r.id WHERE i.id=?1 AND i.missing=2
+             AND NOT EXISTS(SELECT 1 FROM items j WHERE j.root_id=i.root_id AND j.path=i.path
+                            AND j.id!=i.id AND j.missing!=0)",
+        )?.query_row([id], |r| Ok((r.get::<_, i64>(0)?, crate::Original {
+            root: r.get(1)?, path: r.get(2)?, stamp: (r.get(3)?, r.get(4)?, r.get(5)?),
+        }))).optional()? else { return Ok(None) };
+        if self.unedited(id)? { return Ok(None); }
+        let Ok(source) = original.resolve() else { return Ok(None) };
+        let (size, modified, identity) = source.version.stamp(&source.path)?;
+        if size != original.stamp.0 || modified != original.stamp.1 || identity == original.stamp.2
+            || !crate::scan_moves::reliable(&identity)
+        {
+            return Ok(None);
+        }
+        // Use the partial location index even for a folder full of restored copies.
+        // The first query already ruled out another missing photo at this path.
+        let occupant = self.conn.prepare_cached(
+            "SELECT id,identity=?3 AND size=?4 AND modified=?5 FROM items
+             WHERE root_id=?1 AND path=?2 AND missing!=2",
+        )?.query_row(params![root_id, original.path, identity, size, modified],
+            |r| Ok((r.get(0)?, r.get::<_, bool>(1)?))).optional()?;
+        let replacement = match occupant {
+            Some((id, true)) if self.unedited(id)? => Some(id),
+            Some(_) => return Ok(None),
+            None => None,
+        };
+        if self.conn.prepare_cached(
+            "SELECT 1 FROM items WHERE identity=? AND id IS NOT ?",
+        )?.exists(params![identity, replacement])? {
+            return Ok(None);
+        }
+        Ok(Some(Restoration { id, source, identity, replacement }))
+    }
+
+    /// The confirmation dialog runs without a database lock. Recheck both
+    /// catalog rows and the exact file version before retiring an empty duplicate.
+    pub fn confirm_restorations(&mut self, report: &mut RelinkReport) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut restored = Vec::new();
+        for item in &report.restorations {
+            if self.restoration(item.id)?.as_ref() != Some(item) {
+                continue;
+            }
+            if let Some(id) = item.replacement {
+                crate::removal::remember_preview(&tx, id)?;
+                tx.execute("DELETE FROM items WHERE id=?", [id])?;
+            }
+            tx.execute("UPDATE items SET missing=0,identity=? WHERE id=?", params![item.identity, item.id])?;
+            restored.push(item.id);
+        }
+        if !restored.is_empty() {
+            tx.execute("UPDATE state SET generation=generation+1", [])?;
+        }
+        tx.commit()?;
+        report.not_found -= report.restorations.len();
+        report.conflicts += report.restorations.len() - restored.len();
+        report.linked += restored.len();
+        report.first_id = report.first_id.or_else(|| restored.first().copied());
+        report.restorations.clear();
+        Ok(())
+    }
+
     fn collect_missing_originals<'a>(
         &self,
         root: &'a Root,
@@ -301,7 +428,8 @@ impl Catalog {
             ensure!(!cancelled(), "原本の検索を中止しました。");
             let (name, original) = row?;
             if Path::new(&original.path).starts_with(folder)
-                && (original.missing || !Path::new(&root.path).join(&original.path).try_exists()?)
+                && (original.missing != 0
+                    || !Path::new(&root.path).join(&original.path).try_exists()?)
             {
                 wanted.entry(name).or_default().push(original);
             }
@@ -310,17 +438,20 @@ impl Catalog {
     }
 }
 
-type CandidatePaths = HashMap<i64, Vec<PathBuf>>;
-type ClaimCounts = HashMap<PathBuf, usize>;
+struct Candidate {
+    path: PathBuf,
+    identity: String,
+    conflict: bool,
+}
 
 fn find_candidates(
     search_root: &Root,
     wanted: &HashMap<String, Vec<Original<'_>>>,
     report: &mut RelinkReport,
     cancelled: &impl Fn() -> bool,
-) -> Result<(CandidatePaths, ClaimCounts)> {
-    let mut candidates = HashMap::<i64, Vec<PathBuf>>::new();
-    let mut claims = HashMap::<PathBuf, usize>::new();
+) -> Result<HashMap<i64, Candidate>> {
+    let mut candidates = HashMap::<i64, Candidate>::new();
+    let mut claims = Vec::new();
     for entry in WalkDir::new(&search_root.path)
         .follow_links(false)
         .into_iter()
@@ -346,21 +477,43 @@ fn find_candidates(
             report.unreadable += 1;
             continue;
         };
-        for original in originals.iter().filter(|o| o.matches(&record)) {
-            // A catalog-marked missing file can already be back at its old path.
-            let previous = Path::new(&original.root.path).join(&original.path);
-            if original.missing && previous != path && previous.try_exists()? {
-                continue;
+        // Reserve an exact identity for its owners, even if one is already back home.
+        let exact = originals.iter().any(|o| o.same_file(&record.identity));
+        claims.clear();
+        for original in originals {
+            let matches = if exact {
+                original.identity == record.identity
+            } else {
+                original.matches(&record)
+            };
+            if matches
+                && (original.missing == 0 || original.can_relink(path, &record.identity)?)
+            {
+                claims.push(original);
             }
+        }
+        // Prefer identity over metadata in either traversal order. Equal matches stay ambiguous.
+        for original in &claims {
+            let candidate = || Candidate {
+                path: path.to_owned(),
+                identity: record.identity.clone(),
+                // A changed original rules out a copy with the old size and timestamp.
+                conflict: claims.len() > 1 || !original.matches(&record),
+            };
             candidates
                 .entry(original.id)
-                .or_default()
-                .push(path.to_owned());
-            *claims.entry(path.to_owned()).or_default() += 1;
+                .and_modify(|current| {
+                    if original.same_file(&current.identity) == exact {
+                        current.conflict = true;
+                    } else if exact {
+                        *current = candidate();
+                    }
+                })
+                .or_insert_with(candidate);
         }
     }
 
-    Ok((candidates, claims))
+    Ok(candidates)
 }
 
 // Preserve as much of the old relative path as still exists under the chosen folder.
@@ -604,6 +757,383 @@ mod tests {
             Ok(fs::rename(path, temp.path().join("recycled"))?)
         })?;
         assert_eq!((report.removed, report.failed), (1, 0));
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    fn same_time(path: &Path) -> Result<()> {
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::UNIX_EPOCH)?;
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn restored_copy_requires_confirmation_and_keeps_the_original_history() -> Result<()> {
+        for selected_only in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let photos = dir.path().join("photos");
+            fs::create_dir(&photos)?;
+            let file = photos.join("photo.jpg");
+            let saved = dir.path().join("backup.jpg");
+            fs::write(&file, b"original")?;
+            same_time(&file)?;
+            let mut cat = Catalog::open(dir.path().join("catalog.db"))?;
+            if !selected_only {
+                cat.add_root(&photos)?;
+            }
+            let id = cat.import_photos(std::slice::from_ref(&file))?.ids[0];
+            let root = cat.detail(id)?.item.root_id;
+            cat.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0)?;
+            fs::rename(&file, &saved)?;
+            fs::copy(&saved, &file)?;
+            same_time(&file)?;
+            cat.scan(&AtomicBool::new(false), |_| {})?;
+            let mut report = cat.relink_folder(root, Path::new(""), &photos, || false)?;
+            assert_eq!(report.restored_paths().collect::<Vec<_>>(), [file.canonicalize()?]);
+            assert_eq!(report.linked, 0);
+            assert!(cat.detail(id)?.item.missing);
+            assert_eq!(cat.count(&Query::default())?, i64::from(!selected_only));
+            cat.confirm_restorations(&mut report)?;
+            assert_eq!((report.linked, report.not_found, report.first_id), (1, 0, Some(id)));
+            assert_eq!(cat.source_path(id)?, file.canonicalize()?);
+            assert_eq!(cat.develop_recipe(id)?.1, 1);
+            assert_eq!(cat.count(&Query { include_missing: true, ..Default::default() })?, 1);
+            assert_eq!(cat.scan(&AtomicBool::new(false), |_| {})?.unchanged, 1);
+            assert_eq!(fs::read(&file)?, b"original");
+            cat.check()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn restoration_does_not_remove_a_new_edit_or_accept_a_changed_photo() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let photos = dir.path().join("photos");
+        fs::create_dir(&photos)?;
+        let mut cat = Catalog::open(dir.path().join("catalog.db"))?;
+        let root = cat.add_root(&photos)?;
+        let files = ["a.jpg", "b.jpg"].map(|name| photos.join(name));
+        for file in &files {
+            fs::write(file, b"original")?;
+            same_time(file)?;
+        }
+        let ids = cat.import_photos(&files)?.ids;
+        for (&id, file) in ids.iter().zip(&files) {
+            cat.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0)?;
+            fs::rename(file, dir.path().join(format!("{id}.jpg")))?;
+            fs::write(file, b"original")?;
+            same_time(file)?;
+        }
+        cat.scan(&AtomicBool::new(false), |_| {})?;
+        let mut report = cat.relink_folder(root.id, Path::new(""), &photos, || false)?;
+        assert_eq!(report.restored_paths().len(), 2);
+        let current = cat.import_photos(&files)?.ids;
+        cat.save_develop_recipe(current[0], r#"{"version":1,"exposure":2}"#, 0)?;
+        fs::rename(&files[1], dir.path().join("other.jpg"))?;
+        fs::write(&files[1], b"replaced")?;
+        same_time(&files[1])?;
+        cat.confirm_restorations(&mut report)?;
+        assert_eq!((report.linked, report.conflicts), (0, 2));
+        for id in ids {
+            assert!(cat.detail(id)?.item.missing);
+            assert_eq!(cat.develop_recipe(id)?.1, 1);
+        }
+        assert_eq!(cat.develop_recipe(current[0])?.1, 1);
+        assert_eq!(cat.count(&Query { include_missing: true, ..Default::default() })?, 4);
+        assert_eq!(fs::read(&files[1])?, b"replaced");
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn restored_displaced_photo_keeps_its_edits_even_if_it_returns_during_relink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let photos = dir.path().join("photos");
+        let search = dir.path().join("search");
+        fs::create_dir(&photos)?;
+        fs::create_dir(&search)?;
+        let old = photos.join("photo.jpg");
+        let saved = dir.path().join("saved.jpg");
+        let candidate = search.join("photo.jpg");
+        fs::write(&old, b"original")?;
+        same_time(&old)?;
+        let mut catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        let root = catalog.add_root(&photos)?;
+        let id = catalog.import_photos(std::slice::from_ref(&old))?.ids[0];
+        catalog.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0)?;
+        let stamp = catalog.preview_stamp(id)?;
+        catalog.save_library_preview(id, &stamp, Some("{}"), None)?;
+        fs::rename(&old, &saved)?;
+        fs::write(&old, b"occupant")?;
+        same_time(&old)?;
+        catalog.scan(&AtomicBool::new(false), |_| {})?;
+        assert!(catalog.detail(id)?.item.missing);
+        fs::write(&candidate, b"impostor")?;
+        same_time(&candidate)?;
+
+        let occupant = dir.path().join("occupant.jpg");
+        #[cfg(unix)]
+        {
+            fs::rename(&old, &occupant)?;
+            std::os::unix::fs::symlink(&occupant, &old)?;
+            let report = catalog.relink_folder(root.id, Path::new(""), &search, || false)?;
+            assert_eq!(report.linked, 0);
+            fs::remove_file(&old)?;
+            fs::rename(&occupant, &old)?;
+        }
+        let report = catalog.relink_folder_with_previews(
+            root.id,
+            Path::new(""),
+            &search,
+            || false,
+            |_, _| {
+                fs::rename(&old, &occupant).unwrap();
+                fs::rename(&saved, &old).unwrap();
+                None
+            },
+        )?;
+        assert_eq!((report.linked, report.conflicts), (0, 1));
+        assert_eq!(catalog.roots()?.len(), 1);
+        let relink = |catalog: &mut Catalog, path: &Path| {
+            catalog.relink_folder(root.id, Path::new(""), path, || false)
+        };
+        assert_eq!(relink(&mut catalog, &search)?.not_found, 1);
+        fs::remove_file(&candidate)?;
+        fs::hard_link(&old, &candidate)?;
+        assert_eq!(relink(&mut catalog, &search)?.not_found, 1);
+        assert_eq!(relink(&mut catalog, &photos)?.conflicts, 1);
+        assert_eq!(catalog.preview_stamp(id)?, stamp);
+        assert_eq!(catalog.develop_recipe(id)?.1, 1);
+
+        // A copy remains a valid explicit target once the other photo occupies the old path.
+        fs::rename(&old, &saved)?;
+        fs::rename(&occupant, &old)?;
+        fs::remove_file(&candidate)?;
+        fs::hard_link(&old, &candidate)?;
+        assert_eq!(relink(&mut catalog, &search)?.linked, 0);
+        fs::remove_file(&candidate)?;
+        fs::copy(&saved, &candidate)?;
+        same_time(&candidate)?;
+        assert_eq!(relink(&mut catalog, &search)?.first_id, Some(id));
+        assert_eq!(catalog.source_path(id)?, candidate.canonicalize()?);
+        assert_eq!(catalog.develop_recipe(id)?.1, 1);
+        catalog.check()
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn metadata_match_cannot_claim_a_photo_outside_the_selection() -> Result<()> {
+        for separate_roots in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let photos = dir.path().join("photos");
+            let search = dir.path().join("search");
+            fs::create_dir_all(photos.join("a"))?;
+            fs::create_dir_all(photos.join("b"))?;
+            fs::create_dir(&search)?;
+            let a = photos.join("a/photo.jpg");
+            let b = photos.join("b/photo.jpg");
+            let candidate = search.join("photo.jpg");
+            fs::write(&a, b"first")?;
+            fs::write(&b, b"other")?;
+            same_time(&a)?;
+            same_time(&b)?;
+
+            let mut catalog = Catalog::open(dir.path().join("catalog.db"))?;
+            let (root_id, folder) = if separate_roots {
+                let roots = catalog.add_roots(&[photos.join("a"), photos.join("b")])?;
+                (roots[0].id, Path::new(""))
+            } else {
+                (catalog.add_root(&photos)?.id, Path::new("a"))
+            };
+            let reference = photos.join("b/reference.jpg");
+            fs::hard_link(&a, &reference)?;
+            let ids = catalog
+                .import_photos(&[a.clone(), b.clone(), reference])?
+                .ids;
+            catalog.save_develop_recipe(ids[0], r#"{"version":1,"exposure":1}"#, 0)?;
+            let saved = dir.path().join("saved.jpg");
+            fs::rename(&a, &saved)?;
+            fs::write(&a, b"replacement")?;
+            let cancel = AtomicBool::new(false);
+            catalog.scan(&cancel, |_| {})?;
+            assert!(catalog.detail(ids[0])?.item.missing);
+            let stamp = catalog.preview_stamp(ids[0])?;
+
+            let check_conflict = |catalog: &mut Catalog| -> Result<()> {
+                let report = catalog.relink_folder(root_id, folder, &search, || false)?;
+                assert_eq!(
+                    (report.linked, report.conflicts, report.not_found),
+                    (0, 1, 0)
+                );
+                assert!(catalog.source_path(ids[0]).is_err());
+                assert_eq!(catalog.preview_stamp(ids[0])?, stamp);
+                assert_eq!(catalog.develop_recipe(ids[0])?.1, 1);
+                assert_eq!(catalog.develop_recipe(ids[1])?.1, 0);
+                Ok(())
+            };
+            fs::hard_link(&b, &candidate)?;
+            check_conflict(&mut catalog)?;
+            fs::remove_file(&candidate)?;
+            fs::rename(&b, &candidate)?;
+            catalog.scan(&cancel, |_| {})?;
+            check_conflict(&mut catalog)?;
+
+            // The original can still reconnect even though its reference shares its identity.
+            fs::rename(&candidate, &b)?;
+            fs::rename(&saved, &candidate)?;
+            let report = catalog.relink_folder(root_id, folder, &search, || false)?;
+            assert_eq!(report.first_id, Some(ids[0]));
+            assert_eq!(fs::read(catalog.source_path(ids[0])?)?, b"first");
+            catalog.check()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn relinking_a_copy_keeps_its_original_identity_reserved_for_the_batch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let photos = dir.path().join("photos");
+        let search = dir.path().join("search");
+        fs::create_dir(&photos)?;
+        fs::create_dir(&search)?;
+        let first = photos.join("first.jpg");
+        let other = photos.join("other.jpg");
+        fs::write(&first, b"first")?;
+        fs::write(&other, b"other")?;
+        same_time(&first)?;
+        same_time(&other)?;
+        let mut catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        let imported = catalog.import_photos(&[first.clone(), other.clone()])?;
+        fs::rename(&other, dir.path().join("saved.jpg"))?;
+        fs::copy(&first, search.join("first.jpg"))?;
+        same_time(&search.join("first.jpg"))?;
+        fs::rename(&first, search.join("other.jpg"))?;
+
+        let report =
+            catalog.relink_folder(imported.roots[0].id, Path::new(""), &search, || false)?;
+        assert_eq!((report.linked, report.conflicts), (1, 1));
+        assert_eq!(report.first_id, Some(imported.ids[0]));
+        assert!(catalog.source_path(imported.ids[1]).is_err());
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn changed_original_blocks_a_metadata_match_in_either_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let photos = dir.path().join("photos");
+        let search = dir.path().join("search");
+        fs::create_dir(&photos)?;
+        fs::create_dir_all(search.join("a"))?;
+        fs::create_dir_all(search.join("b"))?;
+        let old = photos.join("photo.jpg");
+        let a = search.join("a/photo.jpg");
+        let b = search.join("b/photo.jpg");
+        fs::write(&old, b"original")?;
+        same_time(&old)?;
+        let mut catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        let imported = catalog.import_photos(std::slice::from_ref(&old))?;
+        let id = imported.ids[0];
+        catalog.save_develop_recipe(id, r#"{"version":1,"exposure":1}"#, 0)?;
+        let stamp = catalog.preview_stamp(id)?;
+
+        for (moved, decoy) in [(&a, &b), (&b, &a)] {
+            fs::rename(&old, moved)?;
+            if moved == &a {
+                fs::File::options()
+                    .write(true)
+                    .open(moved)?
+                    .set_modified(std::time::SystemTime::now())?;
+            } else {
+                fs::write(moved, b"longer original")?;
+                same_time(moved)?;
+            }
+            fs::write(decoy, b"impostor")?;
+            same_time(decoy)?;
+            let report =
+                catalog.relink_folder(imported.roots[0].id, Path::new(""), &search, || false)?;
+            assert_eq!(
+                (report.linked, report.conflicts, report.not_found),
+                (0, 1, 0)
+            );
+            assert!(catalog.source_path(id).is_err());
+            assert_eq!(catalog.preview_stamp(id)?, stamp);
+            assert_eq!(catalog.develop_recipe(id)?.1, 1);
+            fs::rename(moved, &old)?;
+            fs::remove_file(decoy)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn exact_identities_win_over_same_name_size_and_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old = dir.path().join("old");
+        let search = dir.path().join("search");
+        let mut catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        let mut originals = Vec::new();
+        for name in ["a", "b"] {
+            fs::create_dir_all(old.join(name))?;
+            let path = old.join(name).join("photo.jpg");
+            fs::write(&path, name)?;
+            same_time(&path)?;
+            originals.push(path);
+        }
+        let root = catalog.add_root(&old)?;
+        let ids = catalog.import_photos(&originals)?.ids;
+        fs::rename(&old, &search)?;
+        let decoy = search.join("photo.jpg");
+        fs::write(&decoy, b"x")?;
+        same_time(&decoy)?;
+        fs::create_dir_all(old.join("a"))?;
+        fs::write(old.join("a/photo.jpg"), b"occupant")?;
+        catalog.scan(&AtomicBool::new(false), |_| {})?;
+        let result = catalog.relink_folder(root.id, Path::new(""), &search, || false)?;
+        assert_eq!((result.linked, result.conflicts), (2, 0));
+        for (id, name) in ids.into_iter().zip(["a", "b"]) {
+            assert_eq!(
+                catalog.source_path(id)?,
+                search.join(name).join("photo.jpg").canonicalize()?
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_candidate_is_rejected_even_when_its_identity_is_unchanged() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old = dir.path().join("old");
+        let search = dir.path().join("search");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&old)?;
+        let photo = old.join("photo.jpg");
+        fs::write(&photo, b"original")?;
+        let mut catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        let root = catalog.add_root(&old)?;
+        let id = catalog.import_photos(&[photo])?.ids[0];
+        let stamp = catalog.preview_stamp(id)?;
+        catalog.save_library_preview(id, &stamp, Some("{}"), None)?;
+        fs::rename(&old, &search)?;
+        let report = catalog.relink_folder_with_previews(
+            root.id,
+            Path::new(""),
+            &search,
+            || false,
+            |_, _| {
+                fs::rename(&search, &elsewhere).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &search).unwrap();
+                None
+            },
+        )?;
+        assert_eq!((report.linked, report.not_found), (0, 1));
+        assert_eq!(catalog.preview_stamp(id)?, stamp);
         Ok(())
     }
 

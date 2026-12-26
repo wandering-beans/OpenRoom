@@ -227,6 +227,78 @@ fn upstream_layered_photoshop_matches_reference_pixels() {
         }
     }
 }
+
+#[test]
+fn raster_previews_match_oriented_jpeg_and_sixteen_bit_png_inputs() {
+    use image::ImageEncoder;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("portrait.png");
+    let mut jpeg = image::codecs::jpeg::JpegEncoder::new(fs::File::create(&source).unwrap());
+    jpeg.set_exif_metadata(
+        b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec(),
+    )
+    .unwrap();
+    let rgb = image::RgbImage::from_fn(64, 32, |x, y| image::Rgb([x as u8, y as u8, 90]));
+    jpeg.write_image(&rgb, 64, 32, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let output = dir.path().join("rotated.png");
+    render(&source, &output, 64).unwrap();
+    let preview = image::open(output).unwrap().into_rgba8();
+    assert_eq!(preview.dimensions(), (32, 64));
+    assert_eq!(
+        preview,
+        openroom_media::develop_input::decode(&source)
+            .unwrap()
+            .image
+            .into_rgba8()
+    );
+
+    let source = dir.path().join("white.jpg");
+    let white = image::ImageBuffer::from_pixel(257, 257, Rgba([65535u16, 65535, 65535, 32768]));
+    white.save_with_format(&source, ImageFormat::Png).unwrap();
+    let output = dir.path().join("small.png");
+    render(&source, &output, 1).unwrap();
+    assert_eq!(
+        image::open(output).unwrap().into_rgba8().get_pixel(0, 0).0,
+        [255, 255, 255, 128]
+    );
+}
+
+#[test]
+fn float_tiff_previews_preserve_linear_color_and_alpha() {
+    use image::ImageEncoder;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("linear.tif");
+    let pixels = image::Rgba32FImage::from_pixel(16, 8, Rgba([0., 0.18, 1., 0.25]));
+    pixels.save(&source).unwrap();
+    let decoded = openroom_media::develop_input::decode(&source).unwrap();
+    assert!(decoded.linear);
+    assert_eq!(decoded.image.into_rgba32f(), pixels);
+    for bound in [4, 16, 384] {
+        let output = dir.path().join(format!("preview-{bound}.png"));
+        render(&source, &output, bound).unwrap();
+        let preview = image::open(output).unwrap().into_rgba8();
+        assert_eq!(preview.dimensions(), (bound.min(16), bound.min(16) / 2));
+        assert_eq!(preview.get_pixel(0, 0).0, [0, 118, 255, 64]);
+    }
+
+    // A profile can be larger than the pixel data in a tiny TIFF.
+    let mut encoder = image::codecs::tiff::TiffEncoder::new(fs::File::create(&source).unwrap());
+    encoder
+        .set_icc_profile(moxcms::ColorProfile::new_srgb().encode().unwrap())
+        .unwrap();
+    let image = image::Rgb32FImage::from_pixel(1, 1, image::Rgb([0., 0.18, 1.]));
+    image::DynamicImage::ImageRgb32F(image)
+        .write_with_encoder(encoder)
+        .unwrap();
+    let output = dir.path().join("profiled.png");
+    render(&source, &output, 16).unwrap();
+    assert_eq!(
+        image::open(output).unwrap().into_rgba8().get_pixel(0, 0).0,
+        [0, 46, 255, 255]
+    );
+}
+
 #[test]
 fn tiff_first_image_and_photoshop_zip() {
     use std::io::Write;
@@ -261,8 +333,39 @@ fn tiff_first_image_and_photoshop_zip() {
             zipped.extend(encoder.finish().unwrap());
         }
         let source = dir.path().join(format!("zip.{ext}"));
-        fs::write(&source, zipped).unwrap();
+        fs::write(&source, &zipped).unwrap();
         check(&source, dir.path());
+        let photo = openroom_media::develop_input::decode(&source).unwrap();
+        assert_eq!(
+            photo.image.into_rgba8().get_pixel(0, 0).0,
+            [240, 30, 60, 255]
+        );
+        fs::write(&source, &zipped[..zipped.len() - 1]).unwrap();
+        assert!(openroom_media::develop_input::decode(&source).is_err());
+    }
+}
+
+#[test]
+fn single_stream_photoshop_zip_previews_retain_all_channels() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    for (version, ext) in [(1, "psd"), (2, "psb")] {
+        for depth in [8, 16, 32] {
+            let bytes = photoshop(version, depth, false);
+            let header = if version == 1 { 38 } else { 42 };
+            let mut zipped = bytes[..header].to_vec();
+            zipped.extend(2u16.to_be_bytes());
+            let mut encoder = flate2::write::ZlibEncoder::new(zipped, Default::default());
+            encoder.write_all(&bytes[header + 2..]).unwrap();
+            let compressed = encoder.finish().unwrap();
+            let source = dir.path().join(format!("single-{depth}.{ext}"));
+            fs::write(&source, &compressed).unwrap();
+            check(&source, dir.path());
+            let photo = openroom_media::develop_input::decode(&source).unwrap();
+            assert_eq!(photo.image.into_rgba8().get_pixel(0, 0).0, [240, 30, 60, 255]);
+            fs::write(&source, &compressed[..compressed.len() - 1]).unwrap();
+            assert!(render(&source, &dir.path().join("truncated.png"), 24).is_err());
+        }
     }
 }
 

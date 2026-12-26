@@ -15,20 +15,6 @@ pub struct LibraryPage {
     adjusted_ids: Vec<i64>,
 }
 
-impl AppState {
-    // The one active color ranking is private to this catalog's SQLite connection.
-    pub(crate) fn with_search_catalog<T>(&self, query: &Query, read: impl FnOnce(&Catalog) -> anyhow::Result<T>) -> anyhow::Result<T> {
-        if query.photo_color.is_none() {
-            return self.with_catalog(|catalog| read(catalog));
-        }
-        let mut reader = self.catalogs.color.lock().unwrap();
-        if reader.is_none() {
-            *reader = Some(Catalog::open(&self.db)?);
-        }
-        read(reader.as_ref().unwrap())
-    }
-}
-
 pub(crate) fn adjusted_recipe() -> impl Fn(&str) -> bool {
     let defaults = openroom_develop::Settings::default();
     move |recipe| serde_json::from_str::<openroom_develop::Settings>(recipe)
@@ -133,25 +119,49 @@ pub async fn relink_folder(
     cancel.store(false, Ordering::SeqCst);
     let db = state.db.clone();
     let library = state.library.clone();
+    let cache = state.cache.clone();
     work(move || {
         let Some(chosen) = app.dialog().file().set_parent(&window).blocking_pick_folder() else {
             return Ok(None);
         };
         let directory = chosen.into_path().map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let mut catalog = Catalog::open(db)?;
-        let report = library.relink_folder(&mut catalog, &selection, &directory, || {
+        let mut catalog = Catalog::open_existing(db)?;
+        let mut report = library.relink_folder(&mut catalog, &selection, &directory, || {
             cancel.load(Ordering::Relaxed)
         })?;
+        let count = report.restored_paths().len();
+        if count > 0 && !cancel.load(Ordering::Relaxed) {
+            use crate::preferences::text;
+            use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
+            let paths = report.restored_paths().take(6)
+                .map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+            let more = if count > 6 { "\n…" } else { "" };
+            let message = text(&app,
+                "同じ場所に、サイズと更新日時が一致する写真が{n}枚あります。元の写真を復元した場合は、以前の編集や評価を引き継げます。未編集の重複登録はカタログから外します。原本は変更しません。",
+                "{n} files at their original locations match the previous size and modification time. If you restored these photos, reconnect them to their edits and ratings. This removes unedited duplicate catalog entries and leaves the files untouched.",
+            ).replace("{n}", &count.to_string());
+            let confirmed = app.dialog().message(format!("{message}\n\n{paths}{more}"))
+                .parent(&window)
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    text(&app, "復元した写真に再接続", "Reconnect restored photos").into(),
+                    text(&app, "保留", "Skip").into(),
+                ))
+                .blocking_show();
+            if confirmed && !cancel.load(Ordering::Relaxed) {
+                library.restore(&mut catalog, &mut report, &cache)?;
+            }
+        }
         Ok(Some(report))
     })
     .await
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct IndexProgress {
-    processed: usize,
+    pub processed: usize,
     failed: usize,
-    remaining: bool,
+    pub remaining: bool,
     after: i64,
 }
 #[tauri::command]
@@ -189,45 +199,96 @@ pub async fn index_metadata_batch(
     let guard = IndexGuard(index.busy.clone());
     index.cancelled.store(false, Ordering::SeqCst);
     let cancelled = index.cancelled.clone();
-    let db = state.db.clone();
-    work(move || {
+    state.catalog_work(move |catalog| {
         let _guard = guard;
-        let catalog = Catalog::open(db)?;
-        let mut after = after.unwrap_or(0);
-        let candidates = catalog.metadata_candidates_after(&query, 16, after)?;
-        let mut processed = 0;
-        let mut failed = 0;
-        for item in candidates {
-            if cancelled.load(Ordering::SeqCst) {
-                break;
-            }
-            let result = catalog.photo_metadata(item.id, |source| {
-                media::read_metadata(source, &|| cancelled.load(Ordering::SeqCst))
+        let mut index = IndexProgress { after: after.unwrap_or(0), ..Default::default() };
+        index.read_batch(catalog, &query, &|| cancelled.load(Ordering::SeqCst), |_, _| {})?;
+        Ok(index)
+    }).await
+}
+
+impl IndexProgress {
+    pub fn read_batch(
+        &mut self, catalog: &Catalog, query: &Query, cancelled: &dyn Fn() -> bool,
+        mut report: impl FnMut(usize, Option<String>),
+    ) -> anyhow::Result<()> {
+        self.remaining = false;
+        if cancelled() { return Ok(()); }
+        let mut batch = catalog.metadata_candidates_after(query, media::METADATA_BATCH + 1, self.after)?;
+        let more = batch.len() > media::METADATA_BATCH;
+        batch.truncate(media::METADATA_BATCH);
+        let sources: Vec<_> = batch.iter().map(|item| catalog.metadata_source(item.id)).collect();
+        if cancelled() { return Ok(()); }
+        // A missing file has no decoder row, but still advances the cursor and reports an error.
+        let paths: Vec<_> = sources.iter().flatten().map(|(path, _)| path.as_path()).collect();
+        let mut rows = media::metadata_batch(&paths, cancelled).into_iter();
+        for (candidate, source) in batch.into_iter().zip(sources) {
+            if cancelled() { return Ok(()); }
+            let result = source.and_then(|(path, item)| {
+                let fields = rows.next().expect("one result per metadata path")?;
+                catalog.store_photo_metadata(&path, &item, &fields)
             });
-            if cancelled.load(Ordering::SeqCst) {
-                break;
+            let error = result.err().map(|error| format!("{}: {error:#}", candidate.id));
+            if let Some(message) = &error {
+                catalog.index_metadata(&candidate, &Default::default(), Some(message))?;
+                self.failed += 1;
             }
-            if let Err(error) = result {
-                failed += 1;
-                catalog.index_metadata(&item, &Default::default(), Some(&error.to_string()))?;
-            }
-            after = item.id;
-            processed += 1;
+            self.after = candidate.id;
+            self.processed += 1;
+            report(self.processed, error);
         }
-        Ok(IndexProgress {
-            processed,
-            failed,
-            remaining: !cancelled.load(Ordering::SeqCst) && !catalog.metadata_candidates_after(&query, 1, after)?.is_empty(),
-            after,
-        })
-    })
-    .await
+        // A concurrent import can extend the last page while the worker reads it.
+        self.remaining = !cancelled()
+            && (more || !catalog.metadata_candidates_after(query, 1, self.after)?.is_empty());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use openroom_develop::Settings;
+
+    #[test]
+    fn metadata_batches_resume_after_errors_and_stop_without_skipping_a_photo() {
+        let directory = tempfile::tempdir().unwrap();
+        let photos = directory.path().join("photos");
+        std::fs::create_dir(&photos).unwrap();
+        for n in 0..=media::METADATA_BATCH {
+            image::RgbImage::new(4, 4).save(photos.join(format!("写真 {n}.png"))).unwrap();
+        }
+        let mut catalog = Catalog::open(directory.path().join("catalog.db")).unwrap();
+        catalog.add_root(photos).unwrap();
+        let cancel = AtomicBool::new(false);
+        catalog.scan(&cancel, |_| {}).unwrap();
+        let query = Query::default();
+        let pending = catalog.metadata_candidates(&query, 32).unwrap();
+        assert_eq!(pending.len(), 17);
+        let missing = pending[3].id;
+        std::fs::remove_file(catalog.source_path(missing).unwrap()).unwrap();
+        let cancelled = || cancel.load(Ordering::SeqCst);
+        let mut index = IndexProgress::default();
+        index.read_batch(&catalog, &query, &cancelled, |n, error| {
+            assert_eq!(error.is_some(), n == 4);
+        }).unwrap();
+        assert_eq!((index.processed, index.failed, index.remaining, index.after), (16, 1, true, pending[15].id));
+        cancel.store(true, Ordering::SeqCst);
+        index.read_batch(&catalog, &query, &cancelled, |_, _| panic!("unexpected read")).unwrap();
+        assert_eq!((index.processed, index.remaining, index.after), (16, false, pending[15].id));
+        cancel.store(false, Ordering::SeqCst);
+        let other = Catalog::open_existing(directory.path().join("catalog.db")).unwrap();
+        index.read_batch(&catalog, &query, &cancelled, |_, _| {
+            let late = directory.path().join("photos/late.png");
+            image::RgbImage::new(4, 4).save(&late).unwrap();
+            other.import_photos(&[late]).unwrap();
+        }).unwrap();
+        assert_eq!((index.processed, index.failed, index.remaining), (17, 1, true));
+        index.read_batch(&catalog, &query, &cancelled, |_, _| {}).unwrap();
+        assert_eq!((index.processed, index.failed, index.remaining), (18, 1, false));
+        let retry = catalog.metadata_candidates(&query, 32).unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].id, missing);
+    }
 
     #[test]
     fn adjustment_badges_follow_saved_settings_and_survive_reopen() {

@@ -97,7 +97,18 @@ float grain_noise(float x, float y) {
     float bottom = hash_noise(ix, iy+1) * (1.f-fx) + hash_noise(ix+1, iy+1) * fx;
     return top * (1.f-fy) + bottom * fy;
 }
-VK_BINDING(0) RWStructuredBuffer<float4> pixels : register(u0);
+#ifdef OPENROOM_VULKAN
+// Keep Vulkan's four-storage-buffer minimum. The first buffer holds one
+// float tile followed by a non-overlapping packed result and histogram.
+VK_BINDING(0) RWStructuredBuffer<uint> preview : register(u0);
+float4 read_pixel(uint i) {
+    uint n = 4u * i;
+    return asfloat(uint4(preview[n], preview[n+1], preview[n+2], preview[n+3]));
+}
+#else
+RWStructuredBuffer<float4> pixels : register(u0);
+float4 read_pixel(uint i) { return pixels[i]; }
+#endif
 VK_BINDING(1) cbuffer ColorParameters : register(b0) { Parameters p; };
 VK_BINDING(2) StructuredBuffer<float> tone : register(t0);
 VK_BINDING(3) StructuredBuffer<float> curves : register(t1);
@@ -106,9 +117,9 @@ bool correct_pixel(inout float4 pixel, uint index) {
     uint width = p.dimensions_flags.x, height = p.dimensions_flags.y, flags = p.dimensions_flags.z;
     precise float3 rgb = pixel.rgb;
     if (flags & (1u << 18)) {
-        float3 wide = multiply(p.to_wide, recover_channels(rgb, p.gains.xyz));
+        float3 wide = multiply(p.to_wide, recover_channels(rgb, p.gains.xyz) * pixel.a);
         wide = dcp_color(wide, uint3(p.saturation.xyz), curves);
-        pixel.rgb = multiply(p.from_wide, wide);
+        pixel = float4(multiply(p.from_wide, wide), 1.f);
         return true;
     }
     uint mask_kind = (flags >> 12) & 7u;
@@ -229,12 +240,31 @@ bool correct_pixel(inout float4 pixel, uint index) {
     return true;
 }
 
+#ifdef OPENROOM_VULKAN
+#include "preview.hlsl"
+#endif
+
 [numthreads(256, 1, 1)]
-void correct_color(uint3 thread : SV_DispatchThreadID) {
+void correct_color(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+#ifdef OPENROOM_VULKAN
+    // Every lane must reach both histogram barriers, including the last group.
+    if (p.dimensions_flags.z & (1u << 19)) {
+        pack_preview(thread, lane);
+        return;
+    }
+#endif
     uint localIndex = thread.x + thread.y * (65535u * 256u);
     // Both Direct3D and Vulkan stream tiles with full-frame mask and grain coordinates.
     uint index = localIndex + p.dimensions_flags.w;
     if (index >= p.dimensions_flags.x * p.dimensions_flags.y) return;
-    float4 pixel = pixels[localIndex];
-    if (correct_pixel(pixel, index)) pixels[localIndex] = pixel;
+    float4 pixel = read_pixel(localIndex);
+    if (!correct_pixel(pixel, index)) return;
+#ifdef OPENROOM_VULKAN
+    uint n = 4u * localIndex;
+    uint4 words = asuint(pixel);
+    preview[n] = words.x; preview[n+1] = words.y;
+    preview[n+2] = words.z; preview[n+3] = words.w;
+#else
+    pixels[localIndex] = pixel;
+#endif
 }

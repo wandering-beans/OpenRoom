@@ -1,8 +1,69 @@
 //! Catalog-backed presets, named snapshots, and all-or-nothing batch edits.
-use crate::{Catalog, HistoryEdit, now};
+use crate::{Catalog, HistoryEdit, SourceFile, now};
 use anyhow::{Result, ensure};
-use rusqlite::params;
+use rusqlite::{Transaction, TransactionBehavior, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
+use std::{
+    io::{Read, Seek, SeekFrom, Write},
+};
+
+type ExportItem = (i64, Result<(SourceFile, Option<String>)>);
+
+struct RecipeSpool {
+    data: tempfile::SpooledTempFile,
+    previous: Vec<u8>,
+    offset: u64,
+}
+
+impl RecipeSpool {
+    fn new(memory_limit: usize) -> Self {
+        Self { data: tempfile::spooled_tempfile(memory_limit), previous: Vec::new(), offset: 0 }
+    }
+
+    fn capture(&mut self, tx: &rusqlite::Connection, id: i64) -> Result<Option<StoredRecipe>> {
+        let mut query = tx.prepare_cached("SELECT recipe,revision FROM develop_edits WHERE item_id=?")?;
+        let mut rows = query.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let _: i64 = row.get(1)?;
+        let value = row.get_ref(0)?;
+        let bytes = value.as_bytes()?;
+        // Synced photos often share the same large mask.
+        if bytes != self.previous {
+            let start = self.data.stream_position()?;
+            self.data.write_all(bytes)?;
+            self.offset = start;
+            self.previous.clear();
+            self.previous.extend_from_slice(bytes);
+        }
+        Ok(Some(StoredRecipe {
+            offset: self.offset,
+            len: bytes.len(),
+            compressed: matches!(value, ValueRef::Blob(_)),
+        }))
+    }
+}
+
+struct StoredRecipe {
+    offset: u64,
+    len: usize,
+    compressed: bool,
+}
+
+impl StoredRecipe {
+    fn decode(self, data: &mut tempfile::SpooledTempFile) -> Result<String> {
+        data.seek(SeekFrom::Start(self.offset))?;
+        let mut bytes = vec![0; self.len];
+        data.read_exact(&mut bytes)?;
+        if self.compressed {
+            Ok(decode_recipe(ValueRef::Blob(&bytes))?)
+        } else {
+            Ok(String::from_utf8(bytes)?)
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SavedRecipe {
     pub id: i64,
@@ -10,6 +71,49 @@ pub struct SavedRecipe {
     pub recipe: String,
     pub created: i64,
 }
+/// Own a dedicated reader from submission until the recipes have been copied.
+/// Closing it releases the WAL snapshot on success, cancellation, or error.
+pub struct ExportPlan(Catalog);
+
+impl ExportPlan {
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let catalog = Catalog::open_existing(path)?;
+        // BEGIN is deferred. The first read freezes edits before the app unlocks the UI.
+        catalog.conn.execute_batch("BEGIN; SELECT generation FROM state;")?;
+        Ok(Self(catalog))
+    }
+
+    pub fn snapshots(
+        self, ids: &[i64], raw: bool, cancelled: &dyn Fn() -> bool,
+    ) -> Result<impl ExactSizeIterator<Item = ExportItem>> {
+        let mut recipes = RecipeSpool::new(8 * 1024 * 1024);
+        let mut jobs = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if cancelled() {
+                break;
+            }
+            let job = self.0.original(id).and_then(|original| {
+                let recipe = if raw { None } else { recipes.capture(&self.0.conn, id)? };
+                Ok((original, recipe))
+            });
+            jobs.push((id, job));
+        }
+        self.0.conn.execute_batch("COMMIT")?;
+        // Release the WAL snapshot before any NAS access. Freeze file versions
+        // before the first export, but decode just one recipe at a time.
+        let jobs: Vec<_> = jobs.into_iter()
+            .take_while(|_| !cancelled())
+            .map(|(id, job)| (id, job.and_then(|(original, recipe)| Ok((original.for_export()?, recipe)))))
+            .collect();
+        Ok(jobs.into_iter().map(move |(id, job)| {
+            let result = job.and_then(|(source, recipe)| {
+                Ok((source, recipe.map(|entry| entry.decode(&mut recipes.data)).transpose()?))
+            });
+            (id, result)
+        }))
+    }
+}
+
 impl Catalog {
     pub fn saved_recipes(&self, item_id: Option<i64>) -> Result<Vec<SavedRecipe>> {
         Ok(self
@@ -80,25 +184,21 @@ impl Catalog {
             !edits.is_empty() && edits.len() <= 500,
             "Invalid edit batch"
         );
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<()> {
-            let mut seen = std::collections::HashSet::new();
-            for (id, edit, revision) in edits {
-                ensure!(seen.insert(*id), "Duplicate photo");
-                self.save_develop_steps(*id, std::slice::from_ref(edit), *revision)?;
-            }
-            Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(())
-            }
-            Err(error) => {
-                self.conn.execute_batch("ROLLBACK")?;
-                Err(error)
-            }
+        let mut tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut seen = std::collections::HashSet::new();
+        for (id, edit, revision) in edits {
+            ensure!(seen.insert(*id), "Duplicate photo");
+            self.require_photo(*id)?;
+            Self::store_develop_steps(
+                tx.savepoint()?,
+                *id,
+                std::slice::from_ref(edit),
+                *revision,
+                false,
+            )?;
         }
+        tx.commit()?;
+        Ok(())
     }
     pub fn apply_develop_batch_with_reader(
         &mut self, ids: &[i64], patch: &serde_json::Value, label: &str,
@@ -112,41 +212,29 @@ impl Catalog {
             patch.is_object() && patch.to_string().len() <= 2_097_152,
             "Invalid patch"
         );
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<Vec<i64>> {
-            let mut seen = std::collections::HashSet::new();
-            let mut adjusted = Vec::new();
-            for id in ids {
-                ensure!(seen.insert(*id), "Duplicate photo");
-                let (recipe, revision) = self.develop_recipe(*id)?;
-                let mut value: serde_json::Value =
-                    read(recipe.as_deref().unwrap_or("{\"version\":1}"))?;
-                for (key, entry) in patch.as_object().unwrap() {
-                    value[key] = entry.clone();
-                }
-                let recipe = value.to_string();
-                if is_adjusted(&recipe) { adjusted.push(*id); }
-                self.save_develop_steps(
-                    *id,
-                    &[HistoryEdit {
-                        recipe,
-                        label: label.into(),
-                    }],
-                    revision,
-                )?;
+        let mut tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut adjusted = Vec::new();
+        for id in ids {
+            ensure!(seen.insert(*id), "Duplicate photo");
+            let (recipe, revision) = self.develop_recipe(*id)?;
+            let mut value = read(recipe.as_deref().unwrap_or("{\"version\":1}"))?;
+            ensure!(value.is_object(), "Invalid development recipe");
+            for (key, entry) in patch.as_object().unwrap() {
+                value[key] = entry.clone();
             }
-            Ok(adjusted)
-        })();
-        match result {
-            Ok(adjusted) => {
-                self.conn.execute_batch("COMMIT")?;
-                Ok(adjusted)
+            let recipe = value.to_string();
+            if is_adjusted(&recipe) {
+                adjusted.push(*id);
             }
-            Err(error) => {
-                self.conn.execute_batch("ROLLBACK")?;
-                Err(error)
-            }
+            let edit = HistoryEdit {
+                recipe,
+                label: label.into(),
+            };
+            Self::store_develop_steps(tx.savepoint()?, *id, &[edit], revision, false)?;
         }
+        tx.commit()?;
+        Ok(adjusted)
     }
 }
 
@@ -154,13 +242,11 @@ pub(crate) fn encode_recipe(recipe: &str) -> Result<rusqlite::types::Value> {
     if recipe.len() < 4096 {
         return Ok(rusqlite::types::Value::Text(recipe.into()));
     }
-    use std::io::Write;
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(recipe.as_bytes())?;
     Ok(rusqlite::types::Value::Blob(encoder.finish()?))
 }
 pub(crate) fn decode_recipe(value: rusqlite::types::ValueRef<'_>) -> rusqlite::Result<String> {
-    use std::io::Read;
     let result = (|| -> Result<String> {
         match value {
             rusqlite::types::ValueRef::Text(bytes) => Ok(std::str::from_utf8(bytes)?.into()),
@@ -189,6 +275,70 @@ mod tests {
     use super::*;
     use crate::Query;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn export_spool_shares_synced_masks_and_decodes_legacy_text_after_spilling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = ["a.jpg", "b.jpg", "c.jpg"].map(|name| dir.path().join(name));
+        for path in &paths {
+            std::fs::write(path, b"original")?;
+        }
+        let catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        let ids = catalog.import_photos(&paths)?.ids;
+        let recipe = serde_json::json!({"version":1,"points":vec![[0.25,0.5];4096]}).to_string();
+        let rusqlite::types::Value::Blob(blob) = encode_recipe(&recipe)? else { unreachable!() };
+        for id in &ids[..2] {
+            catalog.conn.execute("INSERT INTO develop_edits VALUES(?,?,1,0)", params![id, blob])?;
+        }
+        catalog.conn.execute("INSERT INTO develop_edits VALUES(?,?,1,0)", params![ids[2], recipe])?;
+        let tx = catalog.conn.unchecked_transaction()?;
+        let mut spool = RecipeSpool::new(blob.len());
+        let first = spool.capture(&tx, ids[0])?.unwrap();
+        let second = spool.capture(&tx, ids[1])?.unwrap();
+        assert_eq!(spool.data.stream_position()?, blob.len() as u64);
+        assert!(!spool.data.is_rolled());
+        let legacy = spool.capture(&tx, ids[2])?.unwrap();
+        assert!(spool.data.is_rolled());
+        for entry in [first, legacy, second] {
+            assert_eq!(entry.decode(&mut spool.data)?, recipe);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn export_snapshots_freeze_one_revision_and_isolate_corrupt_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"].map(|name| dir.path().join(name));
+        for path in &paths {
+            std::fs::write(path, b"original")?;
+        }
+        let db = dir.path().join("catalog.db");
+        let mut catalog = Catalog::open(&db)?;
+        let ids = catalog.import_photos(&paths)?.ids;
+        catalog.conn.execute("INSERT INTO develop_edits VALUES(?,x'0102',1,0)", [ids[1]])?;
+        catalog.conn.execute("INSERT INTO develop_edits VALUES(?,CAST(x'FF' AS TEXT),1,0)", [ids[2]])?;
+        let before = r#"{"version":1,"exposure":1}"#;
+        catalog.save_develop_recipe(ids[3], before, 0)?;
+        for (_, job) in ExportPlan::open(&db)?.snapshots(&ids, true, &|| false)? {
+            assert!(job?.1.is_none());
+        }
+        let plan = ExportPlan::open(&db)?;
+        catalog.conn.execute("DELETE FROM develop_edits", [])?;
+        let mut jobs = plan.snapshots(&ids, false, &|| false)?;
+        // The reader is gone before accessing a potentially slow source drive.
+        let busy: i64 = catalog.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r|r.get(0))?;
+        assert_eq!(busy, 0);
+        assert_eq!(catalog.develop_recipe(ids[3])?, (None, 0));
+        drop(catalog);
+        let (_, first) = jobs.next().unwrap();
+        assert_eq!(first?.1, None);
+        assert!(jobs.next().unwrap().1.is_err());
+        assert!(jobs.next().unwrap().1.is_err());
+        let (_, last) = jobs.next().unwrap();
+        assert_eq!(last?.1.as_deref(), Some(before));
+        Ok(())
+    }
+
     #[test]
     fn large_recipes_are_compressed_and_bounded_on_read() {
         let recipe =
@@ -251,6 +401,62 @@ mod tests {
         assert_eq!(last.items, all[2..]);
         assert!(last.next.is_none());
         assert_eq!(ids, [all[2].id]);
+    }
+    #[test]
+    fn sync_rejects_a_damaged_recipe_and_rolls_back_earlier_photos() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = ["a.jpg", "b.jpg"].map(|name| dir.path().join(name));
+        for path in &paths {
+            std::fs::write(path, b"original")?;
+        }
+        let mut catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        let ids = catalog.import_photos(&paths)?.ids;
+        catalog
+            .conn
+            .execute("INSERT INTO develop_edits VALUES(?,'[]',1,0)", [ids[1]])?;
+        let result = catalog.apply_develop_batch_with_reader(
+            &ids,
+            &serde_json::json!({"exposure":1}),
+            "Sync",
+            |_| false,
+            |recipe| Ok(serde_json::from_str(recipe)?),
+        );
+        assert!(result.is_err());
+        assert!(catalog.conn.is_autocommit());
+        assert_eq!(catalog.develop_recipe(ids[0])?, (None, 0));
+        assert!(catalog.develop_history(ids[0], None)?.is_empty());
+        assert_eq!(catalog.preview_update(ids[0])?, None);
+        assert_eq!(catalog.develop_recipe(ids[1])?, (Some("[]".into()), 1));
+        Ok(())
+    }
+    #[test]
+    fn failed_batch_commit_releases_the_writer_and_discards_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let photo = dir.path().join("a.jpg");
+        std::fs::write(&photo, b"original")?;
+        let mut catalog = Catalog::open(dir.path().join("catalog.db"))?;
+        let id = catalog.import_photos(&[photo])?.ids[0];
+        // Fail COMMIT after the individual photo savepoint has succeeded.
+        catalog.conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_batch AFTER INSERT ON develop_preview_updates BEGIN
+               INSERT INTO saved_recipes(item_id,name,recipe,created) VALUES(-1,'test','{}',0);
+             END;
+             PRAGMA defer_foreign_keys=ON;",
+        )?;
+        let edit = HistoryEdit {
+            recipe: r#"{"version":1}"#.into(),
+            label: "Edit".into(),
+        };
+        let batch = [(id, edit, 0)];
+        assert!(catalog.save_develop_batch(&batch).is_err());
+        assert!(catalog.conn.is_autocommit());
+        assert_eq!(catalog.develop_recipe(id)?, (None, 0));
+        assert!(catalog.develop_history(id, None)?.is_empty());
+        assert_eq!(catalog.preview_update(id)?, None);
+        catalog.conn.execute_batch("DROP TRIGGER fail_batch")?;
+        catalog.save_develop_batch(&batch)?;
+        assert_eq!(catalog.develop_recipe(id)?.1, 1);
+        Ok(())
     }
     #[test]
     fn batch_is_atomic_and_named_recipes_survive_backup() {

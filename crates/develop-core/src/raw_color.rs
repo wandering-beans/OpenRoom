@@ -18,27 +18,37 @@ const BRADFORD: Matrix = [
     [0.0389, -0.0685, 1.0296],
 ];
 
+// Sensor frames are opaque. The fourth component carries the lens gain (1 without
+// vignetting). A gain above unity must never turn measured colors into clipped ones.
+#[inline]
+pub(crate) fn recover_sensor([r, g, b, gain]: [f32; 4], neutral: [f32; 3]) -> [f32; 3] {
+    highlights([r, g, b], neutral).map(|v| v * gain)
+}
+
 // Reconstruct clipped sensor channels using the still-measured channels and the
 // as-shot illuminant. A later WB edit must not change the clipping threshold.
 #[inline]
-pub(crate) fn highlights(mut rgb: [f32; 3], neutral: [f32; 3]) -> [f32; 3] {
+fn highlights(mut rgb: [f32; 3], neutral: [f32; 3]) -> [f32; 3] {
     if rgb[0].max(rgb[1]).max(rgb[2]) < 0.96 {
         return rgb;
     }
+    let weights = rgb.map(|v| ((1. - v) * 25.).clamp(0., 1.));
     let mut sum = 0.;
-    let mut weights = 0.;
     let mut peak = 0f32;
     for c in 0..3 {
         let v = rgb[c] / neutral[c];
-        let weight = ((1. - rgb[c]) * 25.).clamp(0., 1.);
         peak = peak.max(v);
-        sum += weight * v;
-        weights += weight;
+        sum += weights[c] * v;
     }
-    let estimate = if weights > 0.01 { sum / weights } else { peak };
+    // Let the fully clipped estimate supply only the missing fraction of one reliable channel.
+    let total = weights[0] + weights[1] + weights[2];
+    let estimate = if total < 1. {
+        sum + (1. - total) * peak
+    } else {
+        sum / total
+    };
     for c in 0..3 {
-        let blend = ((rgb[c] - 0.96) * 25.).clamp(0., 1.);
-        rgb[c] += blend * (estimate * neutral[c] - rgb[c]).max(0.);
+        rgb[c] += (1. - weights[c]) * (estimate * neutral[c] - rgb[c]).max(0.);
     }
     rgb
 }
@@ -536,6 +546,47 @@ mod tests {
             profile_signature: String::new(),
         }
     }
+
+    fn highlight_ramp(code: u32, mask: u32) -> [f32; 3] {
+        let value = code as f32 / 4095.;
+        std::array::from_fn(|c| if mask & (1 << c) != 0 { value } else { 1. })
+    }
+
+    #[test]
+    fn vignetting_gain_does_not_move_the_sensor_clipping_threshold() {
+        let neutral = [0.5, 1., 0.65];
+        assert_eq!(recover_sensor([0.4, 0.6, 0.35, 2.], neutral), [0.8, 1.2, 0.7]);
+        for gain in [0.5, 1., 2., 4.] {
+            let recovered = recover_sensor([1., 1., 1., gain], neutral);
+            assert_eq!(recovered, [gain, 2. * gain, 1.3 * gain]);
+        }
+    }
+
+    #[test]
+    fn highlights_fade_to_neutral_as_the_last_channels_clip() {
+        let neutral = [0.5, 1., 0.65];
+        for mask in 1..=7 {
+            let mut previous = highlights(highlight_ramp(3900, mask), neutral);
+            for code in 3901..=4095 {
+                let next = highlights(highlight_ramp(code, mask), neutral);
+                for c in 0..3 {
+                    assert!(
+                        (0.0..0.02).contains(&(next[c] - previous[c])),
+                        "mask {mask}, code {code}: {previous:?} -> {next:?}"
+                    );
+                }
+                previous = next;
+            }
+        }
+        for level in [1.25, 1.75, 2.] {
+            let expected = neutral.map(|v| v * level);
+            assert_eq!(highlights(expected.map(|v| v.min(1.)), neutral), expected);
+        }
+        for rgb in [[1., 0.05, 0.1], [1., 0.95, 1.]] {
+            assert_eq!(highlights(rgb, neutral), rgb);
+        }
+    }
+
     #[cfg(any(
         all(target_os = "macos", feature = "metal"),
         all(target_os = "windows", feature = "direct3d"),
@@ -548,11 +599,15 @@ mod tests {
         let raw = synthetic_camera();
         let mut transform = RawTransform::for_sensor(&raw, &Settings::default(), None);
         let pixels = Rgba32FImage::from_fn(513, 517, |x, y| {
+            if (1..=7).contains(&y) {
+                let [r, g, b] = highlight_ramp(4095 - 512 + x, y);
+                return Rgba([r, g, b, 1.]);
+            }
             Rgba([
                 x as f32 / 418. - 0.03,
                 y as f32 / 451. - 0.04,
                 ((17 * x + 23 * y) % 512) as f32 / 430.,
-                1.,
+                if x % 4 == 0 { 2. } else { 1. },
             ])
         });
         for dimensions in [[90, 30, 1], [6, 6, 3]] {
@@ -575,8 +630,7 @@ mod tests {
             let mut worst = 0f32;
             let mut sample = None;
             for (src, dst) in pixels.pixels().zip(gpu.pixels()) {
-                let [r, g, b, _] = src.0;
-                let cpu = transform.sensor_pixel(highlights([r, g, b], raw.neutral));
+                let cpu = transform.sensor_pixel(recover_sensor(src.0, raw.neutral));
                 for c in 0..3 {
                     assert!(dst[c].is_finite());
                     let diff = (dst[c] - cpu[c]).abs();

@@ -10,9 +10,11 @@ float3 recover_channels(float3 rgb, float3 neutral) {
     if (max(rgb.r, max(rgb.g, rgb.b)) < 0.96f) return rgb;
     float3 balanced = rgb / neutral;
     float3 w = clamp((1.f - rgb) * 25.f, 0.f, 1.f);
-    float sum = w.r + w.g + w.b;
-    float estimate = sum > 0.01f ? dot(w, balanced) / sum : max(balanced.r, max(balanced.g, balanced.b));
-    return rgb + clamp((rgb - 0.96f) * 25.f, 0.f, 1.f) * max(estimate * neutral - rgb, 0.f);
+    float total = w.r + w.g + w.b;
+    float sum = dot(w, balanced);
+    float peak = max(balanced.r, max(balanced.g, balanced.b));
+    float estimate = total < 1.f ? sum + (1.f - total) * peak : sum / total;
+    return rgb + (1.f - w) * max(estimate * neutral - rgb, 0.f);
 }
 
 float3 dcp_entry(DCP_TABLE cells, uint i) {

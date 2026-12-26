@@ -191,7 +191,7 @@ async fn choose_folder(
             .into_iter()
             .map(|path| path.into_path().map_err(|e| anyhow::anyhow!(e.to_string())))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        Catalog::open(db)?.import_folders(&paths)
+        Catalog::open_existing(db)?.import_folders(&paths)
     })
     .await
 }
@@ -205,7 +205,7 @@ async fn choose_photos(
             .add_filter(preferences::text(&app, "写真", "Photos"), openroom_catalog::SUPPORTED_EXTENSIONS);
         let Some(paths) = dialog.blocking_pick_files() else { return Ok(None); };
         let paths = paths.into_iter().map(|file| file.into_path()).collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(Catalog::open(db)?.import_photos(&paths)?))
+        Ok(Some(Catalog::open_existing(db)?.import_photos(&paths)?))
     }).await
 }
 
@@ -223,7 +223,7 @@ async fn scan(
     let db = state.db.clone();
     let cancel = state.cancel.clone();
     let result = work(move || {
-        let mut catalog = Catalog::open(db)?;
+        let mut catalog = Catalog::open_existing(db)?;
         let progress = |report: &ScanReport| {
             let _ = app.emit("scan-progress", report);
         };
@@ -288,8 +288,8 @@ struct Preview {
     render_width: usize,
     render_height: usize,
 }
-fn source(catalog: &Catalog, id: i64) -> anyhow::Result<PathBuf> {
-    catalog.source_path(id).map_err(|error| {
+fn source(catalog: &Catalog, id: i64) -> anyhow::Result<openroom_catalog::SourceFile> {
+    catalog.source_file(id).map_err(|error| {
         anyhow::anyhow!("原本を読み込めません。NAS接続と保存先を確認してください。\n{error:#}")
     })
 }
@@ -317,24 +317,9 @@ fn prepare_render(
     id: i64,
     size: u32,
 ) -> anyhow::Result<RenderRequest> {
-    let path = source(catalog, id)?;
-    let m = std::fs::metadata(&path)?;
+    let openroom_catalog::SourceFile { path, version } = source(catalog, id)?;
     let mut hash = DefaultHasher::new();
-    (
-        &path,
-        m.len(),
-        openroom_catalog::unix_nanos(m.modified()?),
-        size,
-    )
-        .hash(&mut hash);
-    renderer.cache_key().hash(&mut hash);
-    #[cfg(windows)]
-    library_previews::file_id(&path).hash(&mut hash);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (m.dev(), m.ino()).hash(&mut hash);
-    }
+    (&path, version, size, renderer.cache_key()).hash(&mut hash);
     let key = format!("{:x}", hash.finish());
     Ok(RenderRequest {
         source: path,
@@ -393,7 +378,7 @@ fn render(
     large: bool,
 ) -> anyhow::Result<Preview> {
     let request = prepare_render(
-        &Catalog::open(db)?,
+        &Catalog::open_existing(db)?,
         &cache,
         &renderer,
         id,
@@ -533,7 +518,7 @@ async fn invalidate_library_preview(state: State<'_, AppState>, id: i64, bound: 
 #[tauri::command]
 async fn reveal(state: State<'_, AppState>, id: i64) -> Reply<()> {
     state.catalog_work(move |catalog| {
-        let path = source(catalog, id)?;
+        let path = source(catalog, id)?.path;
         tauri_plugin_opener::reveal_item_in_dir(path)?;
         Ok(())
     })
@@ -628,16 +613,21 @@ fn main() {
         if let Err(error) = result { eprintln!("{error:#}"); std::process::exit(1); }
         return;
     }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--photo-metadata")) {
+    if let Some(mode @ ("--photo-metadata" | "--photo-metadata-batch")) =
+        std::env::args_os().nth(1).as_ref().and_then(|a| a.to_str())
+    {
         let result = (|| -> anyhow::Result<()> {
             let args: Vec<_> = std::env::args_os().skip(2).collect();
-            anyhow::ensure!(args.len() == 1, "Invalid metadata arguments");
-            println!(
-                "{}",
-                serde_json::to_string(&openroom_media::metadata::read(Path::new(
-                    &args[0]
-                ))?)?
-            );
+            if mode == "--photo-metadata" {
+                anyhow::ensure!(args.len() == 1, "Invalid metadata arguments");
+                println!("{}", serde_json::to_string(&openroom_media::metadata::read(Path::new(&args[0]))?)?);
+            } else {
+                anyhow::ensure!((1..=media::METADATA_BATCH).contains(&args.len()), "Invalid metadata batch");
+                let fields: Vec<_> = args.iter().map(|path|
+                    openroom_media::metadata::read(Path::new(path)).map_err(|e| format!("{e:#}"))
+                ).collect();
+                println!("{}", serde_json::to_string(&fields)?);
+            }
             Ok(())
         })();
         if let Err(error) = result {

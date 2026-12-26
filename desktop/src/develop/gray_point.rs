@@ -309,12 +309,14 @@ mod tests {
         let render = |k: Option<f32>, t| {
             engine::render_raw_display(
                 &path,
+                1600,
                 &Settings {
                     raw_temperature: k,
                     raw_tint: t,
                     ..Default::default()
                 },
                 None,
+                &|| false,
             )
             .unwrap()
         };

@@ -14,7 +14,8 @@ struct MaskParameters {
 
 enum Frame<'a> {
     InPlace(&'a mut Rgba32FImage),
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    Camera(&'a Rgba32FImage, &'a mut Rgba32FImage),
     Preview(
         &'a Rgba32FImage,
         &'a mut image::RgbaImage,
@@ -56,9 +57,9 @@ unsafe extern "C" {
         transfer_bytes: usize,
         source: *const u8,
         source_bytes: usize,
-        #[cfg(any(target_os = "macos", target_os = "windows"))] preview_input: *const f32,
-        #[cfg(any(target_os = "macos", target_os = "windows"))] rgba: *mut u8,
-        #[cfg(any(target_os = "macos", target_os = "windows"))] histogram: *mut u32,
+        preview_input: *const f32,
+        rgba: *mut u8,
+        histogram: *mut u32,
         #[cfg(target_os = "macos")] input_capacity: usize,
         #[cfg(target_os = "macos")] output_capacity: usize,
         #[cfg(target_os = "windows")] input_generation: u64,
@@ -144,6 +145,7 @@ pub(crate) enum Projection {
     Demosaic,
     Optics,
     Exposure,
+    Gaussian,
 }
 
 /// # Safety
@@ -212,8 +214,9 @@ pub(crate) fn apply_camera(
     if disabled() || table.srgb_encoding || cells.len() > 8 * 4097 {
         return false;
     }
-    let params = Parameters {
-        dimensions_flags: [pixels.width(), pixels.height(), 1 << 18, 0],
+    let (w, h) = pixels.dimensions();
+    let params = || Parameters {
+        dimensions_flags: [w, h, 1 << 18, 0],
         gains: padded(neutral),
         saturation: padded(table.dimensions.map(|n| n as f32)),
         to_wide: transform.matrix.map(padded),
@@ -221,9 +224,18 @@ pub(crate) fn apply_camera(
         ..Default::default()
     };
     let _timer = crate::timing::start("gpu-camera");
+    #[cfg(target_os = "macos")]
+    {
+        let mut output = Rgba32FImage::from_raw(w, h, crate::frame_buffer(w, h)).unwrap();
+        if dispatch(Frame::Camera(pixels, &mut output), params(), &[0.], cells) {
+            *pixels = output;
+            return true;
+        }
+        // Release the destination before the copy path allocates its scratch buffer.
+    }
     dispatch(
         Frame::InPlace(pixels),
-        params,
+        params(),
         &[0.],
         cells,
         #[cfg(target_os = "windows")]
@@ -263,13 +275,26 @@ fn dispatch(
         Frame::Preview(input, output, _) => {
             (input.as_raw().capacity() * 4, output.as_raw().capacity())
         }
+        Frame::Camera(input, output) => {
+            assert_eq!(output.dimensions(), input.dimensions());
+            (
+                input.as_raw().capacity() * 4,
+                output.as_raw().capacity() * 4,
+            )
+        }
         Frame::InPlace(_) => (0, 0),
     };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let (in_place, preview_input, rgba, histogram) = match frame {
         Frame::InPlace(image) => (
             image.as_mut_ptr(),
             std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ),
+        #[cfg(target_os = "macos")]
+        Frame::Camera(input, output) => (
+            output.as_mut_ptr(),
+            input.as_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         ),
@@ -283,12 +308,7 @@ fn dispatch(
             )
         }
     };
-    #[cfg(target_os = "linux")]
-    let Frame::InPlace(in_place) = frame;
-    #[cfg(target_os = "linux")]
-    let in_place = in_place.as_mut_ptr();
-    // SAFETY: the bridge is synchronous. Packed output has independent storage, and only
-    // the in-place path receives a writable float buffer.
+    // SAFETY: the bridge is synchronous. Camera and packed outputs have independent storage.
     unsafe {
         openroom_gpu_color(
             in_place,
@@ -303,11 +323,8 @@ fn dispatch(
             transfer.len() * 4,
             shader.as_ptr(),
             shader.len(),
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             preview_input,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             rgba,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             histogram,
             #[cfg(target_os = "macos")]
             input_capacity,
@@ -332,7 +349,6 @@ impl ColorTransform {
         )
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn gpu_preview(
         &self,
         pixels: &Rgba32FImage,
@@ -406,13 +422,15 @@ impl ColorTransform {
     ) -> bool {
         let pixels = match &frame {
             Frame::InPlace(image) => &**image,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            Frame::Camera(image, ..) => *image,
             Frame::Preview(image, ..) => *image,
         };
         if !self.gpu_supported(pixels) {
             return false;
         }
-        let flags = (u32::from(self.preview_view.is_some()) << 17)
+        let flags = (u32::from(matches!(frame, Frame::Preview(..))) << 19)
+            | (u32::from(self.preview_view.is_some()) << 17)
             | mask_flags
             | u32::from(self.has_tone)
             | (u32::from(self.raster_wb.is_some()) << 1)
@@ -528,9 +546,8 @@ impl ColorTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
-    #[ignore = "requires a Metal or Direct3D device"]
+    #[ignore = "requires a Metal, Direct3D or Vulkan device"]
     fn packed_preview_matches_float_readback_and_cpu_histogram() {
         use image::{Rgba, Rgba32FImage};
         let input = Rgba32FImage::from_fn(1021, 683, |x, y| {
@@ -568,7 +585,7 @@ mod tests {
                 input.as_raw() == original.as_raw(),
                 "the cached linear pixels must stay reusable"
             );
-            assert!(reference.as_raw() == packed.as_raw());
+            assert!(reference == packed);
             assert_eq!(crate::histogram(&reference), bins);
             let tile = image::imageops::crop_imm(&input, 11, 23, 203, 151).to_image();
             assert!(transform.gpu_preview(&tile, &settings).is_none());
@@ -689,7 +706,9 @@ mod tests {
         };
         let mut pixels = Rgba32FImage::from_pixel(1021, 683, Rgba([0.2, 0.4, 0.6, 0.5]));
         let original = pixels.clone();
-        assert!(!ColorTransform::new(&settings).apply_gpu(&mut pixels, &settings));
+        let transform = ColorTransform::new(&settings);
+        assert!(transform.gpu_preview(&pixels, &settings).is_none());
+        assert!(!transform.apply_gpu(&mut pixels, &settings));
         assert_eq!(pixels, original);
     }
 
@@ -715,7 +734,9 @@ mod tests {
         let settings = Settings::default();
         let mut pixels = Rgba32FImage::from_pixel(512, 512, Rgba([0.1, 0.3, 1.4, 0.5]));
         let original = pixels.clone();
-        assert!(!ColorTransform::new(&settings).apply_gpu(&mut pixels, &settings));
+        let transform = ColorTransform::new(&settings);
+        assert!(transform.gpu_preview(&pixels, &settings).is_none());
+        assert!(!transform.apply_gpu(&mut pixels, &settings));
         assert_eq!(pixels, original);
     }
 

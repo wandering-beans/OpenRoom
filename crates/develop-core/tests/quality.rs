@@ -512,3 +512,21 @@ fn sixteen_bit_lossless_exports_keep_fine_gradient_levels() {
         }
     }
 }
+
+#[test]
+fn gray_icc_preserves_linear_samples_and_alpha_across_working_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gray-alpha.png");
+    let mut encoder = image::codecs::png::PngEncoder::new(std::fs::File::create(&path).unwrap());
+    let profile = moxcms::ColorProfile::new_gray_with_gamma(1.).encode().unwrap();
+    encoder.set_icc_profile(profile).unwrap();
+    let values = [46, 128, 210, 64].repeat(8193);
+    encoder.write_image(&values, 16386, 1, image::ExtendedColorType::La8).unwrap();
+    let base = engine::prepare(&path, 0).unwrap();
+    for (gray, pixel) in values.as_chunks::<2>().0.iter().zip(base.pixels.pixels()) {
+        for v in &pixel.0[..3] {
+            assert!((v - gray[0] as f32 / 255.).abs() < 0.0001, "{pixel:?}");
+        }
+        assert!((pixel[3] - gray[1] as f32 / 255.).abs() < 0.0001);
+    }
+}

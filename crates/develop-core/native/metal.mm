@@ -5,8 +5,7 @@
 #include <cstring>
 
 namespace {
-// Only borrow whole VM pages. The synchronous packed kernel reads its input and
-// writes a separate, disposable output. A failed in-place dispatch still needs a copy.
+// Only borrow whole VM pages for synchronous kernels with a separate output.
 id<MTLBuffer> borrowPages(id<MTLDevice> device, void* bytes, size_t size, size_t capacity) {
     static const size_t page = getpagesize();
     if (!device.hasUnifiedMemory || uintptr_t(bytes) % page) return nil;
@@ -19,7 +18,12 @@ struct ColorGPU {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline;
-    id<MTLComputePipelineState> projections[4];
+    id<MTLComputePipelineState> cameraPipeline;
+    // Order matches gpu::Projection. The optional second pass stays on the GPU.
+    struct Projection {
+        id<MTLComputePipelineState> first;
+        id<MTLComputePipelineState> second;
+    } projections[5];
     id<MTLComputePipelineState> packedPipeline;
     id<MTLBuffer> transfer;
     id<MTLBuffer> preview;
@@ -41,15 +45,22 @@ struct ColorGPU {
         NSError* error = nil;
         NSString* text = [[NSString alloc] initWithBytes:source length:length encoding:NSUTF8StringEncoding];
         id<MTLLibrary> library = [device newLibraryWithSource:text options:options error:&error];
-        id<MTLFunction> function = [library newFunctionWithName:@"correct_color"];
-        if (function) pipeline = [device newComputePipelineStateWithFunction:function error:&error];
-        id<MTLFunction> packed = [library newFunctionWithName:@"pack_preview"];
-        if (packed) packedPipeline = [device newComputePipelineStateWithFunction:packed error:&error];
-        NSArray* kernels = @[@"reduce_sensor", @"demosaic_sensor", @"correct_lens", @"expose_raw"];
-        for (NSUInteger i = 0; i < kernels.count; ++i) {
-            id<MTLFunction> fn = [library newFunctionWithName:kernels[i]];
-            if (fn) projections[i] = [device newComputePipelineStateWithFunction:fn error:&error];
-        }
+        auto compile = [&](NSString* name) -> id<MTLComputePipelineState> {
+            id<MTLFunction> fn = [library newFunctionWithName:name];
+            return fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+        };
+        pipeline = compile(@"correct_color");
+        cameraPipeline = compile(@"correct_camera");
+        packedPipeline = compile(@"pack_preview");
+        auto pair = [&](NSString* first, NSString* second) -> Projection {
+            auto next = compile(second);
+            return {next ? compile(first) : nil, next};
+        };
+        projections[0] = pair(@"reduce_sensor", @"filter_sensor");
+        projections[1] = {compile(@"demosaic_sensor"), nil};
+        projections[2] = {compile(@"correct_lens"), nil};
+        projections[3] = {compile(@"expose_raw"), nil};
+        projections[4] = pair(@"gaussian_rows", @"gaussian_columns");
         transfer = [device newBufferWithBytes:tables length:tableBytes options:MTLResourceStorageModeShared];
         if (!queue || !transfer || !pipeline) {
             pipeline = nil;
@@ -79,19 +90,26 @@ extern "C" bool openroom_gpu_color(
     float* pixels, size_t pixelBytes, const void* parameters, size_t parameterBytes,
     const float* tone, size_t toneBytes, const float* curves, size_t curveBytes,
     const float* transfer, size_t transferBytes, const char* source, size_t sourceBytes,
-    const float* previewInput, uint8_t* rgba, uint32_t* histogram, size_t inputCapacity, size_t outputCapacity) {
+    const float* input, uint8_t* rgba, uint32_t* histogram, size_t inputCapacity, size_t outputCapacity) {
     @autoreleasepool {
         ColorGPU& gpu = sharedGPU();
         std::lock_guard<std::mutex> lock(gpu.mutex);
         if (!gpu.initialize(source, sourceBytes, transfer, transferBytes)
             || pixelBytes == 0 || pixelBytes > gpu.device.maxBufferLength) return false;
-        id<MTLComputePipelineState> pipeline = previewInput ? gpu.packedPipeline : gpu.pipeline;
+        const bool camera = input && pixels;
+        id<MTLComputePipelineState> pipeline = camera ? gpu.cameraPipeline :
+            rgba ? gpu.packedPipeline : gpu.pipeline;
         if (!pipeline) return false;
         // Keep display-sized buffers; a full-resolution frame must not leave a large GPU cache behind.
         constexpr size_t retainedLimit = 32 * 1024 * 1024;
-        id<MTLBuffer> image = previewInput ? borrowPages(gpu.device, const_cast<float*>(previewInput), pixelBytes, inputCapacity) : nil;
+        id<MTLBuffer> image = input ? borrowPages(gpu.device, const_cast<float*>(input), pixelBytes, inputCapacity) : nil;
         const bool borrowedInput = image != nil;
-        if (!image && pixelBytes <= retainedLimit) {
+        id<MTLBuffer> output = nil, bins = nil;
+        if (camera) {
+            if (!image) return false;
+            output = borrowPages(gpu.device, pixels, pixelBytes, outputCapacity);
+            if (!output) return false;
+        } else if (!image && pixelBytes <= retainedLimit) {
             if (!gpu.preview || gpu.preview.length < pixelBytes)
                 gpu.preview = [gpu.device newBufferWithLength:pixelBytes options:MTLResourceStorageModeShared];
             image = gpu.preview;
@@ -105,8 +123,7 @@ extern "C" bool openroom_gpu_color(
             [gpu.device newBufferWithBytes:curves length:curveBytes options:MTLResourceStorageModeShared];
         if (!image || !toneBuffer || !curveBuffer) return false;
         const size_t count = pixelBytes / (4 * sizeof(float));
-        id<MTLBuffer> output = nil, bins = nil;
-        if (previewInput) {
+        if (rgba) {
             output = borrowPages(gpu.device, rgba, count * 4, outputCapacity);
             if (!output) output = [gpu.device newBufferWithLength:count * 4 options:MTLResourceStorageModeShared];
             bins = [gpu.device newBufferWithLength:768 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
@@ -116,11 +133,9 @@ extern "C" bool openroom_gpu_color(
         id<MTLCommandBuffer> command = [gpu.queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         if (!command || !encoder) return false;
-        if (previewInput) {
-            [encoder setBuffer:output offset:0 atIndex:5];
-            [encoder setBuffer:bins offset:0 atIndex:6];
-        }
-        if (!borrowedInput) memcpy(image.contents, previewInput ?: pixels, pixelBytes);
+        if (output) [encoder setBuffer:output offset:0 atIndex:5];
+        if (bins) [encoder setBuffer:bins offset:0 atIndex:6];
+        if (!borrowedInput) memcpy(image.contents, input ?: pixels, pixelBytes);
         command.label = @"OpenRoom color correction";
         [encoder setComputePipelineState:pipeline];
         [encoder setBuffer:image offset:0 atIndex:0];
@@ -135,10 +150,10 @@ extern "C" bool openroom_gpu_color(
         [command commit];
         [command waitUntilCompleted];
         if (command.status != MTLCommandBufferStatusCompleted) return false;
-        if (previewInput) {
+        if (rgba) {
             if (output.contents != rgba) memcpy(rgba, output.contents, count * 4);
             memcpy(histogram, bins.contents, bins.length);
-        } else memcpy(pixels, image.contents, pixelBytes);
+        } else if (!camera) memcpy(pixels, image.contents, pixelBytes);
         return true;
     }
 }
@@ -153,14 +168,22 @@ extern "C" bool openroom_metal_project(
         const size_t resultBytes = size_t(width) * height * 4 * sizeof(float);
         if (!gpu.initialize(source, sourceBytes, transfer, transferBytes)
             || bytes > gpu.device.maxBufferLength || resultBytes > gpu.device.maxBufferLength) return false;
-        if (kernel >= 4) return false;
-        id<MTLComputePipelineState> pipeline = gpu.projections[kernel];
+        if (kernel >= sizeof(gpu.projections) / sizeof(gpu.projections[0])) return false;
+        const auto& projection = gpu.projections[kernel];
+        id<MTLComputePipelineState> pipeline = projection.first;
         if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) return false;
         id<MTLBuffer> input = borrowPages(gpu.device, const_cast<void*>(pixels), bytes, capacity);
         if (!input) input = [gpu.device newBufferWithBytes:pixels length:bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> result = borrowPages(gpu.device, output, resultBytes, outputCapacity);
         if (!result) result = [gpu.device newBufferWithLength:resultBytes options:MTLResourceStorageModeShared];
         if (!input || !result) return false;
+        // Reduction + chroma and the two Gaussian axes share one serial encoder.
+        id<MTLBuffer> scratch = nil;
+        if (projection.second) {
+            if (projection.second.maxTotalThreadsPerThreadgroup < 128) return false;
+            scratch = [gpu.device newBufferWithLength:resultBytes options:MTLResourceStorageModePrivate];
+            if (!scratch) return false;
+        }
         id<MTLBuffer> table = nil;
         if (parameterBytes > 4096) {
             table = [gpu.device newBufferWithBytes:parameters length:parameterBytes options:MTLResourceStorageModeShared];
@@ -177,10 +200,17 @@ extern "C" bool openroom_metal_project(
         } else {
             [encoder setBytes:parameters length:parameterBytes atIndex:1];
         }
-        [encoder setBuffer:result offset:0 atIndex:2];
+        [encoder setBuffer:scratch ?: result offset:0 atIndex:2];
         NSUInteger rows = kernel == 1 ? 16 : 8;
-        [encoder dispatchThreadgroups:MTLSizeMake((width + 15) / 16, (height + rows - 1) / rows, 1)
-                threadsPerThreadgroup:MTLSizeMake(16, rows, 1)];
+        MTLSize groups = MTLSizeMake((width + 15) / 16, (height + rows - 1) / rows, 1);
+        MTLSize threads = MTLSizeMake(16, rows, 1);
+        [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+        if (scratch) {
+            [encoder setComputePipelineState:projection.second];
+            [encoder setBuffer:scratch offset:0 atIndex:0];
+            [encoder setBuffer:result offset:0 atIndex:2];
+            [encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+        }
         [encoder endEncoding];
         [command commit];
         [command waitUntilCompleted];

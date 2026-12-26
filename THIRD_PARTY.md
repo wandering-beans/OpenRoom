@@ -27,7 +27,6 @@ Cargo.lock files pin Rust dependency versions. Dependency notices are listed in
 - OS credential storage: keyring 3.6.3 https://github.com/hwchen/keyring-rs (MIT/Apache-2.0).
 
 - Raster image decoding: image https://github.com/image-rs/image (MIT/Apache-2.0), with PNG/JPEG/TIFF features.
-- Library PSD/PSB previews: ag-psd 0.3 https://github.com/Vasyanator/ag-psd-rs (MIT).
 - AVIF decode: libheif with AV1 decoder libaom; same packaged native dependency boundary as HEIF.
 
 - Development resize: fast_image_resize 6.1.0 https://github.com/Cykooz/fast_image_resize (MIT/Apache-2.0).
@@ -37,7 +36,7 @@ Cargo.lock files pin Rust dependency versions. Dependency notices are listed in
 
 The desktop app uses rawler and OpenRoom’s Rust development pipeline on macOS, Windows and Linux. No Adobe profiles, algorithms, models, icons, or logos are bundled. The UI reference and official documentation describe intended behavior; the processing results differ from Lightroom Classic.
 
-- Catalog recipe and Photoshop composite ZIP compression: flate2 https://github.com/rust-lang/flate2-rs (MIT/Apache-2.0). Development reads precision-preserving RGB/grayscale saved composites separately from ag-psd.
+- Catalog recipe and Photoshop composite ZIP compression: flate2 https://github.com/rust-lang/flate2-rs (MIT/Apache-2.0). Library previews and development share a Rust decoder for saved PSD/PSB composites.
 
 RAW color conversion implements the public DNG matrix, ForwardMatrix and HSV-table model in Rust. User-installed DCP files are read locally. Distributed camera profiles are listed below. The measured default RAW tone table contains only numeric responses to a synthetic neutral ramp.
 

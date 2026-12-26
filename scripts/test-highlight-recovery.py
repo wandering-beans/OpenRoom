@@ -129,6 +129,22 @@ def float_pixels(path):
     return samples
 
 
+def check_clipping_boundary(process, directory):
+    # R and B are clipped. Step G by one 12-bit code per stripe up to white.
+    source = directory / 'clipping.dng'
+    width, height = 192 * 16, 64
+    samples = (3904 + x // 16 if (x + y) % 2 else 4095 for y in range(height) for x in range(width))
+    neutral_dng(source, width=width, height=height, samples=samples)
+    info, pixels = resident.render(process, source, 0, {'exposure': -2})
+    stride = info['width'] * 4
+    start = info['height'] // 2 * stride
+    row = pixels[start:start + stride]
+    assert max(row[:3]) - min(row[:3]) > 30, 'saturated color lost before clipping'
+    assert max(row[-4:-1]) - min(row[-4:-1]) <= 3, 'fully clipped highlight acquired false color'
+    jump = max(abs(a - b) for a, b in zip(row, row[4:]))
+    assert jump <= 4, ('visible color boundary at -2 EV', jump)
+
+
 def main():
     binary = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix='highlight-regression-') as temporary:
@@ -148,6 +164,7 @@ def main():
                 assert max(rgb) - min(rgb) < .02, (bound, x, list(rgb), 'neutral highlight acquired false color')
             assert max(pixels) > 1.1, 'highlight repair must retain floating-point headroom'
         with resident.worker(binary) as process:
+            check_clipping_boundary(process, directory)
             for bound in [384, 1600, 0]:
                 for settings in [{}, {'exposure': -2, 'highlights': -80},
                                  {'exposure': -2, 'sharpen': 40, 'noise_luma': 15}]:

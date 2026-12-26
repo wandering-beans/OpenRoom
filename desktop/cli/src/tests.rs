@@ -68,3 +68,14 @@ fn malformed_or_conflicting_input_is_rejected_before_tool_execution() {
     .unwrap();
     assert!(duplicate.arguments().is_err());
 }
+
+#[tokio::test]
+async fn malformed_json_is_an_input_error_even_when_the_app_is_offline() {
+    for command in [
+        vec!["openroomctl", "search_photos", "--json", "{"],
+        vec!["openroomctl", "call", "search_photos", "--json", "{"],
+    ] {
+        let failure = run(Cli::try_parse_from(command).unwrap()).await.unwrap_err();
+        assert_eq!(failure.exit, 2, "{}", failure.details);
+    }
+}

@@ -52,7 +52,7 @@ pub(crate) fn terms_accepted(data: &Path) -> anyhow::Result<bool> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn accept_terms(app: tauri::AppHandle) -> Reply<()> {
     let data = directory(&app).map_err(|error| error.to_string())?;
     save(&data, "accepted-terms.json", &current_terms()).map_err(|error| error.to_string())
@@ -80,7 +80,7 @@ pub fn get_language(app: tauri::AppHandle, window: tauri::Window) -> Reply<Langu
         .map_err(|error| error.to_string())?;
     Ok(language)
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_language(app: tauri::AppHandle, language: Language) -> Reply<()> {
     save(
         &directory(&app).map_err(|error| error.to_string())?,
@@ -120,7 +120,7 @@ pub fn get_auto_update(app: tauri::AppHandle) -> Reply<bool> {
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_auto_update(app: tauri::AppHandle, enabled: bool) -> Reply<()> {
     save(&directory(&app).map_err(|error| error.to_string())?, "auto-update.json", &enabled)
         .map_err(|error| error.to_string())

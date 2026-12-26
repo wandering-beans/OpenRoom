@@ -2,7 +2,7 @@
   "format": 1,
   "scope": "macOS arm64 desktop Cargo resolution, including build/dev dependencies; production npm packages; exact packaged native libraries. This is a notice inventory, not a complete corresponding-source archive or legal compatibility certification.",
   "inputs": {
-    "Cargo.lock": "08dbb048632b419b80f45d4e71007bcf34f076cf63ba21ed79a4c32c640021ab",
+    "Cargo.lock": "c1b6e2470738165a5c4e6dfee23d49835d4ca5d8a688de9e02108efa33d819f4",
     "desktop/package-lock.json": "cb80868bdbebfa0c0952c1cb367d1bc834c3d61bdef2fd2642a1a853742fad48",
     "native/camera/source.json": "8af41792cbf40a3099af47cfc625413dcac609320332b063f497ee350b1e0c07"
   },
@@ -42,17 +42,6 @@
         "rust/adler32-1.2.0/LICENSE"
       ],
       "revision": "2ff95ca1db58c9db85ddaf59e4755e4ae94ac49d"
-    },
-    {
-      "ecosystem": "cargo",
-      "name": "ag-psd",
-      "version": "0.3.0",
-      "license": "MIT",
-      "repository": "https://github.com/Vasyanator/ag-psd-rs",
-      "notices": [
-        "rust/ag-psd-0.3.0/LICENSE"
-      ],
-      "revision": "ff8754fb5dfb3b91f4e28dd37df98f6404f1dbcc"
     },
     {
       "ecosystem": "cargo",

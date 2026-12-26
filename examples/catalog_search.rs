@@ -75,14 +75,15 @@ fn main() -> Result<()> {
         }
         all
     };
-    c.annotate(
-        &ids.iter().step_by(10).copied().collect::<Vec<_>>(),
-        &Annotation {
-            tags: vec!["参考".into(), "日本素材".into()],
-            rating: 4,
-            memo: "デザイン参考資料 sample memo".into(),
-        },
-    )?;
+    let annotation = Annotation {
+        tags: vec!["参考".into(), "日本素材".into()],
+        rating: 4,
+        memo: "デザイン参考資料 sample memo".into(),
+    };
+    let annotated: Vec<_> = ids.iter().step_by(10).copied().collect();
+    for batch in annotated.chunks(500) {
+        c.annotate(batch, &annotation)?;
+    }
     let start = Instant::now();
     let unchanged = c.scan(&AtomicBool::new(false), |_| {})?;
     let unchanged_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -237,7 +238,7 @@ fn main() -> Result<()> {
     passed &= count["p95_ms"].as_f64().unwrap() <= 200.0;
     results.insert("count".into(), count);
     let mut cursor = None;
-    for _ in 0..(n / 100 - 2) {
+    for _ in 0..(n / 100).saturating_sub(2) {
         cursor = c.page(&Query::default(), 100, cursor.as_ref())?.next;
     }
     results.insert(

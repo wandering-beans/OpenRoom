@@ -163,8 +163,6 @@ pub fn correct_blacklevel(raw: &mut [f32], blacklevel: &[f32], whitelevel: &[f32
 /// modifications on godbolt before committing.
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
 pub fn correct_blacklevel_cfa(raw: &mut [f32], width: usize, _height: usize, blacklevel: &[f32; 4], whitelevel: &[f32; 4]) {
-  //assert_eq!(width % 2, 0, "width is {}", width);
-  //assert_eq!(height % 2, 0, "height is {}", height);
   // max value can be pre-computed for all channels.
   let max = [
     whitelevel[0] - blacklevel[0],
@@ -175,17 +173,23 @@ pub fn correct_blacklevel_cfa(raw: &mut [f32], width: usize, _height: usize, bla
   let clip = |v: f32| {
     if v.is_sign_negative() { 0.0 } else { v }
   };
-  // Process two bayer lines at once.
-  raw.par_chunks_exact_mut(width * 2).for_each(|lines| {
-    // It's bayer data, so we have two lines for sure.
+  // An unpaired last row has the same Bayer phase as the first row.
+  let mut pairs = raw.par_chunks_exact_mut(width * 2);
+  for (x, sample) in pairs.take_remainder().iter_mut().enumerate() {
+    *sample = clip(*sample - blacklevel[x % 2]) / max[x % 2];
+  }
+  pairs.for_each(|lines| {
     let (line0, line1) = lines.split_at_mut(width);
-    //line0.array_chunks_mut::<2>().zip(line1.array_chunks_mut::<2>()).for_each(|(a, b)| {
     line0.chunks_exact_mut(2).zip(line1.chunks_exact_mut(2)).for_each(|(a, b)| {
       a[0] = clip(a[0] - blacklevel[0]) / max[0];
       a[1] = clip(a[1] - blacklevel[1]) / max[1];
       b[0] = clip(b[0] - blacklevel[2]) / max[2];
       b[1] = clip(b[1] - blacklevel[3]) / max[3];
     });
+    if width % 2 != 0 {
+      line0[width - 1] = clip(line0[width - 1] - blacklevel[0]) / max[0];
+      line1[width - 1] = clip(line1[width - 1] - blacklevel[2]) / max[2];
+    }
   });
 }
 

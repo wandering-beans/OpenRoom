@@ -2,7 +2,7 @@
 use super::jobs::Jobs;
 use crate::{AppState, Catalog};
 use openroom_catalog::{AnnotationPatch, Cursor, HistoryEdit, Query};
-use openroom_develop::{ExportOptions, Settings};
+use openroom_develop::Settings;
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use serde::Deserialize;
@@ -111,16 +111,6 @@ struct Target {
 struct ApplyPreset {
     preset_id: i64,
     targets: Vec<Target>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExportInput {
-    naming: Option<String>,
-    ids: Vec<i64>,
-    destination: PathBuf,
-    format: String,
-    #[serde(default)]
-    options: ExportOptions,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -241,10 +231,7 @@ impl Operations {
             }
             "cancel_job" => {
                 let input: JobInput = serde_json::from_value(args)?;
-                let job = self.jobs.cancel(&input.job_id)?;
-                if job.kind == "scan" && job.status == "running" {
-                    self.state.library.batch_cancel.store(true, Ordering::SeqCst);
-                }
+                let job = self.jobs.cancel(&input.job_id, &self.state.library.batch_cancel)?;
                 Ok(serde_json::to_value(job)?)
             }
             "backup_catalog" => {
@@ -521,13 +508,10 @@ impl Operations {
                     !self.state.scanning.swap(true, Ordering::SeqCst),
                     "A folder scan is already running"
                 );
-                let scan_busy = self.state.scanning.clone();
+                let scan_guard = BusyGuard(self.state.scanning.clone());
                 self.state.library.batch_cancel.store(false, Ordering::SeqCst);
-                let result = self
-                    .jobs
-                    .start("scan", self.app.clone(), move |cancel, id| {
-                        let _batch = batch;
-                        let scan_guard = BusyGuard(operations.state.scanning.clone());
+                self.jobs
+                    .start_with_batch("scan", self.app.clone(), Some(batch), move |cancel, id| {
                         // GUI cancellation and server shutdown stop this scan as well.
                         let mut preview_state = (*operations.state).clone();
                         preview_state.cancel = operations.state.library.batch_cancel.clone();
@@ -559,11 +543,7 @@ impl Operations {
                             cancel.store(true, Ordering::SeqCst);
                         }
                         Ok(json!(crate::ImportReport { scan: report, previews }))
-                    });
-                if result.is_err() {
-                    scan_busy.store(false, Ordering::SeqCst);
-                }
-                result?
+                    })?
             }
             "start_denoise" => {
                 #[derive(Deserialize)]
@@ -586,94 +566,36 @@ impl Operations {
                 let input: QueryInput = serde_json::from_value(args)?;
                 self.jobs
                     .start("metadata", self.app.clone(), move |cancel, id| {
-                        let catalog = Catalog::open(&operations.state.db)?;
-                        let mut processed = 0;
-                        let mut after = 0;
+                        let cancelled = || cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled();
+                        let mut index = crate::library::IndexProgress::default();
                         let mut errors = Vec::new();
-                        loop {
-                            if cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled() {
-                                break;
+                        operations.state.with_catalog(|catalog| {
+                            loop {
+                                index.read_batch(catalog, &input.query, &cancelled, |processed, error| {
+                                    if let Some(message) = error { errors.push(message); }
+                                    operations.jobs.progress(
+                                        &id, json!({"processed":processed,"failed":errors.len()}), operations.app.as_ref(),
+                                    );
+                                })?;
+                                if !index.remaining { break; }
                             }
-                            let batch = catalog.metadata_candidates_after(&input.query, 16, after)?;
-                            if batch.is_empty() {
-                                break;
-                            }
-                            for item in batch {
-                                if cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled() {
-                                    break;
-                                }
-                                let result = catalog.photo_metadata(item.id, |source| {
-                                    crate::media::read_metadata(source, &|| {
-                                        cancel.load(Ordering::SeqCst)
-                                            || operations.stop.is_cancelled()
-                                    })
-                                });
-                                if cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled() {
-                                    break;
-                                }
-                                if let Err(error) = result {
-                                    let message = format!("{}: {error:#}", item.id);
-                                    catalog.index_metadata(&item, &Default::default(), Some(&message))?;
-                                    errors.push(message);
-                                }
-                                after = item.id;
-                                processed += 1;
-                                operations.jobs.progress(
-                                    &id,
-                                    json!({"processed":processed,"failed":errors.len()}),
-                                    operations.app.as_ref(),
-                                );
-                            }
-                        }
-                        Ok(json!({"processed":processed,"errors":errors}))
+                            Ok(json!({"processed":index.processed,"errors":errors}))
+                        })
                     })?
             }
             "start_export" => {
-                let input: ExportInput = serde_json::from_value(args)?;
+                let input: crate::batch_export::ExportBatch = serde_json::from_value(args)?;
                 validate_ids(&input.ids, 10000)?;
-                input.options.validate()?;
-                let raw = input.format == "raw";
-                let extension = if raw { "" } else { crate::batch_export::extension(&input.format)? };
-                if let Some(rule) = &input.naming {
-                    ensure!(!raw, "RAW copies retain the original filename");
-                    crate::batch_export::output_stem(rule, std::path::Path::new("photo.jpg"), 1, 1)?;
-                }
-                ensure!(
-                    input.destination.is_absolute() && input.destination.is_dir(),
-                    "destination must be an existing absolute directory"
-                );
-                let state = self.state.clone();
-                let snapshots = tokio::task::spawn_blocking(move || {
-                    state.with_catalog(|catalog| {
-                        Ok(input.ids.into_iter().map(|id| {
-                            let snapshot = catalog.source_path(id).and_then(|source|
-                                Ok((source, if raw { None } else { Some(settings(catalog, id)?.0) })));
-                            (id, snapshot)
-                        }).collect::<Vec<_>>())
-                    })
-                }).await??;
+                input.validate()?;
+                let db = self.state.db.clone();
+                let plan = tokio::task::spawn_blocking(move || openroom_catalog::ExportPlan::open(db)).await??;
                 ensure!(!self.stop.is_cancelled(), "MCP server is stopped");
                 self.jobs.start("export", self.app.clone(), move |cancel, id| {
+                    let cancelled = || cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled();
+                    let total = input.ids.len();
                     let mut files = Vec::new();
                     let mut errors = Vec::new();
-                    let total = snapshots.len();
-                    let cancelled = || cancel.load(Ordering::SeqCst) || operations.stop.is_cancelled();
-                    for (index, (photo_id, snapshot)) in snapshots.into_iter().enumerate() {
-                        if cancelled() { break; }
-                        let result = snapshot.and_then(|(source, settings)| {
-                            let Some(settings) = settings else { return crate::batch_export::copy_raw(&source, &input.destination, &cancelled); };
-                            let destination = if let Some(rule) = &input.naming {
-                                let stem = crate::batch_export::output_stem(rule, &source, photo_id, index + 1)?;
-                                crate::batch_export::available_destination(&input.destination, &stem, extension)
-                            } else {
-                                let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-                                input.destination.join(format!("{stem}-{photo_id}-edited.{extension}"))
-                            };
-                            crate::batch_export::export_to(
-                                &source, &settings, &input.format, &input.options, &destination, &cancelled,
-                            )?;
-                            Ok(destination)
-                        });
+                    input.run(plan, &cancelled, |photo_id, result| {
                         match result {
                             Ok(destination) => files.push(destination),
                             Err(error) => errors.push(json!({"id":photo_id,"error":format!("{error:#}")})),
@@ -681,7 +603,7 @@ impl Operations {
                         operations.jobs.progress(
                             &id, json!({"completed":files.len(),"failed":errors.len(),"total":total}), operations.app.as_ref(),
                         );
-                    }
+                    })?;
                     Ok(json!({"files":files,"errors":errors,"total":total}))
                 })?
             }

@@ -5,14 +5,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, atomic::Ordering},
 };
-use tauri::State;
+use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Default)]
 pub(crate) struct Connections {
     idle: Mutex<Vec<(String, Catalog)>>,
     // The temporary color ranking is private to one SQLite connection.
-    pub(super) color: Mutex<Option<Catalog>>,
+    color: Mutex<Option<(String, Catalog)>>,
 }
 
 impl Connections {
@@ -20,12 +20,12 @@ impl Connections {
     // reads current paths and revisions, even when a different connection saved them.
     fn run<T>(&self, db: &Path, job: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         let Some(identity) = library_previews::file_id(db) else {
-            return job(&mut Catalog::open(db)?);
+            return job(&mut Catalog::open_existing(db)?);
         };
         let cached = self.idle.lock().unwrap().pop();
         let mut catalog = match cached {
             Some((key, catalog)) if key == identity => catalog,
-            _ => Catalog::open(db)?,
+            _ => Catalog::open_existing(db)?,
         };
         let result = job(&mut catalog);
         if result.is_ok() {
@@ -39,6 +39,22 @@ impl Connections {
 }
 
 impl AppState {
+    pub(crate) fn with_search_catalog<T>(
+        &self, query: &crate::Query, read: impl FnOnce(&Catalog) -> Result<T>,
+    ) -> Result<T> {
+        if query.photo_color.is_none() {
+            return self.with_catalog(|catalog| read(catalog));
+        }
+        let Some(identity) = library_previews::file_id(&self.db) else {
+            return read(&Catalog::open_existing(&self.db)?);
+        };
+        let mut reader = self.catalogs.color.lock().unwrap();
+        if let Some((key, catalog)) = reader.as_ref() && *key == identity {
+            return read(catalog);
+        }
+        read(&reader.insert((identity, Catalog::open_existing(&self.db)?)).1)
+    }
+
     pub(crate) fn with_catalog<T>(&self, job: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         self.catalogs.run(&self.db, job)
     }
@@ -57,9 +73,18 @@ pub struct CatalogSelection {
     pub temporary: Option<tempfile::TempDir>,
 }
 
+// A broken link still reserves its name. Only an absent entry is safe to ignore.
+fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn startup_catalog(data: &Path) -> Result<Option<PathBuf>> {
     let preference = data.join("selected-catalog.json");
-    if !preference.exists() {
+    if !entry_exists(&preference)? {
         let default = data.join("catalog.db");
         return Ok(default.is_file().then_some(default));
     }
@@ -74,7 +99,7 @@ pub fn startup_catalog(data: &Path) -> Result<Option<PathBuf>> {
 
 pub fn workspace_catalog(data: &Path, on_error: impl FnOnce(anyhow::Error)) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
     match startup_catalog(data).and_then(|path| {
-        if let Some(db) = &path { Catalog::open(db)?; }
+        if let Some(db) = &path { Catalog::open_existing(db)?; }
         Ok(path)
     }) {
         Ok(Some(path)) => return Ok((path, None)),
@@ -92,14 +117,15 @@ pub fn catalog_needs_creation(selection: State<'_, CatalogSelection>) -> bool {
     selection.temporary.is_some()
 }
 
-fn remember_catalog(data: &Path, path: &Path) -> Result<()> {
-    use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new_in(data)?;
-    file.write_all(&serde_json::to_vec(path)?)?;
-    file.as_file().sync_all()?;
-    file.persist(data.join("selected-catalog.json"))?;
-    Ok(())
+pub(crate) fn workspace_busy(app: &tauri::AppHandle) -> bool {
+    let Some(state) = app.try_state::<AppState>() else { return true };
+    state.scanning.load(Ordering::SeqCst) || state.library.batch.try_lock().is_err()
+        || app.state::<crate::batch_export::ExportState>().is_busy()
+        || app.state::<crate::ai_denoise::DenoiseState>().is_busy()
+        || app.state::<crate::mcp::McpState>().has_running_jobs()
 }
+
+const SWITCH_BUSY: &str = "処理が終わってからカタログを切り替えてください。";
 
 fn prepare_catalog(path: &Path, create: bool) -> Result<PathBuf> {
     if create {
@@ -114,15 +140,9 @@ fn prepare_catalog(path: &Path, create: bool) -> Result<PathBuf> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("openroom")),
             "拡張子は.openroomにしてください。"
         );
-        ensure!(
-            !path.exists(),
-            "保存先はすでに存在します。別の名前を指定してください。"
-        );
-        let directory = tempfile::tempdir()?;
-        Catalog::open(directory.path().join("empty.db"))?.backup(path)?;
+        Catalog::open(":memory:")?.backup(path)?;
     } else {
-        ensure!(path.is_file(), "カタログが見つかりません。");
-        Catalog::open(path)?
+        Catalog::open_existing(path)?
             .check()
             .context("カタログの整合性を確認できません")?;
     }
@@ -133,13 +153,12 @@ fn prepare_catalog(path: &Path, create: bool) -> Result<PathBuf> {
 pub async fn choose_catalog(
     app: tauri::AppHandle,
     window: tauri::Window,
-    state: State<'_, AppState>,
     selection: State<'_, CatalogSelection>,
     create: bool,
     pick_only: Option<bool>,
 ) -> Reply<Option<String>> {
-    if state.scanning.load(Ordering::SeqCst) || state.library.batch.try_lock().is_err() {
-        return Err("読み込みが終わってから切り替えてください。".into());
+    if workspace_busy(&app) {
+        return Err(SWITCH_BUSY.into());
     }
     let data = selection.data.clone();
     work(move || {
@@ -170,6 +189,8 @@ pub async fn choose_catalog(
         if pick_only == Some(true) {
             return Ok(Some(path.to_string_lossy().into_owned()));
         }
+        // A job may have started while the native picker was open.
+        ensure!(!workspace_busy(&app), SWITCH_BUSY);
         let path = select_catalog(&data, &path, create)?;
         Ok(Some(path.to_string_lossy().into_owned()))
     })
@@ -178,17 +199,17 @@ pub async fn choose_catalog(
 
 fn select_catalog(data: &Path, path: &Path, create: bool) -> Result<PathBuf> {
     let path = prepare_catalog(path, create)?;
-    remember_catalog(data, &path)?;
+    crate::preferences::save(data, "selected-catalog.json", &path)?;
     Ok(path)
 }
 
 #[tauri::command]
 pub async fn select_picked_catalog(
-    state: State<'_, AppState>, selection: State<'_, CatalogSelection>, mcp: State<'_, crate::mcp::McpState>,
+    app: tauri::AppHandle, selection: State<'_, CatalogSelection>,
     path: PathBuf, create: bool,
 ) -> Reply<PathBuf> {
-    if state.scanning.load(Ordering::SeqCst) || state.library.batch.try_lock().is_err() || mcp.has_running_jobs() {
-        return Err("処理が終わってからカタログを切り替えてください。".into());
+    if workspace_busy(&app) {
+        return Err(SWITCH_BUSY.into());
     }
     let data = selection.data.clone();
     work(move || select_catalog(&data, &path, create)).await
@@ -253,6 +274,60 @@ fn restart(app: &tauri::AppHandle, guard: &CloseGuard, selection: &CatalogSelect
 mod tests {
     use std::sync::atomic::AtomicBool;
     use super::*;
+
+    #[test]
+    fn reopening_never_initializes_a_missing_or_empty_catalog() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("catalog.db");
+        let pool = Connections::default();
+        assert!(pool.run(&db, |catalog| catalog.roots()).is_err());
+        assert!(!db.exists());
+
+        std::fs::write(&db, [])?;
+        assert!(prepare_catalog(&db, false).is_err());
+        assert!(pool.run(&db, |catalog| catalog.roots()).is_err());
+        let mut reported = false;
+        let (_, setup) = workspace_catalog(dir.path(), |_| reported = true)?;
+        assert!(reported && setup.is_some());
+        assert_eq!(std::fs::metadata(db)?.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn selecting_a_catalog_restores_a_missing_preferences_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let profile = dir.path().join("profile");
+        let path = select_catalog(&profile, &dir.path().join("new.openroom"), true)?;
+        let (reopened, setup) = workspace_catalog(&profile, |err| panic!("{err}"))?;
+        assert_eq!(reopened, path);
+        assert!(setup.is_none());
+        Catalog::open(reopened)?.check()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_selection_does_not_silently_open_the_default() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        Catalog::open(dir.path().join("catalog.db"))?;
+        let selection = dir.path().join("selected-catalog.json");
+        std::os::unix::fs::symlink("missing.json", &selection)?;
+        assert!(startup_catalog(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn new_catalog_does_not_take_over_an_existing_preview_folder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("moved.openroom");
+        let previews = library_previews::directory(&path);
+        std::fs::create_dir(&previews)?;
+        assert!(select_catalog(dir.path(), &path, true).is_err());
+        assert!(!path.exists());
+        assert!(previews.is_dir());
+        assert_eq!(startup_catalog(dir.path())?, None);
+        Ok(())
+    }
+
     #[test]
     fn idle_connections_are_bounded_and_see_external_writes() -> Result<()> {
         fn nested(pool: &Connections, db: &Path, depth: usize) -> Result<()> {
@@ -311,8 +386,7 @@ mod tests {
         let folder = dir.path().join("撮影記録").join("２０２６年 春");
         std::fs::create_dir_all(&folder).unwrap();
         let target = folder.join("作品集.openroom");
-        let canonical = prepare_catalog(&target, true).unwrap();
-        remember_catalog(dir.path(), &canonical).unwrap();
+        let canonical = select_catalog(dir.path(), &target, true).unwrap();
         assert_eq!(
             startup_catalog(dir.path()).unwrap(),
             Some(canonical.clone())

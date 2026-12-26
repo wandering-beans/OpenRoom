@@ -1,7 +1,7 @@
 use super::Session;
 use crate::{self as engine, Settings};
 use image::{Rgba, Rgba32FImage};
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 #[test]
 fn native_raster_retains_display_tone_and_applies_adjustments_once() {
@@ -20,7 +20,31 @@ fn native_raster_retains_display_tone_and_applies_adjustments_once() {
         noise_luma: 15.,
         ..Default::default()
     };
-    let detailed = super::session::raster(&native.pixels, &detail, 1.).unwrap();
+    for ca_red in [0., 30.] {
+        let settings = Settings {
+            ca_red,
+            defringe: true,
+            noise_color: 20.,
+            ..detail.clone()
+        };
+        let borrowed = engine::process(false, Cow::Borrowed(&native), &settings, None).unwrap();
+        let input = native.clone();
+        let buffer = input.pixels.as_raw().as_ptr();
+        let owned = engine::process(false, Cow::Owned(input), &settings, None).unwrap();
+        if ca_red == 0. {
+            assert_eq!(owned.as_raw().as_ptr(), buffer);
+        }
+        assert_eq!(owned, borrowed);
+        assert!(owned.pixels().zip(native.pixels.pixels()).all(|(a, b)| a[3] == b[3]));
+        assert_eq!(native.pixels, reference.pixels);
+
+        let output = directory.path().join(format!("owned-{ca_red}.png"));
+        engine::export_source_with_options(&source, &settings, &output, "png", &Default::default())
+            .unwrap();
+        let expected = image::DynamicImage::ImageRgba32F(borrowed).into_rgba16();
+        assert_eq!(image::open(output).unwrap().into_rgba16(), expected);
+    }
+    let detailed = super::session::raster(Cow::Borrowed(&native.pixels), &detail, 1.).unwrap();
     assert!(
         detailed
             .pixels()
@@ -130,7 +154,7 @@ fn lens_corrections_reduce_channel_misalignment_and_fringe_chroma() {
         ca_blue: -80.,
         ..Default::default()
     };
-    let corrected = super::session::raster(&shifted, &settings, 1.).unwrap();
+    let corrected = super::session::raster(Cow::Borrowed(&shifted), &settings, 1.).unwrap();
     assert!(chroma(&corrected) < chroma(&shifted) * 0.3);
     let fringe = Rgba32FImage::from_fn(96, 64, |x, y| {
         let grey = if x < 48 { 0.1 } else { 0.8 };
@@ -141,7 +165,7 @@ fn lens_corrections_reduce_channel_misalignment_and_fringe_chroma() {
         })
     });
     let corrected = super::session::raster(
-        &fringe,
+        Cow::Borrowed(&fringe),
         &Settings {
             defringe: true,
             ..Default::default()
@@ -151,7 +175,7 @@ fn lens_corrections_reduce_channel_misalignment_and_fringe_chroma() {
     .unwrap();
     assert!(chroma(&corrected) < chroma(&fringe) * 0.8);
     assert_eq!(
-        super::session::raster(&fringe, &Settings::default(), 1.).unwrap(),
+        super::session::raster(Cow::Borrowed(&fringe), &Settings::default(), 1.).unwrap(),
         fringe
     );
 }
@@ -201,6 +225,158 @@ fn z8_high_efficiency_and_lossless_keep_the_raw_develop_path() {
 
 fn fixture() -> Session {
     Session::open(&PathBuf::from(std::env::var_os("AE_RAW_PHOTO").unwrap())).unwrap()
+}
+
+#[test]
+fn draft_clarity_reads_the_step_outside_the_tile() {
+    let source = std::env::current_exe().unwrap();
+    let settings = Settings {
+        clarity: 100.,
+        ..Default::default()
+    };
+    let full = Rgba32FImage::from_fn(512, 100, |x, _| {
+        let value = if x < 64 { 1. } else { 0.1 };
+        Rgba([value, value, value, 1.])
+    });
+    let rect = [64, 17, 384, 72];
+    let padded =
+        super::padded_region(rect, [0, 0, 512, 100], crate::detail_halo(&settings, 1.), 1).unwrap();
+    let info: crate::BaseInfo = serde_json::from_value(serde_json::json!({
+        "width":padded[2], "height":padded[3], "source_width":512, "source_height":100,
+        "source_kind":"raw-linear-srgb", "color_note":""
+    }))
+    .unwrap();
+    let mut stage = Some(super::RawPreviewStage {
+        key: (
+            (source.clone(), super::FileVersion::read(&source).unwrap()),
+            384,
+            None,
+        ),
+        base: crate::WorkingImage {
+            pixels: crate::crop_pixels(&full, padded),
+            info: info.clone(),
+        },
+        info,
+        generation: 0,
+        adjustments: super::projection_key(&settings, true),
+        scratch: Default::default(),
+        output_region: Some((rect, (&settings).into(), padded)),
+        projected_repairs: vec![],
+        region: Some(padded),
+        step: 1,
+    });
+    let (draft, _) = super::RawPreviewStage::render_view(
+        &mut stage,
+        &source,
+        384,
+        &settings,
+        None,
+        Some(rect),
+        true,
+    )
+    .unwrap();
+    let visible = stage.unwrap().scratch.local.unwrap().pixels.unwrap();
+    assert!((visible[(16, 35)][0] - 0.075).abs() < 0.002);
+    let expected = crate::detail(full, &settings, 1., &|| false).unwrap();
+    assert!(visible == crate::crop_pixels(&expected, rect));
+    assert_eq!(draft.info.histogram, crate::histogram(&draft.image));
+}
+
+#[test]
+#[ignore = "requires AE_PREVIEW_PHOTO pointing to a supported RAW"]
+fn draft_detail_keeps_the_visible_sample_grid_and_histogram() {
+    let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
+    let mut stage = None;
+    let settings = Settings {
+        lens_profile: false,
+        clarity: 100.,
+        ..Default::default()
+    };
+    let rect = Some([437, 275, 384, 197]);
+    let (draft, info) =
+        super::RawPreviewStage::render_view(&mut stage, &source, 384, &settings, None, rect, true)
+            .unwrap();
+    let (native, _) =
+        super::RawPreviewStage::render_view(&mut None, &source, 0, &settings, None, rect, false)
+            .unwrap();
+    assert_eq!((info.width, info.height), (384, 197));
+    assert_eq!(draft.image.dimensions(), native.image.dimensions());
+    let difference = draft
+        .image
+        .iter()
+        .zip(native.image.iter())
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    // The full camera canvas may use GPU color conversion while a draft uses CPU.
+    assert!(difference <= 1, "clarity differs from 1:1 by {difference}");
+    assert_eq!(draft.info.histogram, crate::histogram(&draft.image));
+    for (w, h, step) in [(384, 198, 1), (768, 426, 2)] {
+        let rect = Some([437, 275, w, h]);
+        let (first, _) = super::RawPreviewStage::render_view(
+            &mut stage, &source, 384, &settings, None, rect, true,
+        )
+        .unwrap();
+        assert_eq!(first.image.dimensions(), (384, h / step));
+        let next = Some([437 + 32 * step, 275 + 16 * step, w, h]);
+        let (second, _) = super::RawPreviewStage::render_view(
+            &mut stage, &source, 384, &settings, None, next, true,
+        )
+        .unwrap();
+        let crop = |img, x, y| image::imageops::crop_imm(img, x, y, 352, h / step - 16).to_image();
+        assert!(
+            crop(&first.image, 32, 16) == crop(&second.image, 0, 0),
+            "step {step}"
+        );
+    }
+    let mut edit: Settings = serde_json::from_value(serde_json::json!({
+        "crop":[0.1,0.2,0.7,0.6],"quarter_turns":1,"flip_v":true,"lens_profile":false,
+        "vignette":-55,"masks":[{"name":"Local","enabled":true,"invert":false,"amount":0.8,
+            "adjustments":{"contrast":50},"shapes":[{"kind":"linear","operation":"add",
+            "start":[0.1,0.2],"end":[0.23,0.3],"radius":0.1,"feather":0.5,"opacity":1.0,
+            "points":[],"color":[0.5,0.5,0.5],"range":[0.1,0.8]}]}]
+    }))
+    .unwrap();
+    let [cx, cy, ..] = edit.native_crop(info.source_width, info.source_height);
+    let rect @ [x, y, w, h] = [cx + 11, cy + 17, 767, 425];
+    for sharpen in [0., 25.] {
+        edit.sharpen = sharpen;
+        let render = |stage: &mut _, s: &Settings| {
+            super::RawPreviewStage::render_view(stage, &source, 384, s, None, Some(rect), true)
+                .unwrap()
+                .0
+        };
+        let plain = render(&mut stage, &edit);
+        let center = stage.as_ref().unwrap().base.pixels.clone();
+        let mut local = edit.clone();
+        local.masks[0].adjustments.insert("clarity".into(), 100.);
+        let changed = render(&mut stage, &local);
+        let padded = stage.as_ref().unwrap();
+        let [left, top, ..] = padded.region.unwrap();
+        assert!(left < x && top < y && left >= cx && top >= cy);
+        let step = if sharpen == 0. {
+            2
+        } else {
+            info.source_width
+                .max(info.source_height)
+                .div_ceil(1600)
+                .max(2)
+        };
+        let trim = [
+            (x - left) / step,
+            (y - top) / step,
+            w.div_ceil(step),
+            h.div_ceil(step),
+        ];
+        assert!(
+            crate::crop_pixels(&padded.base.pixels, trim) == center,
+            "sample grid moved, sharpen={sharpen}"
+        );
+        assert_eq!(changed.image.dimensions(), (trim[2], trim[3]));
+        let fresh = render(&mut None, &local);
+        assert!(changed.image == fresh.image && changed.image != plain.image);
+        assert_eq!(changed.info.histogram, crate::histogram(&changed.image));
+    }
 }
 
 fn frame(

@@ -6,14 +6,14 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 anyhow = "1"
+openroom-photo-files = { path = "../photo-files" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 rawler = { path = "../../native/rawler", version = "=0.8.0" }
 libheif-rs = { version = "2.7", default-features = false, features = ["v1_17"] }
 serde = { version = "1", features = ["derive"] }
 rayon = "1"
-ag-psd = "0.3"
 flate2 = "1"
-moxcms = "0.8"
+moxcms = { version = "0.8", features = ["extended_range"] }
 
 [dev-dependencies]
 tempfile = "3"

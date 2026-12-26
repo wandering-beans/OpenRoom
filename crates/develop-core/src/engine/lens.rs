@@ -469,7 +469,7 @@ impl Map {
             scale = [scale[0].min(lo + shift), scale[1].max(hi + shift)];
         }
 
-        // Preserve alpha from the original tile and one extra tap for GPU rounding.
+        // Include the original tile and one extra tap for GPU rounding.
         let window = |d, center: f32, start: u32, length: u32, limit: u32| {
             let [lo, hi] = product(d, scale).map(|v| (center + v) as u32);
             let left = start.min(lo).saturating_sub(1);
@@ -579,10 +579,12 @@ impl Map {
                             a + fx * (src[row * width + right][c] - a)
                         };
                         let top = at(v);
-                        pixel[c] = (top + fy * (at(bottom) - top)) * gain;
+                        pixel[c] = top + fy * (at(bottom) - top);
                     }
-                    pixel[3] =
-                        src[(y + j as u32 - oy) as usize * width + (x + i as u32 - ox) as usize][3];
+                    // RAW is opaque, so this carries gain to the camera pass. Raster
+                    // corrections have unit gain and retain the original alpha.
+                    let index = (y + j as u32 - oy) as usize * width + (x + i as u32 - ox) as usize;
+                    pixel[3] = src[index][3] * gain;
                 }
             });
     }
@@ -749,6 +751,7 @@ fn metal_optics_match_cpu_and_full_frame_at_the_edges() {
     let mut cpu = Rgba32FImage::new(w, h);
     let mut gpu = cpu.clone();
     map.apply_cpu(&frame, all, all, &mut cpu);
+    assert_eq!(cpu.get_pixel(1, 0)[3], frame.get_pixel(1, 0)[3] * map.coords(1, 0).1);
     assert!(map.apply_metal(&frame, all, all, &mut gpu));
     let max = cpu
         .as_raw()

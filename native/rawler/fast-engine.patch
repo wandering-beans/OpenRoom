@@ -990,15 +990,59 @@ index 96d7e44..4ab3799 100644
          }
          if intermediate.dim().w == rawimage.active_area.map(|area| area.d).unwrap_or(rawimage.dim()).w / 2 {
            // Superpixel debayer used
+diff --git a/src/imgop/raw.rs b/src/imgop/raw.rs
+index bc49b0c..2a175d4 100644
+--- a/src/imgop/raw.rs
++++ b/src/imgop/raw.rs
+@@ -163,8 +163,6 @@ pub fn correct_blacklevel(raw: &mut [f32], blacklevel: &[f32], whitelevel: &[f32
+ /// modifications on godbolt before committing.
+ #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
+ pub fn correct_blacklevel_cfa(raw: &mut [f32], width: usize, _height: usize, blacklevel: &[f32; 4], whitelevel: &[f32; 4]) {
+-  //assert_eq!(width % 2, 0, "width is {}", width);
+-  //assert_eq!(height % 2, 0, "height is {}", height);
+   // max value can be pre-computed for all channels.
+   let max = [
+     whitelevel[0] - blacklevel[0],
+@@ -175,17 +173,23 @@ pub fn correct_blacklevel_cfa(raw: &mut [f32], width: usize, _height: usize, bla
+   let clip = |v: f32| {
+     if v.is_sign_negative() { 0.0 } else { v }
+   };
+-  // Process two bayer lines at once.
+-  raw.par_chunks_exact_mut(width * 2).for_each(|lines| {
+-    // It's bayer data, so we have two lines for sure.
++  // An unpaired last row has the same Bayer phase as the first row.
++  let mut pairs = raw.par_chunks_exact_mut(width * 2);
++  for (x, sample) in pairs.take_remainder().iter_mut().enumerate() {
++    *sample = clip(*sample - blacklevel[x % 2]) / max[x % 2];
++  }
++  pairs.for_each(|lines| {
+     let (line0, line1) = lines.split_at_mut(width);
+-    //line0.array_chunks_mut::<2>().zip(line1.array_chunks_mut::<2>()).for_each(|(a, b)| {
+     line0.chunks_exact_mut(2).zip(line1.chunks_exact_mut(2)).for_each(|(a, b)| {
+       a[0] = clip(a[0] - blacklevel[0]) / max[0];
+       a[1] = clip(a[1] - blacklevel[1]) / max[1];
+       b[0] = clip(b[0] - blacklevel[2]) / max[2];
+       b[1] = clip(b[1] - blacklevel[3]) / max[3];
+     });
++    if width % 2 != 0 {
++      line0[width - 1] = clip(line0[width - 1] - blacklevel[0]) / max[0];
++      line1[width - 1] = clip(line1[width - 1] - blacklevel[2]) / max[2];
++    }
+   });
+ }
+ 
 diff --git a/src/rawimage.rs b/src/rawimage.rs
-index 510f2e7..378d3ef 100644
+index 510f2e7..afcdc7e 100644
 --- a/src/rawimage.rs
 +++ b/src/rawimage.rs
-@@ -517,22 +517,39 @@ impl RawImage {
+@@ -517,22 +517,63 @@ impl RawImage {
    /// with floating point values in range 0.0 .. 1.0.
    /// Internal blacklevel and whitelevel is reset to 0.0 and 1.0 to match image data.
    pub fn apply_scaling(&mut self) -> crate::Result<()> {
 -    let mut pixels = self.data.as_f32();
++    if self.width == 0 || self.height == 0 || self.cpp == 0 || self.whitelevel.0.is_empty() || self.blacklevel.levels.is_empty() {
++      return Err("Missing RAW samples or calibration levels".into());
++    }
 +    if let RawImageData::Integer(data) = &self.data {
 +      self.data = RawImageData::Float(convert_to_f32_unscaled(data));
 +    }
@@ -1006,15 +1050,39 @@ index 510f2e7..378d3ef 100644
      match &self.photometric {
 -      RawPhotometricInterpretation::BlackIsZero => todo!(),
        RawPhotometricInterpretation::Cfa(_) => {
-         correct_blacklevel_cfa(
+-        correct_blacklevel_cfa(
 -          pixels.to_mut(),
-+          pixels,
-           self.width,
-           self.height,
-           &self.blacklevel.as_bayer_array(),
-           &self.whitelevel.as_bayer_array(),
-         );
+-          self.width,
+-          self.height,
+-          &self.blacklevel.as_bayer_array(),
+-          &self.whitelevel.as_bayer_array(),
+-        );
 -        self.data = RawImageData::Float(pixels.into_owned());
++        let (w, h) = (self.blacklevel.width, self.blacklevel.height);
++        let white = self.whitelevel.as_bayer_array();
++        if self.cpp == 1 && !matches!((w, h), (1, 1) | (2, 2)) {
++          // The black table can repeat independently of the sensor pattern.
++          let black = self.blacklevel.as_vec();
++          if w == 0 || h == 0 || w.checked_mul(h) != Some(black.len()) {
++            return Err("Invalid CFA black level dimensions".into());
++          }
++          if black.iter().any(|&b| !b.is_finite() || white.iter().any(|&v| v <= b)) {
++            return Err("Invalid CFA black or white level".into());
++          }
++          for (y, row) in pixels.chunks_exact_mut(self.width).enumerate() {
++            let origin = (y % h) * w;
++            for (x, sample) in row.iter_mut().enumerate() {
++              let b = black[origin + x % w];
++              *sample = (*sample - b).max(0.0) / (white[(y % 2) * 2 + x % 2] - b);
++            }
++          }
++        } else {
++          let black = self.blacklevel.as_bayer_array();
++          if black.iter().zip(white).any(|(&b, v)| !b.is_finite() || v <= b) {
++            return Err("Invalid CFA black or white level".into());
++          }
++          correct_blacklevel_cfa(pixels, self.width, self.height, &black, &white);
++        }
        }
 -      RawPhotometricInterpretation::LinearRaw => {
 -        correct_blacklevel(pixels.to_mut(), &self.blacklevel.as_vec(), &self.whitelevel.as_vec());
@@ -1023,9 +1091,12 @@ index 510f2e7..378d3ef 100644
 +        let black = self.blacklevel.as_vec();
 +        let white = self.whitelevel.as_vec();
 +        let (w, h) = (self.blacklevel.width, self.blacklevel.height);
++        if black.iter().zip(white.iter().cycle()).any(|(&b, &v)| !b.is_finite() || v <= b) {
++          return Err("Invalid linear RAW black or white level".into());
++        }
 +        if w == 1 && h == 1 {
 +          correct_blacklevel(pixels, &black, &white);
-+        } else if self.cpp == white.len() && self.cpp * w * h == black.len() && w > 0 && h > 0 {
++        } else if self.cpp == white.len() && w.checked_mul(h).and_then(|n| n.checked_mul(self.cpp)) == Some(black.len()) {
 +          // DNG BlackLevelRepeatDim repeats in two dimensions, independently of the channels.
 +          let row = w * self.cpp;
 +          for (y, samples) in pixels.chunks_exact_mut(self.width * self.cpp).enumerate() {
@@ -1041,6 +1112,42 @@ index 510f2e7..378d3ef 100644
        }
      }
      self.blacklevel.levels.iter_mut().for_each(|x| *x = Rational::new(0, 1));
+@@ -735,6 +776,35 @@ impl RawImage {
+ mod tests {
+   use super::*;
+ 
++  #[test]
++  fn bayer_scaling_repeats_black_levels_through_odd_edges() {
++    for (w, h) in [(4, 4), (4, 1), (2, 2), (1, 1)] {
++      let black: Vec<u16> = (0..w * h).map(|i| 2 * i as u16).collect();
++      // Halfway between each site's black level and a white level of 64.
++      let samples = (0..5)
++        .flat_map(|y| (0..5).map(move |x| 32 + ((y % h) * w + x % w) as u16))
++        .collect();
++      let mut image = RawImage::new_with_data(
++        Camera::default(),
++        RawImageData::Integer(samples),
++        5,
++        5,
++        1,
++        [1.0; 4],
++        RawPhotometricInterpretation::Cfa(CFAConfig::new(&CFA::new("RGGB"), &PlaneColor::default())),
++        Some(BlackLevel::new(&black, w, h, 1)),
++        Some(WhiteLevel::new([64])),
++        false,
++      );
++      image.apply_scaling().unwrap();
++      assert_eq!(image.data.as_f32().as_slice(), &[0.5; 25], "{w}x{h} black levels");
++      image.whitelevel.0[0] = 0;
++      assert!(image.apply_scaling().is_err());
++      image.whitelevel.0.clear();
++      assert!(image.apply_scaling().is_err());
++    }
++  }
++
+   #[test]
+   fn blacklevel_shift() -> std::result::Result<(), Box<dyn std::error::Error>> {
+     let black = BlackLevel::new(&[1_u16, 2, 3, 4], 2, 2, 1).shift(1, 1);
 diff --git a/src/rawsource.rs b/src/rawsource.rs
 index 83ef0d8..f6a6cd3 100644
 --- a/src/rawsource.rs

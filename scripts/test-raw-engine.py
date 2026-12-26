@@ -2,6 +2,7 @@
 """Exercise sensor, profile, lens and tile contracts through the shipped workers."""
 import argparse
 from importlib import import_module
+import json
 import math
 import os
 from pathlib import Path
@@ -55,6 +56,23 @@ def check_packaged_profile(binary, directory):
     info = worker.run(binary, '--develop-base', source, directory / 'm50.tif', 128)
     assert info['color_note'] == 'Canon EOS M50 / CANON EOS M50', info['color_note']
     print('Bundled Canon EOS M50 DCP is active.')
+
+
+def check_replaced_source(binary, directory):
+    source, replacement = directory / 'original.dng', directory / 'replacement.dng'
+    fixtures.neutral_dng(source)
+    fixtures.neutral_dng(replacement, samples=[1250] * (256 * 128))
+    original = source.stat()
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert replacement.stat().st_size == original.st_size
+    with resident.worker(binary) as running, resident.worker(binary) as reference:
+        before = render(running, source, 384, {})
+        os.replace(replacement, source)
+        expected = render(reference, source, 384, {})
+        assert before[1] != expected[1]
+        assert render(running, source, 384, {}) == expected, 'Reused a replaced RAW stage'
+        assert render(running, source, 1600, {}) == render(reference, source, 1600, {}), 'Reused a replaced sensor'
+    print('Same-size RAW replacement with preserved modification time detected.')
 
 
 def check_profile(binary, directory):
@@ -152,10 +170,37 @@ def check_lenses(binary, directory):
         info, original = resident.request_frame(process, source, 0, {})
         assert not info['base'].get('lens_profiles')
         saved = prefix + 'II USM + EF 2x extender III'
+        for bound in (384, 1600, 0):
+            disabled = {'lens_profile': False}
+            for model in (None, saved, None):
+                info, pixels = resident.request_frame(process, source, bound, {**disabled, 'lens_model': model})
+                assert list(dict(info['base'].get('lens_profiles', []))) == ([saved] if model else [])
+                assert pixels == original
         info, manual = resident.request_frame(process, source, 0, {'lens_model': saved})
         assert saved in dict(info['base']['lens_profiles']) and manual != original
         assert render(process, source, 0, {'lens_model': 'Canon Canon EF 50mm f/1.8'})[1] == original
         assert render(process, source, 0, {})[1] == original
+
+        # A one-shot library preview uses the same sensor controls as the editor, in one pass.
+        source = directory / 'adjusted.dng'
+        fixtures.neutral_dng(source, 'Canon', 'Canon EOS M50', 'EF70-200mm f/2.8L IS USM',
+                             width=712, height=396)
+        edits = {'lens_model': prefix + 'II USM', 'exposure': .5, 'raw_temperature': 5400,
+                 'raw_tint': 13, 'contrast': 4}
+        recipe = directory / 'adjusted.json'
+        recipe.write_text(json.dumps(edits))
+        for bound in (384, 1600):
+            expected, rgba = render(process, source, bound, edits, camera_saturation=1.12)
+            output = directory / f'adjusted-{bound}.rgb'
+            with tempfile.TemporaryDirectory(dir=directory) as timings:
+                result = subprocess.run([binary, '--develop-library-preview', source, output, recipe, str(bound), '1.12'],
+                                        env={**os.environ, 'AE_PREVIEW_TIMINGS': timings},
+                                        capture_output=True, check=True, timeout=60)
+                assert next(Path(timings).glob('*.csv')).read_text().count('sensor-project,') == 1
+            info = json.loads(result.stdout)
+            assert all(info[key] == value for key, value in expected.items())
+            rgb = output.read_bytes()
+            assert all(rgb[i::3] == rgba[i::4] for i in range(3))
 
         # Lensfun can split distortion, TCA and vignetting across sensor sizes.
         for maker, camera, lens in [('SONY', 'ILCE-6000', 'FE 50mm f/2.8 Macro'),
@@ -318,14 +363,14 @@ def check_dng_defaults(binary, directory):
         struct.pack_into('<I', data, 4, root)
         path.write_bytes(data)
 
-    def check(name, pixels, omitted, shorts, size):
+    def check(name, pixels, omitted, shorts, size, expected=.25):
         write_dng(source, pixels, omitted, shorts)
         output = directory / f'{name}.tif'
         info = worker.run(binary, '--develop-base', source, output, 0)
         assert (info['width'], info['height']) == size, info
         samples = worker.float_cache_samples(output)
         assert len(samples) == size[0] * size[1] * 4 and all(map(math.isfinite, samples)), name
-        error = max(abs(v - .25) for i, v in enumerate(samples) if i % 4 != 3)
+        error = max(abs(v - expected) for i, v in enumerate(samples) if i % 4 != 3)
         assert error < .001, (name, error)
 
     # Float RGB omits WhiteLevel. Only the requested crop is exposed.
@@ -347,6 +392,20 @@ def check_dng_defaults(binary, directory):
             assert reply['bytes'] == 0 and 'RAW camera/encoding is not supported' in reply['error'], reply
         else:
             raise AssertionError('Accepted two-channel LinearRaw')
+        # Reject a zero or negative sensor range before it becomes a solid white
+        # or black frame. A valid photo must still render in the same worker.
+        for channels, kind in [(1, 1), (3, 34892)]:
+            bad = directory / f'invalid-levels-{kind}.dng'
+            write_dng(bad, bytes(width * height * channels * 2), (33421, 33422),
+                      {258: [16] * channels, 262: [kind], 277: [channels],
+                       50713: [2, 2], 50714: [128, 0, 0, 0] * channels, 50717: [128] * channels})
+            try:
+                render(process, bad, 0, {})
+            except AssertionError as error:
+                reply, = error.args
+                assert reply['bytes'] == 0 and 'black or white level' in reply['error'], reply
+            else:
+                raise AssertionError(f'Accepted invalid black level for {kind}')
         info, _ = render(process, source, 0, {})
         assert (info['width'], info['height']) == (216, 108), info
         check_dng_encodings(process, directory)
@@ -372,6 +431,30 @@ def check_dng_defaults(binary, directory):
     check('xtrans', mosaic, (259, 277), {50829: [1, 1, 127, 255], 50713: [2, 3], 50714: levels}, (240, 112))
     check('mosaic-crop', mosaic, (), {50829: [1, 1, 127, 255], 50713: [2, 3], 50714: levels,
                                        50719: [42, 15], 50720: [160, 96]}, (160, 96))
+    # Black levels can repeat independently of Bayer sites. The last sample
+    # on each axis is active even though the stored sensor dimensions are odd.
+    levels = [96 * (i + 1) for i in range(16)]
+    dark = b''.join(struct.pack('<H', levels[((y - 1) % 4) * 4 + (x - 1) % 4])
+                    for y in range(49) for x in range(65))
+    for model, cfa in CFAS:
+        fixtures.neutral_dng(source, model=model, cfa=cfa)
+        tags = worker.tiff_tags(source)
+        header = source.read_bytes()[:tags[273][2]]
+        check(f'odd-{model}', dark, (), {256: [65], 257: [49], 278: [49], 50829: [1, 1, 49, 65],
+                                         50719: [0, 0], 50720: [64, 48],
+                                         50713: [4, 4], 50714: levels}, (64, 48), expected=0.)
+    # A crop touching all four active edges must never interpolate masked sites.
+    for (model, cfa), margin in zip(CFAS, (8, 7)):
+        fixtures.neutral_dng(source, model=f'{model} masked', cfa=cfa, width=width, height=height)
+        tags = worker.tiff_tags(source)
+        header = source.read_bytes()[:tags[273][2]]
+        period = math.isqrt(len(cfa))
+        w, h = width - 2 * margin, height - 2 * margin
+        masked = b''.join(struct.pack('<H', round(4095 * .25 * (.5, 1., .65)[cfa[(y % period)*period + x % period]]))
+                          if 0 <= x < w and 0 <= y < h else bytes(2)
+                          for y in range(-margin, h + margin) for x in range(-margin, w + margin))
+        check(f'masked-{period}', masked, (), {50829: [margin, margin, h + margin, w + margin],
+                                               50719: [0, 0], 50720: [w, h]}, (w, h))
     print('DNG float white level, RGB crop, monochrome, X-Trans and black-level offsets, and TIFF defaults match.')
 
 
@@ -418,9 +501,63 @@ def check_texture(binary, directory):
                 color += (pixels[k+2] - pixels[k]) * (1 if (origin + x + 2 * height) % 32 < 16 else -1)
                 count += 1
         errors = (lines / count, zones / count, contrast / count, color / count)
-        assert lines < 4 * count and zones < 6 * count, (model, errors)
+        assert lines < 4 * count and zones < 4 * count, (model, errors)
         assert contrast > 55 * count and color > 75 * count, (model, errors)
         print(f'{model} mean RGB spread on oblique lines and zone plate: {errors[0]:.2f}, {errors[1]:.2f}.')
+
+        # Exact 2x, fractional 2.4x and 3x projections, including the cached overview.
+        def texture(x, y):
+            c = cfa[(y % period) * period + x % period]
+            if y < 96 + origin:
+                v = .35 + .25 * math.sin((x - .45 * y) * math.pi / 2)
+                if x >= 384 + origin:
+                    v += (.04, 0., -.04)[c]
+            else:
+                v = .1 if x < 384 + origin else .6
+            return round(4095 * (.5, 1., .65)[c] * v)
+
+        sw, sh = 768 + 2 * origin, 192 + 2 * origin
+        chart = [texture(x, y) for y in range(sh) for x in range(sw)]
+
+        def project(bound, name, wb):
+            path = directory / f'{model}-{name}.dng'
+            fixtures.neutral_dng(path, model=f'{model} chart', cfa=cfa, width=sw, height=sh,
+                                 samples=chart, neutral=wb)
+            output = path.with_suffix(f'.{bound}.tif')
+            info = worker.run(binary, '--develop-base', path, output, bound)
+            frame = worker.float_cache_samples(output)
+            assert all(a == 1 for a in frame[3::4]), (model, bound)
+            return info, frame
+
+        for bound in (384, 320, 256):
+            info, frame = project(bound, 'chart', (.5, 1., .65))
+            assert (info['width'], info['height']) == (bound, bound // 4)
+            spread = detail = tint = count = 0
+            step = 0
+            for y in range(5, bound // 8 - 5):
+                for x in range(5, bound // 2 - 5):
+                    i = 4 * (y * bound + x)
+                    rgb = frame[i:i+3]
+                    spread += max(rgb) - min(rgb)
+                    detail += abs(rgb[1] - .35)
+                    tint += frame[i+bound*2] - frame[i+bound*2+2]
+                    count += 1
+                for x in range(bound // 2 - 4, bound // 2 + 4):
+                    i = 4 * ((y + bound // 8) * bound + x)
+                    rgb = frame[i:i+3]
+                    step = max(step, max(rgb) - min(rgb))
+            stats = spread / count, detail / count, tint / count, step
+            assert stats[0] < .01 and stats[1] > .015 and abs(stats[2] - .08) < .005 and step < .005, (model, bound, stats)
+            print(f'{model} {bound}px linear RGB spread {stats[0]:.5f}, step {step:.5f}, tint {stats[2]:.5f}.')
+
+        # Missing as-shot WB must behave like the same estimate recorded in the file.
+        for bound in (384, 0):
+            info, estimated = project(bound, 'auto', None)
+            wb = info['raw']['neutral']
+            assert .4 < wb[0] < .6 and .5 < wb[2] < .75, wb
+            _, recorded = project(bound, 'recorded', wb)
+            error = max(abs(a - b) for a, b in zip(estimated, recorded))
+            assert error < .00005, (model, bound, wb, error)
 
 
 def check_regions(binary, directory):
@@ -460,6 +597,7 @@ def main():
         if args.packaged:
             check_packaged_profile(binary, directory)
         os.environ['OPENROOM_CAMERA_PROFILES'] = str(directory)
+        check_replaced_source(binary, directory)
         check_profile(binary, directory)
         check_lenses(binary, directory)
         check_decode_errors(binary, directory)

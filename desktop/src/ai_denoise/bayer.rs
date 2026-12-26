@@ -37,6 +37,10 @@ struct Mosaic {
     bayer: bool,
 }
 
+// Match the one-pass Markesteijn tiles so every strip processes complete tile rows.
+const XTRANS_BORDER: usize = 12;
+const DEMOSAIC_ROWS: usize = 12 * (64 - 2 * XTRANS_BORDER);
+
 // Some files declare a much larger odd/even black-level difference than
 // the sensor's shielded columns show. Check each half of the strip separately
 // and use only its middle columns, away from readout and image boundaries.
@@ -151,7 +155,7 @@ impl Mosaic {
         colors: &PlaneColor,
         pixels: &mut [u16],
         strength: u8,
-        reference: Option<&mut Vec<u16>>,
+        mut reference: Option<&mut Vec<u16>>,
     ) {
         let width = self.width.max(7);
         let height = self.height.max(7);
@@ -168,15 +172,7 @@ impl Mosaic {
                 .collect()
         };
         let input = PixF32::new_with(input, width, height);
-        let roi = Rect::new(Point::zero(), input.dim());
-        let baseline = if self.bayer {
-            PPGDemosaic::new().demosaic(&input, cfa, colors, roi)
-        } else {
-            XTransMarkesteijnDemosaic::new_pass_1().demosaic(&input, cfa, colors, roi)
-        };
-        drop(input);
         let stride = self.width * 3;
-        let rows = pixels.par_chunks_exact_mut(stride).zip(baseline.pixels().par_chunks_exact(width));
         let mix = |(row, originals): (&mut [u16], &[[f32; 3]]), mut reference: Option<&mut [u16]>| {
             for (i, (pixel, original)) in row.as_chunks_mut::<3>().0.iter_mut().zip(originals).enumerate() {
                 let base = original.map(|v| (v.clamp(0., 1.) * 65535.).round() as u16);
@@ -190,11 +186,31 @@ impl Mosaic {
                 }
             }
         };
-        if let Some(before) = reference {
+        if let Some(before) = reference.as_deref_mut() {
             before.resize(self.width * self.height * 3, 0);
-            rows.zip(before.par_chunks_exact_mut(stride)).for_each(|(row, dst)| mix(row, Some(dst)));
-        } else {
-            rows.for_each(|row| mix(row, None));
+        }
+        // Bound the temporary float RGB and X-Trans green bounds to one strip.
+        // PPG needs at least seven input rows even for a one-row tail.
+        let margin = if self.bayer { 6 } else { XTRANS_BORDER };
+        for start in (0..height - margin).step_by(DEMOSAIC_ROWS) {
+            let top = if start == 0 { 0 } else { start + margin };
+            let end = (start + DEMOSAIC_ROWS + margin).min(self.height);
+            let bottom = (end + margin).min(height);
+            let roi = Rect::new(Point::new(0, start), Dim2::new(width, bottom - start));
+            let baseline = if self.bayer {
+                PPGDemosaic::new().demosaic(&input, cfa, colors, roi)
+            } else {
+                XTransMarkesteijnDemosaic::new_pass_1().demosaic(&input, cfa, colors, roi)
+            };
+            let originals = &baseline.pixels()[(top - start) * width..];
+            let rows = pixels[top * stride..end * stride].par_chunks_exact_mut(stride)
+                .zip(originals.par_chunks_exact(width));
+            if let Some(before) = reference.as_deref_mut() {
+                rows.zip(before[top * stride..end * stride].par_chunks_exact_mut(stride))
+                    .for_each(|(row, dst)| mix(row, Some(dst)));
+            } else {
+                rows.for_each(|row| mix(row, None));
+            }
         }
     }
 
@@ -297,22 +313,26 @@ pub(super) fn denoise(
         "Missing three-channel camera color calibration"
     );
     let metadata = decoder.raw_metadata(&input, &params)?;
-    let mut area = raw
-        .active_area
-        .unwrap_or(Rect::new(Point::zero(), raw.dim()));
-    ensure!(
-        area.width() >= 2
-            && area.height() >= 2
-            && area.x() + area.width() <= raw.width
-            && area.y() + area.height() <= raw.height,
-        "Invalid active sensor area"
-    );
-    if crop {
+    let (area, default_crop) = if crop {
+        // The standalone --crop benchmark uses the center of the decoder's active area.
+        let mut area = raw.active_area.unwrap_or(Rect::new(Point::zero(), raw.dim()));
+        ensure!(
+            area.width() >= 2
+                && area.height() >= 2
+                && area.x().saturating_add(area.width()) <= raw.width
+                && area.y().saturating_add(area.height()) <= raw.height,
+            "Invalid active sensor area"
+        );
         let side = 766.min(area.width()).min(area.height());
         area.p.x += (area.width() - side) / 2;
         area.p.y += (area.height() - side) / 2;
         area.d = Dim2::new(side, side);
-    }
+        (area, None)
+    } else {
+        let (active, visible) = openroom_develop::denoise_areas(&raw, decoder.format_hint())?;
+        // The linear DNG starts at the first processed sample, not the sensor origin.
+        (active, Some(visible.adapt(&active)))
+    };
     let mut mosaic = Mosaic::from_raw(&raw, area, strength > 0)?;
     ensure!(mosaic.bayer != xtrans, "RAW sensor pattern changed");
     ensure!(!xtrans || area.width().min(area.height()) >= 64, "X-Trans active area too small");
@@ -361,16 +381,7 @@ pub(super) fn denoise(
     raw.bps = 16;
     raw.blackareas.clear();
     raw.active_area = None;
-    raw.crop_area = raw
-        .crop_area
-        .filter(|rect| {
-            !crop
-                && rect.x() >= area.x()
-                && rect.y() >= area.y()
-                && rect.x() + rect.width() <= area.x() + area.width()
-                && rect.y() + rect.height() <= area.y() + area.height()
-        })
-        .map(|rect| rect.adapt(&area));
+    raw.crop_area = default_crop;
     raw.blacklevel = BlackLevel::zero(1, 1, 3);
     raw.whitelevel = WhiteLevel::new(vec![65535; 3]);
     raw.photometric = RawPhotometricInterpretation::LinearRaw;
@@ -500,6 +511,38 @@ mod tests {
                 for i in [0, width - 1, width * (height - 1), width * height - 1] {
                     assert_eq!(&output[i * 3..i * 3 + 3], &[16384, 32768, 49151], "phase {x},{y}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn strip_demosaic_matches_the_whole_sensor_through_a_one_row_tail() {
+        let colors = PlaneColor::default();
+        for pattern in ["RGGB", "GRBG", "GBRG", "BGGR", "GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG"] {
+            let cfa = CFA::new(pattern);
+            let bayer = cfa.width == 2;
+            let margin = if bayer { 6 } else { XTRANS_BORDER };
+            let (width, height) = (73, 2 * DEMOSAIC_ROWS + margin + 1);
+            let mut seed = 37u32;
+            let pixels = (0..width * height).map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 8) as f32 / 16777216.
+            }).collect();
+            let input = PixF32::new_with(pixels, width, height);
+            let roi = Rect::new(Point::zero(), input.dim());
+            let whole = if bayer {
+                PPGDemosaic::new().demosaic(&input, &cfa, &colors, roi)
+            } else {
+                XTransMarkesteijnDemosaic::new_pass_1().demosaic(&input, &cfa, &colors, roi)
+            };
+            let mosaic = Mosaic { pixels: input.data, width, height, bayer };
+            let mut output = vec![32768; width * height * 3];
+            let mut reference = Vec::new();
+            mosaic.blend_with_original(&cfa, &colors, &mut output, 50, Some(&mut reference));
+            for (i, pixel) in whole.pixels().iter().enumerate() {
+                let base = pixel.map(|v| (v.clamp(0., 1.) * 65535.).round() as u16);
+                assert_eq!(&reference[3 * i..][..3], &base, "{pattern} at {i}");
+                assert_eq!(&output[3 * i..][..3], &openroom_noise_reduction::blend(base, [32768; 3], 50));
             }
         }
     }

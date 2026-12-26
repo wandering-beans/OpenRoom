@@ -17,7 +17,7 @@ fn build_tools() -> Vec<Tool> {
     let query = object(
         json!({
             "ids":ids,"text":text,"extensions":{"type":"array","items":text},
-            "rating":{"type":"integer","minimum":0,"maximum":5},"rating_mode":{"enum":["gte","eq","lte"]},
+            "rating":{"type":"integer","minimum":0,"maximum":5},"rating_mode":{"enum":["gte","eq","lte"],"default":"eq"},
             "flags":{"type":"array","items":{"enum":[-1,0,1]}},"labels":{"type":"array","items":{"enum":["","red","yellow","green","blue","purple"]}},
             "photo_color":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":255},"description":"Filter by indexed photo color as [red, green, blue]"},
             "metadata":{"type":"object","additionalProperties":{"type":"array","items":text}},
@@ -87,6 +87,7 @@ fn build_tools() -> Vec<Tool> {
         &[],
     );
     let mut visible_query = query.clone();
+    visible_query["properties"]["rating_mode"]["default"] = json!("gte");
     for field in ["added_from", "added_to", "tags", "include_missing"] {
         visible_query["properties"].as_object_mut().unwrap().remove(field);
     }
@@ -114,7 +115,7 @@ fn build_tools() -> Vec<Tool> {
         ("rename_history", "Rename an existing development history entry.",
             json!({"id":id,"photo_id":id,"name":text}), vec!["id", "photo_id", "name"]),
         ("start_denoise", "Start a local, RAW denoise trial for Bayer or X-Trans. No trained weights are used. Poll get_job. Each new trial replaces the previous MCP trial.",
-            json!({"id":id,"strength":{"type":"integer","minimum":0,"maximum":100}}), vec!["id"]),
+            json!({"id":id,"strength":{"type":"integer","minimum":0,"maximum":100,"default":100}}), vec!["id"]),
         ("denoise_comparison", "Return the before or after image from the completed denoise trial.",
             json!({"token":text,"image":{"enum":["before","after"]}}), vec!["token", "image"]),
         ("finish_denoise", "Accept the completed trial as a separate DNG or discard the trial.",
@@ -272,7 +273,7 @@ fn build_tools() -> Vec<Tool> {
         ),
         (
             "list_develop_history",
-            "List up to 100 history entries, newest first. Pass the last history ID as before for older entries.",
+            "List up to 11 retained history entries, newest first. Pass a history ID as before to return only older entries.",
             json!({"id":id,"before":id}),
             vec!["id"],
         ),

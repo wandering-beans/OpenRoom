@@ -1,10 +1,12 @@
 //! Signed application updates are independent of catalogs and original photos.
-use crate::{AppState, Reply};
+use crate::Reply;
 use base64::Engine;
 use serde::Serialize;
 use std::path::Path;
 use std::{sync::atomic::{AtomicBool, Ordering}, time::Duration};
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, State};
+#[cfg(windows)]
+use tauri::Manager;
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
 
@@ -36,18 +38,19 @@ pub struct UpdateState {
 }
 
 impl UpdateState {
-    fn claim_startup_check(&self, enabled: bool, installed: bool) -> bool {
-        !self.startup_checked.swap(true, Ordering::SeqCst) && enabled && installed
+    fn claim_startup_check(&self, enabled: bool, installed: impl FnOnce() -> bool) -> bool {
+        !self.startup_checked.swap(true, Ordering::SeqCst) && enabled && installed()
     }
 }
 
 #[tauri::command]
 pub fn take_startup_update_check(app: tauri::AppHandle, state: State<'_, UpdateState>) -> Reply<bool> {
     let enabled = crate::preferences::get_auto_update(app)?;
-    let installed = update_target().ok().is_some_and(|target| {
-        std::env::current_exe().is_ok_and(|path| installed_application(&path, target))
-    });
-    Ok(state.claim_startup_check(enabled, installed))
+    Ok(state.claim_startup_check(enabled, || {
+        update_target().ok().is_some_and(|target| {
+            std::env::current_exe().is_ok_and(|path| installed_application(&path, target))
+        })
+    }))
 }
 
 #[derive(Serialize)]
@@ -314,12 +317,7 @@ pub async fn check_app_update(
 }
 
 fn ensure_idle(app: &tauri::AppHandle) -> Reply<()> {
-    let state = app.state::<AppState>();
-    if state.scanning.load(Ordering::SeqCst) || state.library.batch.try_lock().is_err()
-        || app.state::<crate::batch_export::ExportState>().is_busy()
-        || app.state::<crate::ai_denoise::DenoiseState>().is_busy()
-        || app.state::<crate::mcp::McpState>().has_running_jobs()
-    {
+    if crate::catalogs::workspace_busy(app) {
         return Err("読み込み・書き出し・AIの処理が終わってから更新してください。".into());
     }
     Ok(())

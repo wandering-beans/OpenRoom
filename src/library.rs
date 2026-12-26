@@ -3,7 +3,7 @@ use crate::{Catalog, Query, filter};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -12,9 +12,6 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     }
     tx.execute_batch("CREATE TABLE IF NOT EXISTS metadata_index_state(id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL);
         INSERT OR IGNORE INTO metadata_index_state VALUES(1,0);
-        CREATE TRIGGER IF NOT EXISTS invalidate_legacy_metadata AFTER UPDATE OF identity ON items WHEN OLD.identity!=NEW.identity BEGIN
-            DELETE FROM photo_metadata WHERE item_id=NEW.id AND source_identity IS NOT NEW.identity;
-        END;
         CREATE TRIGGER IF NOT EXISTS metadata_index_insert AFTER INSERT ON photo_metadata BEGIN
             UPDATE metadata_index_state SET generation=generation+1 WHERE id=1;
         END;
@@ -100,16 +97,21 @@ impl Catalog {
         };
         let (condition, mut args) = filter(&scope)?;
         args.push(after.into());
-        Ok(self.conn.prepare(&format!("SELECT id,size,modified,identity FROM items WHERE {condition} AND id>? AND NOT EXISTS(SELECT 1 FROM photo_metadata m WHERE m.item_id=items.id AND m.source_size=items.size AND m.source_modified=items.modified AND m.source_identity=items.identity AND m.error IS NULL) ORDER BY id LIMIT {limit}"))?
+        Ok(self.conn.prepare_cached(&format!("SELECT id,size,modified,identity FROM items WHERE {condition} AND id>? AND NOT EXISTS(SELECT 1 FROM photo_metadata m WHERE m.item_id=items.id AND m.source_size=items.size AND m.source_modified=items.modified AND m.source_identity=items.identity AND m.error IS NULL) ORDER BY id LIMIT {limit}"))?
             .query_map(params_from_iter(args), |r| Ok(MetadataCandidate{id:r.get(0)?,size:r.get(1)?,modified:r.get(2)?,identity:r.get(3)?}))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn metadata_source(&self, id: i64) -> Result<(PathBuf, MetadataCandidate)> {
+        let (source, (size, modified, identity), _) = self.current_source(id, true)?;
+        Ok((source.path, MetadataCandidate { id, size, modified, identity }))
     }
 
     /// Reuse only metadata bound to the original currently at the registered location.
     pub fn photo_metadata(&self, id: i64, read: impl FnOnce(&Path) -> Result<BTreeMap<String, String>>) -> Result<BTreeMap<String, String>> {
-        let (path, stamp, _) = self.current_source(id)?;
-        let (size, modified, identity) = &stamp;
+        let (path, item) = self.metadata_source(id)?;
+        let MetadataCandidate { size, modified, identity, .. } = &item;
         // Some network volumes expose only a path or an empty file identifier.
-        if !identity.starts_with("path:") && identity.split(':').nth(1) != Some("0")
+        if crate::scan_moves::reliable(identity)
             && let Some(json) = self.conn.query_row(
             "SELECT fields FROM photo_metadata WHERE item_id=? AND source_size=? AND source_modified=? AND source_identity=? AND error IS NULL",
             params![id, size, modified, identity], |row| row.get::<_, String>(0),
@@ -117,11 +119,18 @@ impl Catalog {
             return Ok(fields);
         }
         let fields = read(&path)?;
-        ensure!(self.source_path(id)? == path && crate::file_stamp(&path)? == stamp,
-            "撮影情報の読み込み中に原本が変更されました。");
-        let (size, modified, identity) = stamp;
-        self.index_metadata(&MetadataCandidate { id, size, modified, identity }, &fields, None)?;
+        self.store_photo_metadata(&path, &item, &fields)?;
         Ok(fields)
+    }
+
+    /// The decoder runs outside SQLite. Never attach its fields to a replacement or relinked file.
+    pub fn store_photo_metadata(
+        &self, path: &Path, item: &MetadataCandidate, fields: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let (source, (size, modified, identity)) = self.source_with_stamp(item.id)?;
+        ensure!(size == item.size && modified == item.modified && identity == item.identity
+            && source == path, "撮影情報の読み込み中に原本が変更されました。");
+        self.index_metadata(item, fields, None)
     }
     pub fn index_metadata(
         &self,
@@ -202,9 +211,11 @@ mod tests {
         assert_eq!(catalog.photo_metadata(id, read).unwrap()["カメラ"], "old");
         assert_eq!(cached()["カメラ"], "old");
         let time = path.metadata().unwrap().modified().unwrap();
+        let (source, pending) = catalog.metadata_source(id).unwrap();
         std::fs::rename(&path, dir.path().join("old-file")).unwrap();
         std::fs::write(&path, b"new").unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        assert!(catalog.store_photo_metadata(&source, &pending, &BTreeMap::new()).is_err());
         assert_eq!(catalog.photo_metadata(id, read).unwrap()["カメラ"], "new");
         assert_eq!(cached()["カメラ"], "new");
     }
@@ -226,12 +237,20 @@ mod tests {
         catalog
             .scan(&std::sync::atomic::AtomicBool::new(false), |_| {})
             .unwrap();
-        let query = Query {
+        let folder = Query {
             root_id: Some(roots[1]),
-            folder: Some("selected".into()),
+            folder: Some(format!("selected{}", std::path::MAIN_SEPARATOR)),
+            ..Default::default()
+        };
+        assert_eq!(catalog.count(&folder).unwrap(), 2);
+        let first = catalog.page(&folder, 1, None).unwrap();
+        let second = catalog.page(&folder, 1, first.next.as_ref()).unwrap();
+        assert_ne!(first.items[0].id, second.items[0].id);
+        assert!(second.next.is_none());
+        let query = Query {
             rating: Some(5),
             metadata: BTreeMap::from([("camera".into(), vec!["Canon".into()])]),
-            ..Default::default()
+            ..folder
         };
         assert_eq!(catalog.count(&query).unwrap(), 0);
         let candidates = catalog.metadata_candidates(&query, 32).unwrap();
