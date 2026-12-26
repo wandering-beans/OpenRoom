@@ -13,7 +13,7 @@ import type { Settings, SettingsPatch, SettingKey, Mask, Shape, Point, Crop, Edi
 interface ToolOptions { invoke: Invoke; get(): { settings: Settings | null; defaults: Settings | null }; edit: Edit; interact(change: (settings: Settings) => void): void; finishGesture(): void; refresh(): void; error: ErrorHandler; selectedIds(): number[]; selectionChanged(): void; save(): Promise<boolean>; busy(value?: boolean): boolean; rendering(): boolean; status(text: string): void; synced(ids: number[], adjusted: number[]): void }
 import { gradientHandles, editGradient, type GradientHandle } from './gradient-geometry';
 interface GradientEdit { original: Shape; index: number; handle: GradientHandle }
-interface Drag { overlay?: ReturnType<typeof liveBrush>; gradient?: GradientEdit; start: Point; end: Point; original?: Crop; crop?: Crop; anchor?: Point; direction?: Point; ratio?: number; handle?: string; shape?: Shape; pan?: { bounds: DOMRect; offset: Point } }
+interface Drag { pointerId: number; overlay?: ReturnType<typeof liveBrush>; gradient?: GradientEdit; start: Point; end: Point; original?: Crop; crop?: Crop; anchor?: Point; direction?: Point; ratio?: number; handle?: string; shape?: Shape; pan?: { bounds: DOMRect; offset: Point } }
 import { element as $, context2d } from './dom';
 import { t } from './i18n';
 import { straightenedAngle } from "./straighten";
@@ -593,13 +593,12 @@ export function createDevelopTools({
     svg.setPointerCapture(event.pointerId);
     const screenPoint = point(event);
     const start = maskMode() ? maskPoint(screenPoint) : screenPoint;
-    drag = { start, end: start };
+    drag = { pointerId: event.pointerId, start, end: start };
     if (mode === 'repair') {
       repair.begin(start,event.target as Element);
     } else if (mode === "crop") {
       const c = get().settings!.crop;
-      drag.original = copy(c);
-      drag.crop = copy(c);
+      drag.crop = drag.original = copy(c);
       const corner = cropCornerAt(start, c);
       drag.ratio = selectedCropRatio();
       if (corner) {
@@ -655,7 +654,7 @@ export function createDevelopTools({
     draw();
   };
   svg.onpointermove = (event) => {
-    if (drag && !svg.hasPointerCapture(event.pointerId)) return;
+    if (drag && drag.pointerId !== event.pointerId) return;
     // Measure against the image before the drag; its displayed position now follows the pointer.
     const screenPoint = point(event, drag?.pan?.bounds);
     const p = maskMode() ? maskPoint(screenPoint) : screenPoint;
@@ -727,7 +726,7 @@ export function createDevelopTools({
     draw();
   };
   svg.onpointerup = (event) => {
-    if (!drag || !svg.hasPointerCapture(event.pointerId)) return;
+    if (drag?.pointerId !== event.pointerId) return;
     const settings = get().settings;
     if (!settings || !toolViewReady(settings)) { cancelDrag(); return; }
     const value = drag;
@@ -738,9 +737,10 @@ export function createDevelopTools({
       repair.move(point(event),svg.getBoundingClientRect());
       repair.commit();
     } else if (mode === "crop") {
-      if (value.crop![2] >= 0.01 && value.crop![3] >= 0.01)
+      const crop = value.crop!;
+      if (crop[2] >= 0.01 && crop[3] >= 0.01 && crop.some((n, i) => n !== value.original![i]))
         edit((s) => {
-          s.crop = value.crop!;
+          s.crop = crop;
           s.crop_from_end = [false,false];
         }, t("切り抜き"));
     } else if (mode === "straighten") {
@@ -776,16 +776,15 @@ export function createDevelopTools({
   svg.onpointerenter = () => svg.classList.add('crop-hover');
   svg.onpointerleave = () => { svg.classList.remove('crop-hover'); if (mode === 'repair') { repair.hover(null); redrawOverlay(); } };
   $('crop-overlay').onchange = draw;
-  svg.onlostpointercapture = () => {
-    if (mode === 'repair' && drag) { repair.cancel(); drag = null; draw(); }
-  };
   function cancelDrag() {
     if (mode === 'repair') repair.cancel();
     if (drag?.pan) { photoOffset = drag.pan.offset; svg.style.cursor = 'grab'; }
     drag = null;
     draw();
   }
-  svg.onpointercancel = cancelDrag;
+  svg.onpointercancel = svg.onlostpointercapture = event => {
+    if (drag?.pointerId === event.pointerId) cancelDrag();
+  };
   function previewSettings(value: Settings) {
     if (mode === 'repair') Object.assign(value, repairGeometry);
     if (uncroppedTool(mode)) {
@@ -1141,8 +1140,9 @@ export function createDevelopTools({
       const button = <button key={key} className="recipe-row" aria-pressed={selectedRow[kind] === key}
         onClick={() => {
           selectedRow[kind] = key;
-          $(preset ? 'recipe-name' : 'snapshot-name').value = record.name;
-          if (preset && !$('presets-panel').querySelector('.recipe-editor[data-mode=manage]')) edit(s => Object.assign(s, recipeSettings(kind,key,s,get().defaults!)), t('プリセット：{0}', record.name));
+          const input = $(preset ? 'recipe-name' : 'snapshot-name');
+          if (input.closest('.recipe-editor[data-mode=manage]')) input.value = record.name;
+          else if (preset) edit(s => Object.assign(s, recipeSettings(kind,key,s,get().defaults!)), t('プリセット：{0}', record.name));
           renderList(kind);
         }}>
         {id && <RecipeThumbnail version={id+':'+key+':'+(preset ? thumbRevision : 0)} waiting={rendering}
@@ -1166,7 +1166,7 @@ export function createDevelopTools({
       </div>;
     }));
   }
-  async function loadList(kind: ListKind, selectId?: number) {
+  async function loadList(kind: ListKind, onLoaded?: () => void) {
     const id = currentId;
     const version = ++listVersions[kind];
     if (!id || $('sidebar').hidden || !$<HTMLDetailsElement>(kind === 'preset' ? 'presets-panel' : 'snapshots-panel').open) return;
@@ -1174,7 +1174,7 @@ export function createDevelopTools({
       const rows = await workflow({action:'list', item_id:kind === 'preset' ? null : id});
       if (id !== currentId || version !== listVersions[kind]) return;
       if (kind === 'preset') presets = rows; else snapshots = rows;
-      if (selectId != null) selectedRow[kind] = String(selectId);
+      onLoaded?.();
       renderList(kind);
     } catch (failure) {
       if (id === currentId && version === listVersions[kind]) error(failure);
@@ -1182,7 +1182,10 @@ export function createDevelopTools({
   }
   function loadVisibleLists() { void loadList('preset'); void loadList('snapshot'); }
   function name(kind: ListKind | 'history') {
-    const value = $(kind === 'preset' ? 'recipe-name' : kind === 'snapshot' ? 'snapshot-name' : 'history-name').value.trim();
+    return checkedName($(kind === 'preset' ? 'recipe-name' : kind === 'snapshot' ? 'snapshot-name' : 'history-name').value);
+  }
+  function checkedName(input: string) {
+    const value = input.trim();
     if (!value) throw new Error(t("保存名を入力してください"));
     return value;
   }
@@ -1200,20 +1203,34 @@ export function createDevelopTools({
   }
   for (const kind of ["preset", "snapshot"] as const) {
     const panel = $(kind === 'preset' ? 'user-presets' : 'snapshot-list').closest('details')!;
+    const saveButton = $<HTMLButtonElement>(kind+'-save');
+    let editorVersion = 0;
     panel.addEventListener('toggle', () => { if (panel.open) void loadList(kind); });
-    action(`${kind}-save`, async () => {
-      const source = currentId;
-      const savedId = await workflow({
-        action: "store",
-        item_id: kind === "snapshot" ? currentId : null,
-        name: name(kind),
-        settings: get().settings!,
-        fields: fields(),
-      });
-      if (source === currentId) {
-        await loadList(kind, savedId);
-        $(kind === 'preset' ? 'presets-panel' : 'snapshots-panel').querySelector<HTMLButtonElement>('.recipe-commands button[aria-expanded=true]')?.click();
-      }
+    panel.addEventListener('input', () => ++editorVersion);
+    panel.addEventListener('click', event => {
+      if (event.target !== saveButton && (event.target as Element).closest('button')) ++editorVersion;
+    });
+    action(saveButton.id, async () => {
+      const source = currentId, version = editorVersion, listVersion = listVersions[kind];
+      const create = panel.querySelector<HTMLButtonElement>('.recipe-commands button[aria-expanded=true]');
+      saveButton.disabled = true;
+      try {
+        const savedId = await workflow({
+          action: "store",
+          item_id: kind === "snapshot" ? source : null,
+          name: name(kind),
+          settings: get().settings!,
+          fields: fields(),
+        });
+        if (kind === 'snapshot' && source !== currentId) return;
+        const selectSaved = () => {
+          if (version !== editorVersion) return;
+          selectedRow[kind] = String(savedId);
+          create?.click();
+        };
+        // Reopening the same photo also starts a fresh list and editor.
+        await loadList(kind, listVersion === listVersions[kind] ? selectSaved : undefined);
+      } finally { saveButton.disabled = false; }
     });
     action(`${kind}-rename`, async () => {
       const value = row(kind);
@@ -1263,13 +1280,14 @@ export function createDevelopTools({
       });
   });
   action("preset-import", async () => {
+    const importName = $('recipe-name').value, defaults = get().defaults!;
     const value = await invoke("preset_file", { write: false, value: null });
     if (value) {
       await workflow({
         action: "store",
         item_id: null,
-        name: name("preset"),
-        settings: { ...copy(get().defaults!), ...value },
+        name: checkedName(importName),
+        settings: { ...copy(defaults), ...value },
         fields: Object.keys(value).filter((key) => key !== "version"),
       });
       await loadList('preset');

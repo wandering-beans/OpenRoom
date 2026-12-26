@@ -64,18 +64,25 @@ module.exports = async function testCropPan(page, url) {
   await pan(40, 30);
   await pan(-20, -15);
   await pan(original.width, original.height);
-  const beforeCancel = await photo.boundingBox(), savedBeforeCancel = await savedCrop();
-  const cropFrame = await frame.boundingBox();
-  await page.mouse.move(cropFrame.x+cropFrame.width/2, cropFrame.y+cropFrame.height/2);
-  await page.mouse.down();
-  await page.mouse.move(cropFrame.x+cropFrame.width/2-25, cropFrame.y+cropFrame.height/2-25);
-  await overlay.dispatchEvent('pointercancel');
-  assert.equal(await overlay.evaluate(node => node.style.cursor), 'grab', 'cancel must release the dragging cursor');
-  await page.mouse.up();
-  const afterCancel = await photo.boundingBox();
-  close(afterCancel.x, beforeCancel.x, 'cancel restores image position');
-  close(afterCancel.y, beforeCancel.y, 'cancel restores image position');
-  assert.deepEqual(await savedCrop(), savedBeforeCancel);
+  for (const cancel of ['pointercancel', 'lostpointercapture']) {
+    const beforeCancel = await photo.boundingBox(), savedBeforeCancel = await savedCrop();
+    const cropFrame = await frame.boundingBox();
+    const x = cropFrame.x + cropFrame.width / 2, y = cropFrame.y + cropFrame.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await overlay.evaluate((node, cancel) => node.addEventListener('pointermove', ({pointerId}) => {
+      if (cancel === 'pointercancel') node.dispatchEvent(new PointerEvent(cancel, {pointerId}));
+      else node.releasePointerCapture(pointerId);
+    }, {once:true}), cancel);
+    await page.mouse.move(x - 25, y - 25);
+    await page.mouse.move(x - 30, y - 30);
+    assert.equal(await overlay.evaluate(node => node.style.cursor), 'grab', cancel);
+    await page.mouse.up();
+    const afterCancel = await photo.boundingBox();
+    close(afterCancel.x, beforeCancel.x, 'cancel restores image position');
+    close(afterCancel.y, beforeCancel.y, 'cancel restores image position');
+    assert.deepEqual(await savedCrop(), savedBeforeCancel);
+  }
   await page.click('#zoom-in');
   await page.waitForFunction(() => document.querySelector('#full-image').src.endsWith('-0'));
   // Measure the drag after the full-resolution image and its crop overlay share a painted layout.
@@ -98,7 +105,14 @@ module.exports = async function testCropPan(page, url) {
   close(resized[1], beforeResize[1], 'resizing keeps opposite corner y', 1e-6);
   assert.ok(resized[2] < beforeResize[2] && resized[3] < beforeResize[3], `corner drag still resizes after panning: ${JSON.stringify({beforeResize,resized,corner,photo:await photo.boundingBox(),overlay:await overlay.boundingBox(),zoom:await page.textContent('#zoom-level'),viewport:page.viewportSize()})}`);
   await pan(10, 10);
+  await page.locator('#crop-advanced > summary').click();
+  await page.click('#develop-rotate');
   const finalCrop = await savedCrop();
+  const fromEnd = await page.evaluate(() => calls.findLast(c => c.command === 'save_develop').args.settings.crop_from_end);
+  assert.ok(fromEnd.some(Boolean), 'the rotated crop must be anchored at the opposite edge');
+  const rotated = await frame.boundingBox();
+  await page.mouse.click(rotated.x + rotated.width/2, rotated.y + rotated.height/2);
+  assert.equal(await page.locator('#develop-save').isDisabled(), true, 'clicking without dragging must preserve crop anchors');
   await page.keyboard.press('Enter');
   assert.equal(await overlay.isVisible(), false);
   assert.equal(await photo.evaluate(node => node.style.translate), '', 'finishing must clear temporary photo translation');

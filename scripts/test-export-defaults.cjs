@@ -29,11 +29,44 @@ module.exports = async function testExportDefaults(page, url) {
   assert.equal(request.folder, '/exports');
   assert.equal(request.options.quality, 100);
   await page.fill('#export-quality', '85');
+  await page.locator('.export-paper img').waitFor();
   await page.click('#export-close');
   await page.locator('#export-selected:focus').waitFor();
+  await page.evaluate(() => { window.holdLargePreview = true; });
   await openExport();
+  await page.waitForFunction(() => window.releaseLargePreview);
+  assert.equal(await page.locator('.export-paper img').count(), 0, 'reopening must wait for the current preview');
+  await page.evaluate(() => { window.holdLargePreview = false; window.releaseLargePreview(); });
+  await page.locator('.export-paper img').waitFor();
+  await page.locator('.export-paper img').dispatchEvent('error');
+  await page.locator('.export-proof-stage > span').waitFor();
   assert.equal(await page.inputValue('#export-folder'), '/exports');
   assert.equal(await page.inputValue('#export-quality'), '85', 'keep explicit quality changes in the current session');
+  await page.evaluate(() => {
+    document.querySelector('#export-close').click();
+    document.querySelector('#export-selected').click();
+  });
+  await page.locator('#export-dialog[open]').waitFor();
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await page.locator('.export-film button').count(), 1, 'a queued close event must not clear a reopened dialog');
+  await page.locator('.export-paper img').waitFor();
+
+  await page.evaluate(() => {
+    window.holdBatchExport = true;
+    const invoke = __TAURI__.core.invoke;
+    __TAURI__.core.invoke = (name, args) => name === 'cancel_batch_export'
+      ? new Promise((_, reject) => { window.failCancel = () => reject(Error('late cancellation failure')); }) : invoke(name, args);
+  });
+  await page.click('#export-start');
+  await page.click('#export-cancel');
+  await page.evaluate(() => window.releaseBatchExport());
+  await page.click('#export-start');
+  const progress = await page.textContent('#export-result');
+  await page.evaluate(() => window.failCancel());
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await page.textContent('#export-result'), progress, 'late cancellation must not affect the next export');
+  await page.evaluate(() => window.releaseBatchExport());
+  await page.locator('#export-start:enabled').waitFor();
   await page.reload();
   await openExport();
   assert.equal(await page.inputValue('#export-folder'), '/exports', 'restart must restore the previous destination');

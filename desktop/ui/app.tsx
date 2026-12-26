@@ -39,10 +39,11 @@ const detailViews = new Map<HTMLElement, ReturnType<typeof createView>>();
 let items: Photo[] = [], roots: Root[] = [];
 let folderTrees: {root: Root; node: FolderNode}[] = [];
 let cursor: Cursor | null = null, hasMore = false, loading = false, scanning = false;
+let pageQuery: Query;
 let pageTask: Promise<void> | null = null;
 let rootId: number | null = null, folderPath: string | null = null, selected = -1;
 let allFoldersSelected = false, selectionTarget: 'folders' | 'photos' = 'photos';
-let selectionIntent = 0, selectingAll = false;
+let selectionIntent = 0, selectingAll: number | null = null;
 let aiIds: number[] = [], developSelectionTask = Promise.resolve();
 const selectedPhotos = new Set<number>();
 const adjustedPhotos = new Set<number>();
@@ -56,9 +57,8 @@ const sidebarVisible = { library: true, develop: true };
 let epoch = 0, selectionEpoch = 0, viewEpoch = 0, qualityEpoch = 0;
 let metadataDirty = false, metadataReady = false, saving = false;
 let appliedFilters: ReturnType<typeof filterState> | null = null, searchTimer: ReturnType<typeof setTimeout> | undefined, drawFrame = 0;
-const thumbnailRequests = new Map<string, Promise<Preview>>(), readyThumbnails = new Map<string, Preview>();
-const firstThumbnails = new WeakMap<Promise<Preview>, Promise<Preview>>();
-const thumbnailRepairs = new WeakSet<Promise<Preview>>();
+const thumbnailRequests = new Map<string, { first?: Promise<Preview>; final: Promise<Preview> }>();
+const readyThumbnails = new Map<string, Preview>();
 const largePreviews = new Map<string, Preview>(), photoMetadata = new Map<string, Promise<PhotoMetadata>>();
 let pendingPhotoKey: string | null = null;
 let fullDrawPending = false;
@@ -796,11 +796,13 @@ function updateEmpty() {
   $('empty-add').hidden = roots.length > 0;
 }
 async function refresh(keepId: number | null = null, throwErrors = false, { restoreDevelop = false, retainSelection = review.active } = {}) {
+  clearTimeout(searchTimer);
   if (!await allowChange()) { restoreFilters(); return; }
   appliedFilters = filterState();
-  const retainedSelection = keepId && retainSelection && selectedPhotos.size > 1 ? [...selectedPhotos] : [];
+  const wanted = new Set(keepId && retainSelection && selectedPhotos.size > 1 ? selectedPhotos : undefined);
   const fallbackIndex = develop.active && items[selected]?.id === keepId ? selected : 0;
   const token = ++epoch;
+  ++selectionIntent;
   ++viewEpoch;
   libraryZoom.clear();
   invoke('cancel_preview').catch(showError);
@@ -815,57 +817,64 @@ async function refresh(keepId: number | null = null, throwErrors = false, { rest
   clearTiles();
   thumbnailJobs.clear();
   updateSelection();
+  const selection = selectionEpoch;
   workspaceWarning.dismiss();
   $('result-count').textContent = t("検索中…");
   libraryFilters.refresh();
-  const requestedQuery = query();
+  // A pending edit in the search box must never be paired with the previous cursor.
+  pageQuery = query();
   await more(token, throwErrors);
-  if (keepId && !items.some(item => item.id === keepId) && hasMore) {
-    const scope = query();
-    const matches = (!scope.ids.length || scope.ids.includes(keepId)) && await invoke('count', { query: { ...scope, ids: [keepId] } });
-    while (hasMore && token === epoch && (matches ? !items.some(item => item.id === keepId) : items.length <= fallbackIndex)) {
-      await more(token, throwErrors);
-    }
-  }
   if (token !== epoch) return;
   const found = new Set<number>();
-  if (retainedSelection.length) {
-    const scope = query();
-    const scopeIds = new Set(scope.ids);
-    const ids = retainedSelection.filter(id => !scopeIds.size || scopeIds.has(id));
-    const wanted = new Set(ids);
-    // Larger selections exceed the catalog's ID filter limit. Read until all match or the pages end.
-    const count = hasMore && ids.length && ids.length <= 10000 ? await invoke('count', { query: { ...scope, ids } }) : ids.length;
+  if (keepId) {
+    wanted.add(keepId);
+    if (pageQuery.ids.length) {
+      const scope = new Set(pageQuery.ids);
+      for (const id of wanted) if (!scope.has(id)) wanted.delete(id);
+    }
+    let count = wanted.size;
     let pageItems = items, checked = 0;
-    while (token === epoch) {
+    while (token === epoch && selection === selectionEpoch) {
       if (pageItems !== items) { // A stale cursor replaced the previously loaded pages.
         pageItems = items; checked = 0; found.clear();
       }
+      const firstPage = checked === 0;
       for (; checked < items.length; checked++) {
         const id = items[checked].id;
         if (wanted.has(id)) found.add(id);
       }
-      if (!hasMore || found.size >= count) break;
+      if (!hasMore) break;
+      // Larger selections exceed the catalog's ID filter limit. Read until all match or the pages end.
+      if (firstPage && found.size < wanted.size && wanted.size <= 10000) {
+        count = await invoke('count', { query: { ...pageQuery, ids: [...wanted] } });
+        if (selection !== selectionEpoch) break;
+      }
+      if (found.size >= count && (found.has(keepId) || items.length > fallbackIndex)) break;
       await more(token, throwErrors);
     }
     if (token !== epoch) return;
   }
-  if (items.length) {
+  if (items.length && selection === selectionEpoch) {
     const kept = items.findIndex(item => item.id === keepId);
     if (restoreDevelop && kept >= 0 && !items[kept].missing) await setModule('develop');
     const retained = kept < 0 && found.size ? items.findIndex(item => found.has(item.id)) : kept;
     await selectPhoto(retained >= 0 ? retained : Math.min(fallbackIndex, items.length - 1));
     if (token !== epoch) return;
-    if (found.size) {
+    if (found.size > 1) {
       for (const id of found) selectedPhotos.add(id);
       updateSelectionCount(); draw();
     }
   }
   syncReview();
-  invoke('count', { query: requestedQuery }).then(count => {
-    if (token !== epoch) return;
-    $('result-count').textContent = t("{0}枚の写真", count.toLocaleString());
-  }).catch(error => { if (token === epoch) showError(error); });
+}
+function updateResultCount() {
+  const page = items;
+  const show = (n: number) => { $('result-count').textContent = t("{0}枚の写真", n.toLocaleString()); };
+  // A complete result already contains the exact count, including a search with no matches.
+  if (!cursor) { show(page.length); return; }
+  invoke('count', { query: pageQuery }).then(count => {
+    if (page === items && cursor) show(count);
+  }).catch(error => { if (page === items && cursor) showError(error); });
 }
 function staleCursor(error: unknown) {
   return String(error).includes('stale or incompatible cursor; restart pagination');
@@ -878,9 +887,10 @@ function more(token = epoch, throwErrors = false): Promise<void> {
 }
 async function loadPage(token: number) {
   loading = true;
+  let appended = false;
   try {
     const requestedCursor = cursor;
-    const result = await invoke('search', { query: query(), cursor: requestedCursor }).catch(async error => {
+    const result = await invoke('search', { query: pageQuery, cursor: requestedCursor }).catch(async error => {
       if (token !== epoch) return null;
       if (!requestedCursor || !staleCursor(error)) throw error;
       await restartPages(token);
@@ -888,21 +898,31 @@ async function loadPage(token: number) {
     });
     if (!result) return;
     if (token !== epoch) return;
+    appended = requestedCursor !== null;
     items.push(...result.items);
     for (const id of result.adjusted_ids) adjustedPhotos.add(id);
     cursor = result.next;
     hasMore = Boolean(cursor);
-    updateDevelopPrefetch();
+    if (!appended || !cursor) updateResultCount();
     $('status').textContent = t("{0}枚を読み込み済み", items.length.toLocaleString());
   } catch (error) {
-    if (token === epoch) { hasMore = false; showError(error); }
+    if (token === epoch) {
+      hasMore = false;
+      if (!cursor) $('result-count').textContent = '';
+      showError(error);
+    }
     throw error;
   } finally {
-    if (token === epoch) { loading = false; pageTask = null; updateEmpty(); draw(); }
+    if (token === epoch) {
+      loading = false; pageTask = null;
+      updateEmpty();
+      if (!hasMore) updateNavigation();
+      draw(appended && !fullDrawPending);
+    }
   }
 }
 async function restartPages(token: number) {
-  const scope = query(), loadedCount = items.length;
+  const scope = pageQuery, loadedCount = items.length;
   const replacement: Photo[] = [], adjusted = new Set<number>();
   let next: Cursor | null = null;
   let retries = 0;
@@ -935,6 +955,7 @@ async function restartPages(token: number) {
   items = replacement;
   cursor = next;
   hasMore = Boolean(next);
+  updateResultCount();
   selected = kept;
   const ids = new Set(items.map(item => item.id));
   for (const id of selectedPhotos) if (!ids.has(id)) selectedPhotos.delete(id);
@@ -945,6 +966,7 @@ async function restartPages(token: number) {
     else updateSelection();
   }
   updateDevelopPrefetch();
+  updateSelectionCount();
   updateNavigation();
   updateRatingStars();
   updatePhotoAttributes();
@@ -1033,8 +1055,8 @@ function drawGrid(scrollOnly = false) {
   if (!scrollOnly || resized) {
     gridViewportWidth = viewport.clientWidth;
     grid.style.setProperty('--thumb-height', `${rowHeight - 90}px`);
-    grid.style.height = `${height}px`;
   }
+  if (grid.style.height !== `${height}px`) grid.style.height = `${height}px`;
   const visibleStart = Math.floor(viewport.scrollTop / rowHeight) * columns;
   const visibleEnd = Math.ceil((viewport.scrollTop + viewport.clientHeight) / rowHeight) * columns;
   if (hasMore && !loading && viewport.scrollTop + viewport.clientHeight > height - 500) more();
@@ -1047,7 +1069,7 @@ function drawGrid(scrollOnly = false) {
 }
 function drawFilmstrip(scrollOnly = false) {
   const width = items.length * FILM_TILE_WIDTH;
-  if (!scrollOnly) filmTrack.style.width = `${width}px`;
+  if (filmTrack.style.width !== `${width}px`) filmTrack.style.width = `${width}px`;
   if (revealFilmSelection) {
     revealFilmSelection = false;
     if (selected >= 0) ensureFilmVisible();
@@ -1068,31 +1090,30 @@ function ensureFilmVisible() {
 }
 function thumbnail(item: Photo, repair = false, showCamera?: (preview: Preview) => void) {
   const key = itemKey(item);
+  const cached = !repair && readyThumbnails.get(key);
+  if (cached) return Promise.resolve(cached);
   let request = thumbnailRequests.get(key);
-  if (!request || (repair && !thumbnailRepairs.has(request))) {
+  if (!request || (repair && request.first)) {
     const final = () => invoke('preview', { id: item.id, large: false });
     if (repair) {
       readyThumbnails.delete(key);
-      request = invoke('invalidate_library_preview', { id: item.id, bound: 384 }).then(final);
-      thumbnailRepairs.add(request);
-      const repairFlight = request;
-      request.then(() => thumbnailRepairs.delete(repairFlight), () => thumbnailRepairs.delete(repairFlight));
+      request = { final: invoke('invalidate_library_preview', { id: item.id, bound: 384 }).then(final) };
     } else {
       const first = invoke('preview', { id: item.id, large: false, cameraFirst: true });
-      request = first.then(frame => frame.inline_image ? final() : frame);
-      firstThumbnails.set(request, first);
-      const flight = request;
-      request.then(() => firstThumbnails.delete(flight), () => firstThumbnails.delete(flight));
+      request = { first, final: first.then(frame => frame.inline_image ? final() : frame) };
     }
     remember(thumbnailRequests, key, request, 600);
-    request.then(result => { if (thumbnailRequests.get(key) === request) remember(readyThumbnails, key, result, 600); }).catch(() => {
-      if (thumbnailRequests.get(key) === request) thumbnailRequests.delete(key);
-    });
+    const finish = (result?: Preview) => {
+      if (thumbnailRequests.get(key) !== request) return;
+      thumbnailRequests.delete(key);
+      if (result) remember(readyThumbnails, key, result, 600);
+    };
+    request.final.then(finish, () => finish());
   }
-  if (showCamera) firstThumbnails.get(request)?.then(frame => {
+  if (showCamera) request.first?.then(frame => {
     if (frame.inline_image && thumbnailRequests.get(key) === request) showCamera(frame);
   }).catch(() => {});
-  return request;
+  return request.final;
 }
 function pumpThumbnails() {
   while (thumbnailWorkers < 8 && thumbnailJobs.size) {
@@ -1159,9 +1180,9 @@ function chooseFolder(root: Root, node: FolderNode) {
   renderFolders(); refresh();
 }
 async function selectAll() {
-  if (selectingAll) return;
-  selectingAll = true;
-  const intent = selectionIntent, token = epoch;
+  if (selectingAll === selectionIntent) return;
+  const intent = ++selectionIntent, token = epoch;
+  selectingAll = intent;
   try {
     if (selectionTarget === 'folders' && !$('sidebar').hidden) {
       if (!roots.length || !await allowChange() || intent !== selectionIntent || token !== epoch) return;
@@ -1179,12 +1200,12 @@ async function selectAll() {
     workspaceWarning.dismiss();
     // Finish pagination before changing the selection; a failed fetch must not select only part of it.
     while (token === epoch && intent === selectionIntent && (loading || hasMore)) await more(token, true);
-    if (token !== epoch || intent !== selectionIntent) return;
+    if (token !== epoch || intent !== selectionIntent || cursor) return;
     selectedPhotos.clear();
     for (const item of items) selectedPhotos.add(item.id);
     updateSelectionCount();
     updateRatingStars(); updatePhotoAttributes(); syncReview(); draw();
-  } finally { selectingAll = false; }
+  } finally { if (selectingAll === intent) selectingAll = null; }
 }
 async function showImportedRoots(roots: (Root & { folder?: string })[], firstId: number | null = null) {
   allFoldersSelected = false;
@@ -1253,48 +1274,35 @@ async function scan(targets: { id: number | null; folder?: string }[]) {
 }
 
 async function selectPhoto(index: number, event: { reviewFocus?: boolean; metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean } = {}, fromFilm = false) {
-  if (!items[index]) return false;
-  if (review.active) {
-    if (event.reviewFocus && items[selected]?.id === items[index].id) return true;
-    if (!await allowChange()) return false;
-    const id = items[index].id;
-    if ((event.metaKey || event.ctrlKey) && selectedPhotos.has(id) && id !== items[selected]?.id) selectedPhotos.delete(id);
-    else {
-      if (event.shiftKey && selected >= 0) for (let n = Math.min(selected, index); n <= Math.max(selected, index); n++) selectedPhotos.add(items[n].id);
-      selectedPhotos.add(id);
-      selected = index;
+  const id = items[index]?.id;
+  if (id == null) return false;
+  if (review.active && event.reviewFocus && index === selected) return true;
+  const toggle = event.metaKey || event.ctrlKey;
+  if (!review.active && selected >= 0 && (toggle || (index === selected && !event.shiftKey))) {
+    if (!await develop.allowChange() || items[index]?.id !== id) return false;
+    if (!toggle) {
+      if (selectedPhotos.size === 1 && selectedPhotos.has(id)) return true;
+      selectedPhotos.clear();
     }
-    ensureFilmVisible(); updateSelection(); syncReview(fromFilm); draw();
-    return true;
-  }
-  if (event.metaKey || event.ctrlKey) {
-    if (!await develop.allowChange()) return false;
-    const id = items[index].id;
     if (selectedPhotos.has(id) && index !== selected) selectedPhotos.delete(id);
     else selectedPhotos.add(id);
     updateSelectionCount();
     draw();
     return true;
   }
-  if (index === selected && !event.shiftKey) {
-    if (!await develop.allowChange()) return false;
-    if (selectedPhotos.size === 1 && selectedPhotos.has(items[index].id)) return true;
-    selectedPhotos.clear();
-    selectedPhotos.add(items[index].id);
-    updateSelectionCount();
-    draw();
-    return true;
-  }
-  if (!await allowChange()) return false;
-  if (event.shiftKey && selected >= 0) {
-    for (let n = Math.min(selected, index); n <= Math.max(selected, index); n++) selectedPhotos.add(items[n].id);
+  if (!await allowChange() || items[index]?.id !== id) return false;
+  if (review.active && toggle && selectedPhotos.has(id) && index !== selected) {
+    selectedPhotos.delete(id);
   } else {
-    selectedPhotos.clear();
-    selectedPhotos.add(items[index].id);
+    if (event.shiftKey && selected >= 0) {
+      for (let n = Math.min(selected, index); n <= Math.max(selected, index); n++) selectedPhotos.add(items[n].id);
+    } else if (!review.active) selectedPhotos.clear();
+    selectedPhotos.add(id);
+    selected = index;
   }
-  selected = index;
   ensureFilmVisible();
   updateSelection();
+  syncReview(fromFilm);
   draw();
   if (viewMode === 'loupe') displayPhoto();
   return true;
@@ -1488,7 +1496,11 @@ async function setViewMode(mode: ViewMode, changeAllowed = false, tilePreview: P
   if (mode === 'compare' || mode === 'survey') {
     if (selected >= 0) selectedPhotos.add(items[selected].id);
     if (selectedPhotos.size < 2 && items.length) {
-      if (selected === items.length - 1 && hasMore) await more();
+      if (selected === items.length - 1 && hasMore) {
+        const view = viewEpoch, intent = selectionIntent;
+        await more();
+        if (view !== viewEpoch || intent !== selectionIntent) return;
+      }
       const other = items[selected + 1] || items[selected - 1];
       if (other) selectedPhotos.add(other.id);
     }
@@ -1849,6 +1861,7 @@ document.addEventListener('gestureend', event => {
   pinchScale = null;
 }, { passive: false });
 async function navigate(delta: number, fromId: number | null = null) {
+  const intent = ++selectionIntent;
   let index = selected + delta;
   if (review.comparing) {
     const candidate = items.findIndex(item => item.id === (fromId ?? review.candidateId));
@@ -1857,7 +1870,7 @@ async function navigate(delta: number, fromId: number | null = null) {
   }
   const token = epoch;
   if (index >= items.length && hasMore) await more();
-  if (token !== epoch) return;
+  if (token !== epoch || intent !== selectionIntent) return;
   if (await selectPhoto(index) && viewMode === 'grid') {
     const { columns, rowHeight } = gridLayout();
     const top = Math.floor(selected / columns) * rowHeight;
@@ -2102,7 +2115,7 @@ async function pastePhotoSettings() {
 for (const type of ['pointerdown', 'focusin']) document.addEventListener(type, event => {
   const target = event.target as Element;
   if (target.closest('#roots .folder-row')) { selectionTarget = 'folders'; ++selectionIntent; }
-  else if (target.closest('#grid, #filmstrip, #viewer')) { selectionTarget = 'photos'; ++selectionIntent; }
+  else if (target.closest('#grid, #filmstrip, #viewer, #review-view')) { selectionTarget = 'photos'; ++selectionIntent; }
 }, true);
 document.addEventListener('keydown', event => {
   if (document.querySelector('dialog[open]') || photoExport.busy || !$('photo-menu').hidden || document.body.dataset.catalogBusy) return;
@@ -2161,7 +2174,8 @@ await listen<PreviewProgress>('preview-progress', event => {
 await listen('library-preview-failed', event => showError(errorText(event.payload)));
 await listen<number>('library-preview-updated', event => {
   const id = event.payload;
-  invalidatePhotoPreviews(new Set([id])); syncReview();
+  invalidatePhotoPreviews(new Set([id]));
+  review.refreshPreview(id);
   refreshColorResults();
   if (!develop.active && items[selected]?.id === id) displayPhoto();
 });
@@ -2400,7 +2414,7 @@ const preferences = createPreferences({
 });
 try {
   if (!needsCatalog) await startMcp({ invoke, listen, preferences, ready: catalogReady, state: mcpUiState, prepare: prepareMcpChange, workspace:mcpWorkspace,
-    busy: () => $('app-shell').inert || selectingAll || photoExport.busy || metadataDirty || saving || confirmingChange || importBusy() || develop.busy || Boolean(document.body.dataset.catalogBusy),
+    busy: () => $('app-shell').inert || selectingAll !== null || photoExport.busy || metadataDirty || saving || confirmingChange || importBusy() || develop.busy || Boolean(document.body.dataset.catalogBusy),
     async select(ids) {
       allFoldersSelected = false; selectionTarget = 'photos';
       aiIds = [...ids]; rootId = null; folderPath = null;

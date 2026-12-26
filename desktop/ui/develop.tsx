@@ -177,8 +177,16 @@ export function createDevelop({
       running = false;
     }
   }
-  const toneCurve = createToneCurve({get:()=>settings,begin:beginGesture,
-    change(fn){if(settings&&!leaving&&!exporting){fn(settings);changed();}},end:finishGesture,edit,blocked:()=>!settings||loading||leaving||exporting});
+  const toneCurve = createToneCurve({
+    get: () => settings,
+    change(fn) {
+      if (!settings || loading || leaving || exporting) return;
+      beginGesture(null, ['point_curves']);
+      fn(settings);
+      changed([]); // The curve draws its own handles. No slider values changed.
+    },
+    end: finishGesture, edit, blocked: () => !settings || loading || leaving || exporting,
+  });
   function wbField(key: 'raw_temperature'): 'raw_temperature' | 'raster_temperature';
   function wbField(key: 'raw_tint'): 'raw_tint' | 'raster_tint';
   function wbField(key: 'raw_temperature' | 'raw_tint') {
@@ -345,6 +353,7 @@ export function createDevelop({
         }
       }
     }
+    const wasBefore = before;
     before = false;
     if (!conflict) {
       saveFailed = false;
@@ -352,8 +361,8 @@ export function createDevelop({
     }
     clearTimeout(saveTimer);
     if (!conflict && !interacting && dirty()) saveTimer = setTimeout(save, 600);
-    if (controlKeys) {
-      flushSync(() => { for (const key of controlKeys) controls.get(key)?.sync(); });
+    if (controlKeys && !wasBefore) {
+      if (controlKeys.length) flushSync(() => { for (const key of controlKeys) controls.get(key)?.sync(); });
       buttons();
     } else sync();
     // A drag may produce input faster than a frame can render. Present its drafts in
@@ -877,8 +886,8 @@ export function createDevelop({
     } catch (failure) { if (selection === epoch) { loading = false; status(t("現像設定を取得できません")); error(failure); buttons(); } }
   }
   function save() {
-    clearTimeout(saveTimer);
     finishGesture();
+    clearTimeout(saveTimer);
     if (saveTask) return saveTask;
     if (conflict) return Promise.resolve(false);
     if (!item || !settings || (!dirty() && !pendingSync)) return Promise.resolve(true);
@@ -891,6 +900,7 @@ export function createDevelop({
           if (selection !== epoch || !settings) return false;
           if (!pendingSync && dirty() && !interacting) {
             finishGesture();
+            clearTimeout(saveTimer);
             const step = pendingStep;
             const snapshot = clone(settings), savedRecipe = {settings: snapshot, defaults: defaults!};
             const autoSync = tools.prepareAutoSync(baseline!, snapshot);
@@ -1120,7 +1130,7 @@ export function createDevelop({
     if (!(event.metaKey || event.ctrlKey)) return;
     const key = event.key.toLowerCase();
     if (key === 's') { event.preventDefault(); save(); }
-    if (key === 'z' && !(event.target as Element).matches('input,textarea')) { event.preventDefault(); $(event.shiftKey ? 'develop-redo' : 'develop-undo').click(); }
+    if (key === 'z' && !(event.target as Element).matches('input:not([type=range]),textarea')) { event.preventDefault(); $(event.shiftKey ? 'develop-redo' : 'develop-undo').click(); }
   });
   document.addEventListener('keydown', event => {
     if (grayMode !== 'off' && event.key === 'Escape' && !document.querySelector('dialog[open]')) {

@@ -680,7 +680,6 @@ async function run() {
                   raw:window.rawFixture ? {as_shot:[4668.35,22.3]} : null},
               };
             }
-            if (command === 'export_develop') return '/exports/edited.jpg';
             if (command === 'invalidate_library_preview') { jpegPreviews.add(args.id); return; }
             if (command === 'refresh_library_preview') {
               if (window.failLibraryRefresh) throw Error('Injected library refresh failure');
@@ -2433,6 +2432,21 @@ async function run() {
     const curveRecipe=await page.evaluate(async()=>(await __TAURI__.core.invoke('get_develop',{id:1})).settings);
     assert.equal(curveRecipe.point_curves[0].length,3);
     assert.ok(Math.abs(curveRecipe.point_curves[0][1][0]-.42)<.02);
+    // A save can finish partway through a drag. Losing capture ends the next edit.
+    const curve = page.locator('.tone-curve');
+    const movePoint = x => page.mouse.move(curveBox.x + curveBox.width * x, curveBox.y + curveBox.height * .3);
+    await movePoint(.42);
+    await page.mouse.down();
+    await movePoint(.48);
+    await page.keyboard.press('Control+s');
+    await page.waitForFunction(() => document.querySelector('#develop-status').textContent === '保存済み');
+    await curve.evaluate(node => node.addEventListener('pointermove', e => node.releasePointerCapture(e.pointerId), {once:true}));
+    await movePoint(.54);
+    await movePoint(.6);
+    await page.mouse.up();
+    await page.waitForFunction(() => document.querySelector('#develop-status').textContent === '保存済み');
+    const savedPoint = await page.evaluate(() => calls.findLast(c => c.command === 'save_develop').args.settings.point_curves[0][1]);
+    assert.ok(Math.abs(savedPoint[0] - .54) < .02, 'hovering after capture loss must not move the saved point');
     // A new gesture supersedes a slow original-size render without displaying its stale result.
     await page.evaluate(() => { delete window.releaseOriginalLoad; window.originalLoadFinished = false; window.holdOriginalLoad = true; });
     await page.click('#high-quality');
@@ -2643,9 +2657,14 @@ async function run() {
     await page.selectOption('#rating-mode','lte');
     assert.equal(await page.inputValue('#rating-mode'),'lte');
     await page.click('#filter-tabs [data-mode="none"]');
-    await page.click('#grid-view');await page.click('#filter-tabs [data-mode="metadata"]');
+    await page.click('#grid-view');
+    const beforeFacets = await page.evaluate(() => calls.length);
+    await page.click('#filter-tabs [data-mode="metadata"]');
     await page.waitForFunction(()=>document.querySelectorAll('.metadata-column .facet-row').length>=8);
     assert.equal(await page.locator('.metadata-column').count(),4);
+    await page.waitForFunction(() => !document.querySelector('#metadata-index').disabled);
+    assert.equal(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'metadata_facets').length, beforeFacets), 4,
+      'an empty indexing pass must not reload the same four columns');
     const indexingScope = await page.evaluate(() => calls.filter(c => c.command === 'index_metadata_batch').at(-1).args.query);
     const searchScope = await page.evaluate(() => calls.filter(c => c.command === 'search').at(-1).args.query);
     assert.deepEqual(indexingScope, {root_id:searchScope.root_id, folder:searchScope.folder});
@@ -2951,8 +2970,10 @@ async function run() {
     assert.deepEqual(failures, []);
     console.log(JSON.stringify({ checks: ['MCP settings, modal and unsaved guards, off-page selection, attributes, development and expired requests', 'portrait and landscape thumbnails fit immediately with stable preview upgrades', 'new folder scans only its own root, clears filters and selects imported photos', 'LRC metadata columns, folder-scoped indexing and cancellation, rating comparisons and reject flag', 'movable smooth tone curve persisted', 'reference layout', 'loupe/grid keyboard navigation', 'virtual filmstrip and grid', 'nested folders and counts', 'file format filtering consolidated into metadata, reset and unsaved-edit protection', 'unsaved and failed-save protection', 'annotation persistence and search', 'ratings and filter', 'library uses stored 1600px previews; development requests originals', 'metadata/navigation races', 'filmstrip paging past 200 photos', 'failed thumbnail retry', '900px and 1320px layouts', 'development recipe sliders, stale renders, undo/redo, before comparison', 'development autosave failure blocks navigation and close', 'library/develop context-menu export, settings, cancellation, failures and modal guards', 'saved thumbnail race and targeted invalidation', 'crop reset bounds', 'debounced autosave and edits during an in-flight save', 'flush before photo selection, catalog snapshot and normal close', 'catalog file location and copy controls', 'persistent gesture history and nondestructive restore', 'catalog switch flush, cancellation, failure and restart isolation', 'direct crop and local mask gestures, persistent presets and snapshots, before comparison, multi-selection sync and batch export'], preview_fit_checks: previewFitChecks, cached_tiles_ms: Math.round(cacheMilliseconds), page_errors: failures }, null, 2));
   } finally {
-    if (browser) await browser.close();
     server.close();
+    // Local port watchers may connect without sending an HTTP request.
+    server.closeAllConnections();
+    if (browser) await browser.close();
   }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

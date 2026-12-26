@@ -73,10 +73,32 @@ module.exports = async function testSliderScroll(page, url) {
   await page.keyboard.press('Home');
   const beforeKey = Number(await slider.inputValue());
   await page.keyboard.press('ArrowRight');
-  assert.ok(Number(await slider.inputValue()) > beforeKey, 'keyboard adjustment must remain available');
+  const afterKey = Number(await slider.inputValue());
+  assert.ok(afterKey > beforeKey, 'keyboard adjustment must remain available');
+  for (const [key, expected] of [['Control+z', beforeKey], ['Control+Shift+z', afterKey]]) {
+    await page.keyboard.press(key);
+    assert.equal(Number(await slider.inputValue()), expected, 'history works while the range is focused');
+    assert.equal(Number(await page.inputValue('#develop-exposure-value')), expected);
+  }
   await page.fill('#develop-exposure-value', '0.25');
   await page.locator('#develop-exposure-value').blur();
   await page.waitForFunction(() => calls.some(c => c.command === 'save_develop' && c.args.settings.exposure === .25));
+  const saveStart = await slider.evaluate(node => {
+    window.failDevelopSave = true;
+    const start = calls.length;
+    node.value = '0.5';
+    node.dispatchEvent(new Event('input', {bubbles:true}));
+    node.dispatchEvent(new KeyboardEvent('keydown', {key:'s', ctrlKey:true, bubbles:true}));
+    return start;
+  });
+  await page.waitForFunction(() => document.querySelector('#develop-status').textContent.includes('保存できません'));
+  await page.waitForTimeout(700); // Finishing an active gesture normally schedules a save after 600 ms.
+  assert.equal(await page.evaluate(start => calls.slice(start).filter(c => c.command === 'save_develop').length, saveStart), 1);
+  assert.equal(await slider.inputValue(), '0.5');
+  await page.evaluate(() => { window.failDevelopSave = false; });
+  await page.click('#develop-save');
+  await page.waitForFunction(() => document.querySelector('#develop-status').textContent === '保存済み');
+  assert.equal(await page.evaluate(() => calls.findLast(c => c.command === 'save_develop').args.settings.exposure), .5);
   assert.equal(await slider.evaluate(node => getComputedStyle(node).touchAction), 'none', 'touch dragging must adjust the slider without panning');
   console.log('Slider scroll: drag, wheel suppression/recovery, cancellation, focus loss, keyboard and numeric input passed.');
 };

@@ -112,7 +112,7 @@ export function createLibraryFilters({
         {(['text', 'attribute', 'metadata', 'color', 'none'] as const).map((key, index) => <button key={key} data-mode={key} aria-pressed={mode === key} onClick={() => setMode(key)}>{[t('テキスト'), t('属性'), t('メタデータ'), t('色検索'), t('なし')][index]}</button>)}
       </nav><span id="filter-summary">{custom ? t('カスタムフィルター') : t('絞り込みなし')}</span>
       <div id="metadata-index-status" hidden={mode !== 'metadata'}><span id="metadata-index-message" />
-        <button id="metadata-index" aria-label={t('メタデータを更新')} title={t('メタデータを更新')} onClick={() => { void index(); }}>↻</button>
+        <button id="metadata-index" aria-label={t('メタデータを更新')} title={t('メタデータを更新')} onClick={() => { void index(true); }}>↻</button>
         <button id="metadata-index-cancel" hidden onClick={() => { stop = true; restart = false; invoke('cancel_metadata_index').catch(error); }}>{t('中止')}</button>
       </div>
     </>);
@@ -161,6 +161,7 @@ export function createLibraryFilters({
     if (value === "none") {
       clear();
       refresh();
+      return;
     }
     sync();
     if (value === "color") void indexColors();
@@ -186,7 +187,7 @@ export function createLibraryFilters({
           invoke("metadata_facets", { query: request, field: c.field }),
         ),
       );
-      if (token !== serial) return;
+      if (token !== serial || mode !== "metadata") return;
       columns.forEach((column, index) => {
         const field = column.field,
           rows = values[index],
@@ -222,10 +223,10 @@ export function createLibraryFilters({
         column.view!.render(content);
       });
     } catch (failure) {
-      if (token === serial) error(failure);
+      if (token === serial && mode === "metadata") error(failure);
     }
   }
-  async function index() {
+  async function index(manual = false) {
     if (indexing) return;
     const scope = currentScope();
     indexedScope = JSON.stringify(scope);
@@ -234,6 +235,7 @@ export function createLibraryFilters({
     restart = false;
     let processed = 0,
       failed = 0;
+    let lastRefresh = performance.now();
     $("metadata-index").disabled = true;
     $("metadata-index-cancel").hidden = false;
     try {
@@ -246,9 +248,14 @@ export function createLibraryFilters({
         remaining = result.remaining;
         $("metadata-index-message").textContent =
           t("{0}枚の索引を更新{1}", processed, failed ? t("・{0}枚は取得不可", failed) : "");
-        await loadFacets();
+        // Each column scans the catalog. Keep progress live without rescanning every batch.
+        if (remaining && !stop && performance.now() - lastRefresh >= 2000) {
+          await loadFacets();
+          lastRefresh = performance.now();
+        }
       }
-      if (processed && !stop) await refresh();
+      if (processed && !stop && Object.values(filters.metadata).some(values => values.length)) await refresh();
+      else if (!restart && (processed || manual)) await loadFacets();
       $("metadata-index-message").textContent = stop
         ? t("索引更新を中止しました")
         : t("索引更新済み{0}", failed ? t("（{0}枚は取得不可）", failed) : "");
@@ -286,7 +293,7 @@ export function createLibraryFilters({
     refresh() {
       sync();
       loadFacets();
-      if (mode === "metadata" && indexedScope !== JSON.stringify(currentScope())) {
+      if ((indexing || mode === "metadata") && indexedScope !== JSON.stringify(currentScope())) {
         if (indexing) {
           stop = true;
           restart = true;

@@ -71,5 +71,45 @@ module.exports = async function testPresetSwitch(page, url) {
   await preset('鮮やか').click();
   assert.deepEqual(await settings(), {...vivid, exposure:1.25, curves:[vivid.curves[0], redCurve, ...vivid.curves.slice(2)]},
     'Legacy monochrome and inverted master must clear while the red curve survives');
-  console.log('Preset switching passed: mono, vivid, negative, film looks, saved settings and undo/redo.');
+
+  const commands = page.locator('#presets-panel .recipe-commands button');
+  const name = page.locator('#recipe-name');
+  await commands.first().click();
+  await name.fill('Draft');
+  await preset('モノクロ・コントラスト').click();
+  assert.equal(await isMono(), true, 'Choosing a preset while creating one must still apply it');
+  assert.equal(await name.inputValue(), 'Draft', 'Applying a preset must preserve the new name');
+
+  const hold = operation => page.evaluate(operation => {
+    const core = __TAURI__.core, invoke = core.invoke;
+    core.invoke = async (command, args) => {
+      if ((command === 'develop_workflow' ? args.request.action : command) !== operation) return invoke(command, args);
+      core.invoke = invoke;
+      const file = await new Promise(resolve => { window.releasePreset = resolve; });
+      return command === 'preset_file' ? file : invoke(command, args);
+    };
+  }, operation);
+  await hold('store');
+  await page.click('#preset-save');
+  assert.ok(await page.isDisabled('#preset-save'), 'A double click must not store a duplicate');
+  await commands.last().click();
+  await preset('鮮やか').click();
+  assert.equal(await isMono(), true, 'Managing a preset must not apply it');
+  await preset('露光量のみ').click();
+  assert.equal(await name.inputValue(), '露光量のみ');
+  await name.fill('Rename draft');
+  await page.evaluate(() => window.releasePreset());
+  await preset('Draft').waitFor();
+  assert.ok(await page.isVisible('#preset-rename'), 'The pending save must leave Manage open');
+  assert.equal(await preset('露光量のみ').getAttribute('aria-pressed'), 'true');
+  assert.equal(await name.inputValue(), 'Rename draft');
+
+  await hold('preset_file');
+  await page.click('#preset-import');
+  await commands.first().click();
+  await name.fill('Next draft');
+  await page.evaluate(() => window.releasePreset({exposure:2}));
+  await preset('Rename draft').waitFor();
+  assert.equal(await name.inputValue(), 'Next draft');
+  console.log('Preset switching passed: mono, vivid, negative, film looks, saved settings, undo/redo and editing during save.');
 };
