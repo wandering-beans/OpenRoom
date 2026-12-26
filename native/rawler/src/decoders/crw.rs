@@ -3,6 +3,8 @@ use crate::decoders::*;
 use crate::decompressors::ljpeg::huffman::*;
 use crate::decompressors::packed::*;
 use crate::formats::ciff::*;
+use crate::formats::tiff::Rational;
+use crate::lens::LensResolver;
 use crate::pumps::BitPump;
 use crate::pumps::BitPumpJPEG;
 
@@ -103,9 +105,45 @@ impl<'a> Decoder for CrwDecoder<'a> {
   }
 
   fn raw_metadata(&self, _file: &RawSource, __params: &RawDecodeParams) -> Result<RawMetadata> {
-    // TODO: Add EXIF info
-    let exif = Exif::default();
-    Ok(RawMetadata::new(&self.camera, exif))
+    // CIFF stores a signed clockwise angle, independent of the lens settings.
+    let orientation = self.ciff.find_entry(CiffTag::ImageInfo).filter(|v| v.count >= 4).and_then(|info| {
+      match (info.get_u32(3) as i32).rem_euclid(360) {
+        0 => Some(1),
+        90 => Some(6),
+        180 => Some(3),
+        270 => Some(8),
+        _ => None,
+      }
+    });
+    let mut exif = Exif { orientation, ..Exif::default() };
+    let Some(settings) = self.ciff.find_entry(CiffTag::CameraSettings).filter(|s| s.count > 25) else {
+      return Ok(RawMetadata::new(&self.camera, exif));
+    };
+    let units = settings.get_u32(25);
+    if units != 0 && settings.get_u32(23) == settings.get_u32(24) {
+      exif.focal_length = Some(Rational { n: settings.get_u32(23), d: units });
+    }
+    if let Some(shot) = self.ciff.find_entry(CiffTag::ShotInfo).filter(|s| s.count > 21) {
+      let aperture = shot.get_u32(21);
+      if (1..=400).contains(&aperture) {
+        exif.fnumber = Some(Rational { n: (1000.0 * (aperture as f32 / 64.0).exp2()).round() as u32, d: 1000 });
+      }
+    }
+    let lens = LensResolver::new()
+      .with_camera(&self.camera)
+      .with_lens_id((settings.get_u32(22), 0))
+      .with_focal_len(exif.focal_length)
+      .with_mounts(&["ef-mount".into()])
+      .resolve();
+    Ok(RawMetadata::new_with_lens(&self.camera, exif, lens.cloned()))
+  }
+
+  fn preview_image(&self, _file: &RawSource, params: &RawDecodeParams) -> Result<Option<image::DynamicImage>> {
+    let Some(jpeg) = self.ciff.find_entry(CiffTag::JpegFromRaw).filter(|_| params.image_index == 0) else {
+      return Ok(None);
+    };
+    image::load_from_memory_with_format(&jpeg.data, image::ImageFormat::Jpeg)
+      .map(Some).map_err(|err| RawlerError::DecoderFailed(format!("CRW preview: {err}")))
   }
 
   fn format_hint(&self) -> FormatHint {
@@ -136,13 +174,17 @@ impl<'a> CrwDecoder<'a> {
     }
     if let Some(cinfo) = self.ciff.find_entry(CiffTag::ColorInfo1) {
       if cinfo.count == 768 {
-        // D30
-        return Ok([
-          1024.0 / (cinfo.get_force_u16(36) as f32),
-          1024.0 / (cinfo.get_force_u16(37) as f32),
-          1024.0 / (cinfo.get_force_u16(38) as f32),
-          1024.0 / (cinfo.get_force_u16(39) as f32),
-        ]);
+        // The EOS D30 records preset multipliers separately from its automatic
+        // measurement. ShotInfo selects daylight, cloudy, tungsten, fluorescent or flash.
+        let mode = self.ciff.find_entry(CiffTag::ShotInfo).filter(|s| s.count > 7).map(|s| s.get_usize(7));
+        let offset = match mode {
+          Some(preset @ 1..=5) => 2 + 4 * (preset - 1),
+          // With auto WB selected the four saved multipliers describe the
+          // previous manual setting. Let development estimate the illuminant.
+          Some(0) => return Ok([f32::NAN; 4]),
+          _ => 36,
+        };
+        return Ok(std::array::from_fn(|i| 1024.0 / cinfo.get_force_u16(offset + i).max(1) as f32));
       }
       let off = self.camera.param_usize("wb_offset").unwrap_or(0);
       let key: [u16; 2] = if self.camera.find_hint("wb_mangle") { [0x410, 0x45f3] } else { [0, 0] };

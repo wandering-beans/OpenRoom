@@ -13,6 +13,9 @@ on:
       - .github/workflows/ubuntu-release-build.yml
       - crates/develop-core/**
       - scripts/build-ubuntu.sh
+      - scripts/camera_data.py
+      - scripts/lensfun_data.py
+      - native/camera/**
       - crates/noise-reduction/**
       - scripts/test-ai-denoise-worker.py
       - desktop/src/ai_denoise*
@@ -30,8 +33,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_RELEASE_LTO: thin
-      PKG_CONFIG_PATH: ${{ github.workspace }}/.tools/linux-deps/lib/pkgconfig
-      LD_LIBRARY_PATH: ${{ github.workspace }}/.tools/rtengine/build-linux:${{ github.workspace }}/.tools/linux-deps/lib
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -43,14 +44,12 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y ninja-build cmake libgtkmm-3.0-dev libfftw3-dev libiptcdata0-dev liblensfun-dev libinih-dev libbrotli-dev gettext libexpat1-dev liblcms2-dev librsvg2-dev libraw-dev libheif-dev libheif-plugin-aomenc libheif-plugin-dav1d libheif-plugin-libde265 libaom-dev libdav1d-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev libdbus-1-dev patchelf libfuse2t64 libtool automake nasm glslang-tools libvulkan-dev mesa-vulkan-drivers
+          sudo apt-get install -y librsvg2-dev libheif-dev libheif-plugin-aomenc libheif-plugin-dav1d libheif-plugin-libde265 libaom-dev libdav1d-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libssl-dev libdbus-1-dev patchelf libfuse2t64 libtool automake nasm glslang-tools libvulkan-dev mesa-vulkan-drivers
           df -h .
       - uses: actions/cache@v4
         with:
-          path: |
-            .tools/rtengine
-            .tools/linux-deps
-          key: ubuntu24-rtengine-${{ hashFiles('scripts/build-ubuntu.sh', 'scripts/build-rtengine.py', 'native/rtengine/**') }}
+          path: .tools/camera.zip
+          key: camera-data-${{ hashFiles('scripts/camera_data.py', 'licenses/profile-notices.json', 'native/camera/source.json') }}
       - name: Verify Vulkan color output against the shared CPU renderer
         run: |
           shader="$RUNNER_TEMP/color.spv"
@@ -58,7 +57,7 @@ jobs:
           spirv-val --target-env vulkan1.0 "$shader"
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -f "$VK_ICD_FILENAMES"
-          OPENROOM_TEST_VULKAN_CPU=1 cargo test --release --locked --manifest-path crates/develop-core/Cargo.toml --no-default-features --features vulkan --lib color::gpu::tests -- --include-ignored --test-threads=1 --nocapture
+          OPENROOM_TEST_VULKAN_CPU=1 cargo test --release --locked --manifest-path crates/develop-core/Cargo.toml --no-default-features --features vulkan --lib -- color::gpu::tests camera_calibration_gpu --include-ignored --test-threads=1 --nocapture
       - run: npm ci --prefix desktop
       - run: npm --prefix desktop run test:unit
       - run: python3 scripts/test-package-update.py
@@ -66,7 +65,9 @@ jobs:
         run: bash scripts/build-ubuntu.sh
       - name: Test shared development pipeline
         run: |
-          python3 scripts/test-rtengine-contract.py .tools/rtengine/build-linux/libopenroom_rtengine.so
+          image=$(realpath dist/ubuntu/*.AppImage)
+          (cd "$RUNNER_TEMP" && "$image" --appimage-extract >/dev/null)
+          python3 scripts/test-raw-engine.py "$RUNNER_TEMP/squashfs-root/AppRun" --packaged
           python3 scripts/test-highlight-recovery.py target/release/openroom-desktop
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -f "$VK_ICD_FILENAMES"
@@ -110,10 +111,10 @@ jobs:
           chmod +x *.AppImage
           image=$(realpath *.AppImage)
           "$image" --appimage-extract >/dev/null
-          test -s squashfs-root/usr/share/openroom/rtengine/camconst.json
+          test -s squashfs-root/usr/share/openroom/camera.zip
           test -s squashfs-root/usr/share/doc/openroom/LICENSE
           test ! -e squashfs-root/usr/share/openroom/ai-denoise
-          test -s squashfs-root/usr/lib/libopenroom_rtengine.so
+          test ! -e squashfs-root/usr/lib/libopenroom_rtengine.so
           squashfs-root/usr/bin/openroomctl --version
           export APPIMAGE_EXTRACT_AND_RUN=1
           mkdir -p /tmp/写真
@@ -124,7 +125,7 @@ jobs:
           python3 -c 'import json; m=json.load(open("/tmp/denoise.json")); assert m["tiles"] == 0 and m["provider"] == "analytic", m'
           test -s /tmp/denoise/result.dng
           "$image" --develop-base /tmp/写真/nikon.nef /tmp/base.tif 1600 > /tmp/base.json
-          python3 -c 'import json; d=json.load(open("/tmp/base.json")); assert d["source_kind"] == "raw-rtengine-linear" and max(d["width"], d["height"]) == 1600, d'
+          python3 -c 'import json; d=json.load(open("/tmp/base.json")); assert d["source_kind"] == "raw-fast-linear" and max(d["width"], d["height"]) == 1600, d'
           sha256sum -c - <<< "$NEF_SHA  /tmp/写真/nikon.nef"
           export AE_DATA_DIR=/tmp/openroom-catalog
           xvfb-run -a dbus-run-session -- bash -c '"$1" & pid=$!; sleep 12; kill -0 "$pid" && kill "$pid"' -- "$image"

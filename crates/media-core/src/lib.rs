@@ -311,7 +311,70 @@ fn validate_photoshop_composite(bytes: &[u8]) -> Result<()> {
 
 /// Camera-rendered reference only; never substitute a sensor decode for a missing JPEG.
 pub fn embedded_raw_preview(path: &Path) -> Result<DynamicImage> {
-    Ok(raw(path, 1600, false)?.0.thumbnail(256, 256))
+    let (image, _, orientation) = decode_raw(path, 1600, false)?;
+    Ok(camera_reference(image, orientation))
+}
+
+fn camera_reference(mut image: DynamicImage, orientation: Orientation) -> DynamicImage {
+    use image::GenericImageView;
+
+    // Match image::thumbnail's box boundaries. Flipping after rounding would shift the samples.
+    fn spans(size: u32, scale: f64, flip: bool) -> Vec<std::ops::Range<usize>> {
+        let count = (f64::from(size) * scale).round().max(1.) as usize;
+        let ratio = size as f32 / count as f32;
+        let size = size as usize;
+        (0..count)
+            .map(|i| {
+                let start = i as f32 * ratio;
+                let first = (start.ceil() as usize).min(size - 1);
+                let end = ((start + ratio).ceil() as usize).min(size);
+                if flip {
+                    size - end..size - first
+                } else {
+                    first..end
+                }
+            })
+            .collect()
+    }
+
+    // JPEG's 16-bit dimension limit keeps each RGB8 box sum within u32.
+    let (w, h) = image.dimensions();
+    let edge = w.max(h);
+    let Some(rgb) = image
+        .as_rgb8()
+        .filter(|_| w.min(h) > 0 && (256..=u16::MAX.into()).contains(&edge))
+    else {
+        image.apply_orientation(orientation);
+        return image.thumbnail(256, 256);
+    };
+    let (swap, flip_x, flip_y) =
+        rawler::decoders::Orientation::from_u16(orientation.to_exif().into()).to_flips();
+    let scale = 256. / f64::from(edge);
+    let cols = spans(w, scale, flip_x);
+    let rows = spans(h, scale, flip_y);
+    let mut small = rgb.buffer_with_dimensions(cols.len() as u32, rows.len() as u32);
+    let pixels = rgb.as_raw().as_chunks::<3>().0;
+    for (row, ys) in small.rows_mut().zip(rows) {
+        for (pixel, xs) in row.zip(&cols) {
+            let n = (xs.len() * ys.len()) as u32;
+            let mut sum = [n / 2; 3];
+            for y in ys.clone() {
+                let offset = y * w as usize;
+                for p in &pixels[offset + xs.start..offset + xs.end] {
+                    for c in 0..3 {
+                        sum[c] += u32::from(p[c]);
+                    }
+                }
+            }
+            pixel.0 = sum.map(|s| (s / n) as u8);
+        }
+    }
+    let mut result = DynamicImage::ImageRgb8(small);
+    if swap {
+        // The spans already handled both flips. Only the small image needs transposing.
+        result.apply_orientation(Orientation::Rotate90FlipH);
+    }
+    result
 }
 
 /// A temporary grid image. A missing camera image must never trigger a second sensor decode.
@@ -323,6 +386,16 @@ pub fn camera_thumbnail(path: &Path) -> Result<image::RgbaImage> {
 }
 
 fn raw(path: &Path, bound: u32, allow_develop: bool) -> Result<(DynamicImage, &'static str)> {
+    let (mut image, kind, orientation) = decode_raw(path, bound, allow_develop)?;
+    image.apply_orientation(orientation);
+    Ok((image, kind))
+}
+
+fn decode_raw(
+    path: &Path,
+    bound: u32,
+    allow_develop: bool,
+) -> Result<(DynamicImage, &'static str, Orientation)> {
     use rawler::{decoders::RawDecodeParams, imgop::develop::RawDevelop, rawsource::RawSource};
     let source = if bound <= 1600 { RawSource::new_preview(path)? } else { RawSource::new(path)? };
     let decoder = rawler::get_decoder(&source).context("RAW camera/encoding is not supported")?;
@@ -359,7 +432,7 @@ fn raw(path: &Path, bound: u32, allow_develop: bool) -> Result<(DynamicImage, &'
         image = None;
     }
     let kind;
-    let mut image = if let Some(image) = image {
+    let image = if let Some(image) = image {
         kind = "raw-embedded";
         image
     } else {
@@ -384,8 +457,7 @@ fn raw(path: &Path, bound: u32, allow_develop: bool) -> Result<(DynamicImage, &'
                 .context("RAW development failed")
         })?
     };
-    image.apply_orientation(orientation);
-    Ok((image, kind))
+    Ok((image, kind, orientation))
 }
 
 fn heif(path: &Path, bound: u32, max_edge: Option<u32>) -> Result<DynamicImage> {
@@ -464,6 +536,45 @@ mod tests {
     }
 
     #[test]
+    fn cr3_and_nef_camera_modes_keep_their_sensor_calibration() {
+        use rawler::imgop::xyz::Illuminant;
+        let cameras = rawler::global_loader().get_cameras();
+        for (make, model, modes, pattern) in [
+            ("Canon", "Canon EOS R1", &["raw", "craw"][..], "RGGB"),
+            ("Canon", "Canon EOS Ra", &["raw", "craw"], "RGGB"),
+            ("NIKON CORPORATION", "NIKON D1H", &["12bit"], "BGGR"),
+            ("NIKON CORPORATION", "NIKON D810A", &["12bit", "14bit"], "RGGB"),
+        ] {
+            for &mode in modes {
+                let key = (make.into(), model.into(), mode.into());
+                let camera = cameras.get(&key).unwrap_or_else(|| panic!("Missing {key:?}"));
+                assert_eq!(camera.cfa.name, pattern, "{key:?}");
+                let matrix = &camera.color_matrix[&Illuminant::D65];
+                assert_eq!(matrix.len(), 9, "{key:?}");
+                assert!(matrix.iter().all(|x| x.is_finite()), "{key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn camera_reference_matches_orient_then_thumbnail() {
+        let mut rgb = image::RgbImage::from_fn(731, 503, |x, y| {
+            image::Rgb([x as u8, (x ^ y) as u8, (x * 19 + y * 31) as u8])
+        });
+        rgb.set_color_space(image::metadata::Cicp::DISPLAY_P3)
+            .unwrap();
+        let image = DynamicImage::ImageRgb8(rgb);
+        for exif in 1..=8 {
+            let orientation = Orientation::from_exif(exif).unwrap();
+            let mut expected = image.clone();
+            expected.apply_orientation(orientation);
+            let actual = camera_reference(image.clone(), orientation);
+            assert_eq!(actual.color_space(), expected.color_space());
+            assert!(actual == expected.thumbnail(256, 256), "EXIF {exif}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires AE_RAW_ASSETS containing the public camera fixtures"]
     fn camera_references_use_embedded_images_across_manufacturers() {
         let directory = std::path::PathBuf::from(std::env::var_os("AE_RAW_ASSETS").unwrap());
@@ -487,7 +598,10 @@ mod tests {
                 dimensions,
                 "{name}"
             );
-            assert!(embedded_raw_preview(&path).unwrap().width() <= 256);
+            assert!(
+                embedded_raw_preview(&path).unwrap() == reference.thumbnail(256, 256),
+                "{name}"
+            );
         }
     }
 
@@ -511,7 +625,7 @@ mod tests {
         let dir = std::env::var("AE_RAW_ASSETS").unwrap();
         let out = tempfile::tempdir().unwrap();
         let mut formats = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(dir).unwrap() {
+        for (index, entry) in std::fs::read_dir(dir).unwrap().enumerate() {
             let path = entry.unwrap().path();
             if !path.is_file() {
                 continue;
@@ -530,7 +644,8 @@ mod tests {
             let before = std::fs::read(&path).unwrap();
             for size in [384, 4096] {
                 let start = std::time::Instant::now();
-                let result = render(&path, &out.path().join(format!("{ext}-{size}.png")), size)
+                let output = out.path().join(format!("{index}-{size}.png"));
+                let result = render(&path, &output, size)
                     .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
                 assert!(
                     result.render_width <= size as usize && result.render_height <= size as usize
@@ -539,6 +654,21 @@ mod tests {
                 assert!(
                     result.render_width <= result.width && result.render_height <= result.height
                 );
+                // The public F828 capture omits white balance. Unity gains give
+                // the high-resolution RGBE render a strong green cast.
+                if size == 4096 && path.ends_with("Sony - DSC-F828 - 4_3.SRF") {
+                    let camera = embedded_raw_preview(&path).unwrap().into_rgb8();
+                    let frame = image::open(&output)
+                        .unwrap()
+                        .thumbnail_exact(camera.width(), camera.height())
+                        .into_rgb8();
+                    let error: u64 = frame
+                        .iter()
+                        .zip(camera.iter())
+                        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                        .sum();
+                    assert!(error < 18 * camera.len() as u64, "RGBE white balance");
+                }
                 println!(
                     "{} size={} elapsed_ms={:.1} {:?}",
                     path.file_name().unwrap().to_string_lossy(),

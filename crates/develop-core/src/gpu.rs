@@ -1,4 +1,4 @@
-//! Native GPU compute accelerates the existing pointwise color transform; unsupported inputs stay on the CPU.
+//! GPU dispatch for RAW projection, camera calibration and display color.
 use super::*;
 use image::Rgba32FImage;
 use std::sync::OnceLock;
@@ -15,10 +15,15 @@ struct MaskParameters {
 enum Frame<'a> {
     InPlace(&'a mut Rgba32FImage),
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    Preview(&'a Rgba32FImage, &'a mut image::RgbaImage, &'a mut [[u32; 256]; 3]),
+    Preview(
+        &'a Rgba32FImage,
+        &'a mut image::RgbaImage,
+        &'a mut [[u32; 256]; 3],
+    ),
 }
 
 #[repr(C, align(16))]
+#[derive(Default)]
 struct Parameters {
     dimensions_flags: [u32; 4],
     gains: [f32; 4],
@@ -36,10 +41,8 @@ struct Parameters {
 }
 const _: () = assert!(std::mem::size_of::<Parameters>() == 32 * 16);
 unsafe extern "C" {
-    #[cfg(all(target_os = "windows", feature = "rtengine"))]
+    #[cfg(target_os = "windows")]
     fn openroom_d3d_release_input();
-    #[cfg_attr(target_os = "macos", link_name = "openroom_metal_color")]
-    #[cfg_attr(target_os = "windows", link_name = "openroom_d3d_color")]
     fn openroom_gpu_color(
         pixels: *mut f32,
         pixel_bytes: usize,
@@ -62,7 +65,7 @@ unsafe extern "C" {
         #[cfg(target_os = "linux")] allow_test_cpu_device: bool,
     ) -> bool;
 }
-#[cfg(all(target_os = "windows", feature = "rtengine"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn release_input() {
     // The bridge serializes release with any active dispatch.
     unsafe { openroom_d3d_release_input() }
@@ -71,23 +74,288 @@ fn padded(v: [f32; 3]) -> [f32; 4] {
     [v[0], v[1], v[2], 0.]
 }
 
+#[cfg(target_os = "macos")]
+const METAL_SHADER: &str = concat!(
+    include_str!("../native/mask_weight.h"),
+    "\n",
+    include_str!("../native/camera.h"),
+    "\n",
+    include_str!("../native/color.metal"),
+    "\n",
+    include_str!("../native/sensor.metal")
+);
+
+fn transfer_table() -> &'static [f32] {
+    // Reuse the CPU transfer samples, including their interpolation and extended-range behavior.
+    static TRANSFER: OnceLock<Vec<f32>> = OnceLock::new();
+    TRANSFER.get_or_init(|| {
+        let samples = (0..=4096)
+            .map(|i| linear(i as f32 / 4096.))
+            .chain((0..=65536).map(|i| srgb(i as f32 / 65536.)))
+            .collect::<Vec<_>>();
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            // D3D's approximate pow loses color precision when HDR channels nearly cancel.
+            // Sample the CPU transfer above white as well; keep the Metal table unchanged.
+            let mut samples = samples;
+            samples.extend((0..=65536).map(|i| linear(1. + i as f32 * (63. / 65536.))));
+            samples.extend((0..=65536).map(|i| srgb(1. + (i as f32 / 1024.).powi(2))));
+            samples
+        }
+        #[cfg(target_os = "macos")]
+        samples
+    })
+}
+
+pub(crate) fn disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var("OPENROOM_DISABLE_GPU").as_deref() == Ok("1"))
+}
+
+// Compile the shared pipelines during the first sensor decode. Other callers
+// still initialize lazily, and the same CPU fallback handles a missing device.
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_metal() {
+    unsafe extern "C" {
+        fn openroom_metal_prepare(source: *const u8, bytes: usize, tables: *const f32, size: usize);
+    }
+    static PREPARE: std::sync::Once = std::sync::Once::new();
+    if !disabled() {
+        PREPARE.call_once(|| {
+            let _time = crate::timing::start("metal-prepare");
+            let table = transfer_table();
+            // SAFETY: both buffers have static storage, and lengths are in bytes.
+            unsafe {
+                openroom_metal_prepare(
+                    METAL_SHADER.as_ptr(),
+                    METAL_SHADER.len(),
+                    table.as_ptr(),
+                    std::mem::size_of_val(table),
+                )
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[repr(u32)]
+pub(crate) enum Projection {
+    Reduce,
+    Demosaic,
+    Optics,
+    Exposure,
+}
+
+/// # Safety
+/// Input and parameters must match the selected Metal kernel. Parameters are
+/// copied and the source allocation is borrowed only during this call.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn project<T, P>(
+    kernel: Projection,
+    input: &Vec<T>,
+    range: std::ops::Range<usize>,
+    output: &mut Rgba32FImage,
+    params: &P,
+) -> bool {
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn openroom_metal_project(
+            pixels: *const c_void,
+            bytes: usize,
+            capacity: usize,
+            output: *mut f32,
+            output_capacity: usize,
+            parameters: *const c_void,
+            parameter_bytes: usize,
+            width: u32,
+            height: u32,
+            kernel: Projection,
+            shader: *const u8,
+            shader_bytes: usize,
+            transfer: *const f32,
+            transfer_bytes: usize,
+        ) -> bool;
+    }
+    let capacity = (input.capacity() - range.start) * std::mem::size_of::<T>();
+    let input = &input[range];
+    let table = transfer_table();
+    unsafe {
+        openroom_metal_project(
+            input.as_ptr().cast(),
+            std::mem::size_of_val(input),
+            capacity,
+            output.as_mut_ptr(),
+            output.as_raw().capacity() * 4,
+            std::ptr::from_ref(params).cast(),
+            std::mem::size_of::<P>(),
+            output.width(),
+            output.height(),
+            kernel,
+            METAL_SHADER.as_ptr(),
+            METAL_SHADER.len(),
+            table.as_ptr(),
+            std::mem::size_of_val(table),
+        )
+    }
+}
+
+pub(crate) fn apply_camera(
+    pixels: &mut Rgba32FImage,
+    transform: &crate::raw_color::RawTransform,
+    neutral: [f32; 3],
+) -> bool {
+    let Some(table) = &transform.hue_sat else {
+        return false;
+    };
+    let cells = table.values.as_flattened();
+    // The native storage buffer is shared with the standard curve pass.
+    if disabled() || table.srgb_encoding || cells.len() > 8 * 4097 {
+        return false;
+    }
+    let params = Parameters {
+        dimensions_flags: [pixels.width(), pixels.height(), 1 << 18, 0],
+        gains: padded(neutral),
+        saturation: padded(table.dimensions.map(|n| n as f32)),
+        to_wide: transform.matrix.map(padded),
+        from_wide: transform.to_srgb.map(padded),
+        ..Default::default()
+    };
+    let _timer = crate::timing::start("gpu-camera");
+    dispatch(
+        Frame::InPlace(pixels),
+        params,
+        &[0.],
+        cells,
+        #[cfg(target_os = "windows")]
+        0,
+    )
+}
+
+fn dispatch(
+    frame: Frame<'_>,
+    params: Parameters,
+    tone: &[f32],
+    curves: &[f32],
+    #[cfg(target_os = "windows")] input_generation: u64,
+) -> bool {
+    let transfer = transfer_table();
+    #[cfg(target_os = "macos")]
+    let shader = METAL_SHADER;
+    #[cfg(target_os = "windows")]
+    let shader = concat!(
+        include_str!("../native/mask_weight.h"),
+        "\n",
+        include_str!("../native/camera.h"),
+        "\n",
+        include_str!("../native/color.hlsl"),
+        "\n",
+        include_str!("../native/preview.hlsl")
+    );
+    #[cfg(target_os = "linux")]
+    let shader = include_bytes!(concat!(env!("OUT_DIR"), "/color.spv"));
+    #[cfg(target_os = "linux")]
+    let allow_test_cpu_device =
+        cfg!(test) && std::env::var("OPENROOM_TEST_VULKAN_CPU").as_deref() == Ok("1");
+    let pixel_bytes =
+        params.dimensions_flags[0] as usize * params.dimensions_flags[1] as usize * 16;
+    #[cfg(target_os = "macos")]
+    let (input_capacity, output_capacity) = match &frame {
+        Frame::Preview(input, output, _) => {
+            (input.as_raw().capacity() * 4, output.as_raw().capacity())
+        }
+        Frame::InPlace(_) => (0, 0),
+    };
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let (in_place, preview_input, rgba, histogram) = match frame {
+        Frame::InPlace(image) => (
+            image.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ),
+        Frame::Preview(input, output, bins) => {
+            assert_eq!(output.dimensions(), input.dimensions());
+            (
+                std::ptr::null_mut(),
+                input.as_ptr(),
+                output.as_mut_ptr(),
+                bins.as_mut_ptr().cast::<u32>(),
+            )
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let Frame::InPlace(in_place) = frame;
+    #[cfg(target_os = "linux")]
+    let in_place = in_place.as_mut_ptr();
+    // SAFETY: the bridge is synchronous. Packed output has independent storage, and only
+    // the in-place path receives a writable float buffer.
+    unsafe {
+        openroom_gpu_color(
+            in_place,
+            pixel_bytes,
+            &params,
+            std::mem::size_of::<Parameters>(),
+            tone.as_ptr(),
+            std::mem::size_of_val(tone),
+            curves.as_ptr(),
+            curves.len() * 4,
+            transfer.as_ptr(),
+            transfer.len() * 4,
+            shader.as_ptr(),
+            shader.len(),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            preview_input,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            rgba,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            histogram,
+            #[cfg(target_os = "macos")]
+            input_capacity,
+            #[cfg(target_os = "macos")]
+            output_capacity,
+            #[cfg(target_os = "windows")]
+            input_generation,
+            #[cfg(target_os = "linux")]
+            allow_test_cpu_device,
+        )
+    }
+}
+
 impl ColorTransform {
     pub(crate) fn apply_gpu(&self, pixels: &mut Rgba32FImage, settings: &Settings) -> bool {
         let _stage = crate::timing::start("gpu-color-float");
-        self.apply_gpu_color(Frame::InPlace(pixels), settings, 0, MaskParameters::default())
+        self.apply_gpu_color(
+            Frame::InPlace(pixels),
+            settings,
+            0,
+            MaskParameters::default(),
+        )
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn gpu_preview(&self, pixels: &Rgba32FImage, settings: &Settings)
-        -> Option<(image::RgbaImage, [Vec<u32>; 3])> {
+    pub(crate) fn gpu_preview(
+        &self,
+        pixels: &Rgba32FImage,
+        settings: &Settings,
+    ) -> Option<(image::RgbaImage, [Vec<u32>; 3])> {
         let (width, height) = pixels.dimensions();
-        if u64::from(width) * u64::from(height) > openroom_media::MAX_DEVELOP_PIXELS || !self.gpu_supported(pixels)
-            || std::env::var_os("AE_BENCH_FLOAT_PREVIEW").is_some() { return None; }
+        if u64::from(width) * u64::from(height) > openroom_media::MAX_DEVELOP_PIXELS
+            || !self.gpu_supported(pixels)
+            || std::env::var_os("AE_BENCH_FLOAT_PREVIEW").is_some()
+        {
+            return None;
+        }
         let _stage = crate::timing::start("gpu-packed-preview");
-        let mut image = image::RgbaImage::from_raw(width, height, crate::frame_buffer(width, height))?;
+        let mut image =
+            image::RgbaImage::from_raw(width, height, crate::frame_buffer(width, height))?;
         let mut histogram = [[0u32; 256]; 3];
-        self.apply_gpu_color(Frame::Preview(pixels, &mut image, &mut histogram), settings, 0, MaskParameters::default())
-            .then(|| (image, histogram.map(Vec::from)))
+        self.apply_gpu_color(
+            Frame::Preview(pixels, &mut image, &mut histogram),
+            settings,
+            0,
+            MaskParameters::default(),
+        )
+        .then(|| (image, histogram.map(Vec::from)))
     }
 
     pub(crate) fn apply_gpu_mask(
@@ -144,7 +412,8 @@ impl ColorTransform {
         if !self.gpu_supported(pixels) {
             return false;
         }
-        let flags = (u32::from(self.preview_view.is_some()) << 17) | mask_flags
+        let flags = (u32::from(self.preview_view.is_some()) << 17)
+            | mask_flags
             | u32::from(self.has_tone)
             | (u32::from(self.raster_wb.is_some()) << 1)
             | (u32::from(settings.monochrome) << 2)
@@ -162,7 +431,10 @@ impl ColorTransform {
             | (u32::from(settings.film_base.is_some()) << 16);
         let params = Parameters {
             mask,
-            preview_rect: self.preview_view.unwrap_or([0, 0, pixels.width(), pixels.height()]).map(|v| v as f32),
+            preview_rect: self
+                .preview_view
+                .unwrap_or([0, 0, pixels.width(), pixels.height()])
+                .map(|v| v as f32),
             dimensions_flags: [pixels.width(), pixels.height(), flags, 0],
             gains: padded(self.gains),
             saturation: [
@@ -197,12 +469,18 @@ impl ColorTransform {
         // recomputing 16,388 identity samples on every ordinary slider frame.
         let mut curves = Vec::new();
         if self.has_curves.contains(&true) || self.raster.is_some() {
-            curves.reserve_exact(if self.raster.is_some() { 8 * 4097 } else { 4 * 4097 });
+            curves.reserve_exact(if self.raster.is_some() {
+                8 * 4097
+            } else {
+                4 * 4097
+            });
             for channel in 0..4 {
                 if !self.has_curves[channel] {
                     curves.resize(curves.len() + 4097, 0.);
                 } else if self.curve_tables[channel].is_empty() {
-                    curves.extend((0..=4096).map(|i| self.map_curve(i as f32 / 4096., channel, settings)));
+                    curves.extend(
+                        (0..=4096).map(|i| self.map_curve(i as f32 / 4096., channel, settings)),
+                    );
                 } else {
                     curves.extend_from_slice(&self.curve_tables[channel]);
                 }
@@ -216,108 +494,34 @@ impl ColorTransform {
             curves.extend_from_slice(&raster.tone);
         }
         // One sample denotes an unused binding, just as for the tone table.
-        let curves = if curves.is_empty() { &[0.][..] } else { &curves[..] };
-        // Reuse the CPU transfer samples, including their interpolation and extended-range behavior.
-        static TRANSFER: OnceLock<Vec<f32>> = OnceLock::new();
-        let transfer = TRANSFER.get_or_init(|| {
-            let samples = (0..=4096)
-                .map(|i| linear(i as f32 / 4096.))
-                .chain((0..=65536).map(|i| srgb(i as f32 / 65536.)))
-                .collect::<Vec<_>>();
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
-            {
-                // D3D's approximate pow loses color precision when HDR channels nearly cancel.
-                // Sample the CPU transfer above white as well; keep the Metal table unchanged.
-                let mut samples = samples;
-                samples.extend((0..=65536).map(|i| linear(1. + i as f32 * (63. / 65536.))));
-                samples.extend((0..=65536).map(|i| srgb(1. + (i as f32 / 1024.).powi(2))));
-                samples
-            }
-            #[cfg(target_os = "macos")]
-            samples
-        });
+        let curves = if curves.is_empty() {
+            &[0.][..]
+        } else {
+            &curves[..]
+        };
         let tone = if self.has_tone {
             self.tone.as_slice()
         } else {
             &[0.]
         };
-        #[cfg(target_os = "macos")]
-        let shader = concat!(
-            include_str!("../native/mask_weight.h"),
-            "\n",
-            include_str!("../native/color.metal")
-        );
-        #[cfg(target_os = "windows")]
-        let shader = concat!(
-            include_str!("../native/mask_weight.h"),
-            "\n",
-            include_str!("../native/color.hlsl"),
-            "\n",
-            include_str!("../native/preview.hlsl")
-        );
-        #[cfg(target_os = "linux")]
-        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/color.spv"));
-        #[cfg(target_os = "linux")]
-        let allow_test_cpu_device =
-            cfg!(test) && std::env::var("OPENROOM_TEST_VULKAN_CPU").as_deref() == Ok("1");
-        let pixel_bytes = pixels.len() * 4;
-        #[cfg(target_os = "macos")]
-        let (input_capacity, output_capacity) = match &frame {
-            Frame::Preview(input, output, _) => (input.as_raw().capacity() * 4, output.as_raw().capacity()),
-            Frame::InPlace(_) => (0, 0),
-        };
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let (in_place, preview_input, rgba, histogram) = match frame {
-            Frame::InPlace(image) => (image.as_mut_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()),
-            Frame::Preview(input, output, bins) => {
-                assert_eq!(output.dimensions(), input.dimensions());
-                (std::ptr::null_mut(), input.as_ptr(), output.as_mut_ptr(), bins.as_mut_ptr().cast::<u32>())
-            }
-        };
-        #[cfg(target_os = "linux")]
-        let Frame::InPlace(in_place) = frame;
-        #[cfg(target_os = "linux")]
-        let in_place = in_place.as_mut_ptr();
-        // SAFETY: the bridge is synchronous. Packed output has independent storage, and only
-        // the in-place path receives a writable float buffer.
-        unsafe {
-            openroom_gpu_color(
-                in_place,
-                pixel_bytes,
-                &params,
-                std::mem::size_of::<Parameters>(),
-                tone.as_ptr(),
-                std::mem::size_of_val(tone),
-                curves.as_ptr(),
-                curves.len() * 4,
-                transfer.as_ptr(),
-                transfer.len() * 4,
-                shader.as_ptr(),
-                shader.len(),
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                preview_input,
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                rgba,
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                histogram,
-                #[cfg(target_os = "macos")]
-                input_capacity,
-                #[cfg(target_os = "macos")]
-                output_capacity,
-                #[cfg(target_os = "windows")]
-                self.input_generation,
-                #[cfg(target_os = "linux")]
-                allow_test_cpu_device,
-            )
-        }
+        dispatch(
+            frame,
+            params,
+            tone,
+            curves,
+            #[cfg(target_os = "windows")]
+            self.input_generation,
+        )
     }
 
     pub(crate) fn gpu_supported(&self, pixels: &Rgba32FImage) -> bool {
         // A region uses the same backend as its full image, including at rounding boundaries.
         // Standalone small previews are cheaper on CPU.
-        static DISABLED: OnceLock<bool> = OnceLock::new();
-        self.preview_view.map_or((pixels.len() / 4) as u64, |v| u64::from(v[2]) * u64::from(v[3])) >= 512 * 512 && self.raw.is_none()
-            && !*DISABLED.get_or_init(|| std::env::var("OPENROOM_DISABLE_GPU").as_deref() == Ok("1"))
+        self.preview_view.map_or((pixels.len() / 4) as u64, |v| {
+            u64::from(v[2]) * u64::from(v[3])
+        }) >= 512 * 512
+            && self.raw.is_none()
+            && !disabled()
     }
 }
 
@@ -329,28 +533,60 @@ mod tests {
     #[ignore = "requires a Metal or Direct3D device"]
     fn packed_preview_matches_float_readback_and_cpu_histogram() {
         use image::{Rgba, Rgba32FImage};
-        let input = Rgba32FImage::from_fn(1021, 683, |x,y| Rgba([
-            x as f32 / 577. - 0.2, y as f32 / 549., ((x + y) % 256) as f32 / 255.,
-            match x % 5 { 0 => 0., 1 => 0.5 / 255., 2 => f32::from_bits((0.5f32 / 255.).to_bits() - 1), 3 => 0.5, _ => 1. }
-        ]));
+        let input = Rgba32FImage::from_fn(1021, 683, |x, y| {
+            Rgba([
+                x as f32 / 577. - 0.2,
+                y as f32 / 549.,
+                ((x + y) % 256) as f32 / 255.,
+                match x % 5 {
+                    0 => 0.,
+                    1 => 0.5 / 255.,
+                    2 => f32::from_bits((0.5f32 / 255.).to_bits() - 1),
+                    3 => 0.5,
+                    _ => 1.,
+                },
+            ])
+        });
         let original = input.clone();
-        for settings in [Settings::default(), Settings {contrast: 18., saturation: 22., vignette: -45., ..Default::default()}] {
+        for settings in [
+            Settings::default(),
+            Settings {
+                contrast: 18.,
+                saturation: 22.,
+                vignette: -45.,
+                ..Default::default()
+            },
+        ] {
             let mut transform = ColorTransform::new(&settings);
             let mut reference = input.clone();
             assert!(transform.apply_gpu(&mut reference, &settings));
             let reference = crate::preview_pixels(&reference);
-            let (packed, bins) = transform.gpu_preview(&input, &settings).expect("GPU packing");
-            assert!(input.as_raw() == original.as_raw(), "the cached linear pixels must stay reusable");
+            let (packed, bins) = transform
+                .gpu_preview(&input, &settings)
+                .expect("GPU packing");
+            assert!(
+                input.as_raw() == original.as_raw(),
+                "the cached linear pixels must stay reusable"
+            );
             assert!(reference.as_raw() == packed.as_raw());
             assert_eq!(crate::histogram(&reference), bins);
             let tile = image::imageops::crop_imm(&input, 11, 23, 203, 151).to_image();
             assert!(transform.gpu_preview(&tile, &settings).is_none());
             transform.preview_view = Some([11, 23, input.width(), input.height()]);
-            let (tile, _) = transform.gpu_preview(&tile, &settings).expect("GPU viewport");
-            assert_eq!(tile, image::imageops::crop_imm(&packed, 11, 23, 203, 151).to_image());
+            let (tile, _) = transform
+                .gpu_preview(&tile, &settings)
+                .expect("GPU viewport");
+            assert_eq!(
+                tile,
+                image::imageops::crop_imm(&packed, 11, 23, 203, 151).to_image()
+            );
         }
         // Cross a packed tile boundary in the middle of a row, with coordinate-sensitive color.
-        let settings = Settings { vignette: -51., grain: 12., ..Default::default() };
+        let settings = Settings {
+            vignette: -51.,
+            grain: 12.,
+            ..Default::default()
+        };
         let transform = ColorTransform::new(&settings);
         let input = Rgba32FImage::from_pixel(2051, 1027, Rgba([0.3, 0.2, 0.4, 1.]));
         let mut reference = input.clone();
@@ -365,8 +601,13 @@ mod tests {
             // replace the source at the very same dimensions and verify every byte and bin.
             let mut input = input;
             for (generation, contrast) in [(u64::MAX, 7.), (u64::MAX, -13.), (u64::MAX - 1, -13.)] {
-                if generation != u64::MAX { input.put_pixel(2050, 1026, Rgba([0.; 4])); }
-                let edit = Settings { contrast, ..settings.clone() };
+                if generation != u64::MAX {
+                    input.put_pixel(2050, 1026, Rgba([0.; 4]));
+                }
+                let edit = Settings {
+                    contrast,
+                    ..settings.clone()
+                };
                 let mut transform = ColorTransform::new(&edit);
                 let expected = transform.gpu_preview(&input, &edit).unwrap();
                 transform.input_generation = generation;
@@ -377,11 +618,12 @@ mod tests {
                 draft_transform.input_generation = u64::MAX - 2;
                 let draft = image::imageops::crop_imm(&input, 39, 23, 381, 227).to_image();
                 let (image, bins) = draft_transform.gpu_preview(&draft, &edit).unwrap();
-                assert!(image == image::imageops::crop_imm(&expected.0, 39, 23, 381, 227).to_image());
+                assert!(
+                    image == image::imageops::crop_imm(&expected.0, 39, 23, 381, 227).to_image()
+                );
                 assert_eq!(bins, crate::histogram(&image));
                 assert!(transform.gpu_preview(&input, &edit).unwrap() == expected);
             }
-            #[cfg(feature = "rtengine")]
             {
                 release_input();
                 input.put_pixel(2050, 1026, Rgba([1.; 4]));
@@ -395,11 +637,16 @@ mod tests {
         let mut large = Rgba32FImage::from_pixel(4096, 4096, Rgba([0.2, 0.3, 0.4, 1.]));
         large.put_pixel(4095, 4095, Rgba([0.; 4]));
         let settings = Settings::default();
-        let (packed, bins) = ColorTransform::new(&settings).gpu_preview(&large, &settings).unwrap();
+        let (packed, bins) = ColorTransform::new(&settings)
+            .gpu_preview(&large, &settings)
+            .unwrap();
         assert_eq!(packed.get_pixel(4094, 4095), packed.get_pixel(0, 0));
         assert_eq!(packed.get_pixel(4095, 4095)[3], 0);
         for (channel, counts) in bins.iter().enumerate() {
-            assert_eq!(counts[packed.get_pixel(0, 0)[channel] as usize], 4096 * 4096 - 1);
+            assert_eq!(
+                counts[packed.get_pixel(0, 0)[channel] as usize],
+                4096 * 4096 - 1
+            );
         }
     }
     use image::Rgba;
@@ -495,10 +742,14 @@ mod tests {
         let mut pixels = Rgba32FImage::from_fn(width, height, source);
         assert!(transform.apply_gpu(&mut pixels, &settings));
         let count = width * height;
-        for i in (0..count)
-            .step_by(104729)
-            .chain([2_097_151, 2_097_152, 2_097_153, 65535 * 256 - 1, 65535 * 256, count - 1])
-        {
+        for i in (0..count).step_by(104729).chain([
+            2_097_151,
+            2_097_152,
+            2_097_153,
+            65535 * 256 - 1,
+            65535 * 256,
+            count - 1,
+        ]) {
             let (x, y) = (i % width, i / width);
             let input = source(x, y);
             let expected = transform.apply(
@@ -554,7 +805,10 @@ mod tests {
                 let mut projected = crate::masks::transform(&local);
                 projected.preview_view = Some([41, 67, input.width(), input.height()]);
                 assert!(projected.apply_gpu_mask(&mut tile, &local, &mask, crop, aspect));
-                assert!(tile == image::imageops::crop_imm(&gpu, 41, 67, 321, 165).to_image(), "{kind}");
+                assert!(
+                    tile == image::imageops::crop_imm(&gpu, 41, 67, 321, 165).to_image(),
+                    "{kind}"
+                );
                 for ((source, result), w) in input.pixels().zip(gpu.pixels()).zip(weights) {
                     let rgb = [source[0], source[1], source[2]];
                     let adjusted = transform.apply(rgb, &local, 0., 0.).map(linear);
@@ -593,7 +847,10 @@ mod tests {
             ])
         });
         let mut cases = vec![Settings::default()];
-        let mut negative = Settings { film_base: Some([210, 146, 89]), ..Default::default() };
+        let mut negative = Settings {
+            film_base: Some([210, 146, 89]),
+            ..Default::default()
+        };
         negative.point_curves[0] = vec![[0., 1.], [1., 0.]];
         cases.push(negative);
         for exposure in [-5., 2., 5.] {

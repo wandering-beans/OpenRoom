@@ -1,0 +1,1065 @@
+diff --git a/data/cameras/canon/r1.toml b/data/cameras/canon/r1.toml
+new file mode 100644
+index 0000000..909937e
+--- /dev/null
++++ b/data/cameras/canon/r1.toml
+@@ -0,0 +1,15 @@
++make = "Canon"
++model = "Canon EOS R1"
++clean_make = "Canon"
++clean_model = "EOS R1"
++color_pattern = "RGGB"
++
++[cameras.color_matrix]
++# LibRaw 0.22.2, src/tables/colordata.cpp (Adobe DNG Converter)
++D65 = [0.9020, -0.2275, -0.1209, -0.4916, 1.2856, 0.2284, -0.0923, 0.1953, 0.5928]
++
++[[cameras.modes]]
++mode = "raw"
++
++[[cameras.modes]]
++mode = "craw"
+diff --git a/data/cameras/canon/ra.toml b/data/cameras/canon/ra.toml
+new file mode 100644
+index 0000000..d4f48ec
+--- /dev/null
++++ b/data/cameras/canon/ra.toml
+@@ -0,0 +1,15 @@
++make = "Canon"
++model = "Canon EOS Ra"
++clean_make = "Canon"
++clean_model = "EOS Ra"
++color_pattern = "RGGB"
++
++[cameras.color_matrix]
++# LibRaw 0.22.2, src/tables/colordata.cpp (Adobe DNG Converter)
++D65 = [2.2880, -1.1531, -0.2223, -0.2034, 1.0469, 0.1809, 0.0316, 0.1401, 0.5769]
++
++[[cameras.modes]]
++mode = "raw"
++
++[[cameras.modes]]
++mode = "craw"
+diff --git a/data/cameras/nikon/d1h.toml b/data/cameras/nikon/d1h.toml
+new file mode 100644
+index 0000000..b2fda3b
+--- /dev/null
++++ b/data/cameras/nikon/d1h.toml
+@@ -0,0 +1,14 @@
++make = "NIKON CORPORATION"
++model = "NIKON D1H"
++clean_make = "Nikon"
++clean_model = "D1H"
++color_pattern = "BGGR"
++
++[cameras.color_matrix]
++# LibRaw 0.22.2, src/tables/colordata.cpp (Adobe DNG Converter)
++D65 = [0.7659, -0.2238, -0.0935, -0.8942, 1.6969, 0.2004, -0.2701, 0.3051, 0.8690]
++
++[[cameras.modes]]
++mode = "12bit"
++blackpoint = 0
++whitepoint = 4095
+diff --git a/data/cameras/nikon/d810a.toml b/data/cameras/nikon/d810a.toml
+new file mode 100644
+index 0000000..6861d23
+--- /dev/null
++++ b/data/cameras/nikon/d810a.toml
+@@ -0,0 +1,18 @@
++make = "NIKON CORPORATION"
++model = "NIKON D810A"
++clean_make = "Nikon"
++clean_model = "D810A"
++color_pattern = "RGGB"
++
++[cameras.color_matrix]
++# LibRaw 0.22.2, src/tables/colordata.cpp (Adobe DNG Converter)
++D65 = [1.1973, -0.5685, -0.0888, -0.1965, 1.0326, 0.1901, -0.0115, 0.1123, 0.7169]
++
++# Same white levels as D810. Use the NEF maker notes for black levels.
++[[cameras.modes]]
++mode = "12bit"
++whitepoint = 3880
++
++[[cameras.modes]]
++mode = "14bit"
++whitepoint = 15520
+diff --git a/src/decoders/arw.rs b/src/decoders/arw.rs
+index 9552f00..0489b6d 100644
+--- a/src/decoders/arw.rs
++++ b/src/decoders/arw.rs
+@@ -228,13 +228,10 @@ impl<'a> Decoder for ArwDecoder<'a> {
+     if params.image_index != 0 {
+       return Ok(None);
+     }
+-    let root = self.tiff.root_ifd();
+-    if let Some(preview_off) = root.get_entry(ExifTag::JPEGInterchangeFormat) {
+-      if let Some(preview_len) = root.get_entry(ExifTag::JPEGInterchangeFormatLength) {
+-        let buf = file.subview(preview_off.force_u64(0), preview_len.force_u64(0))?;
+-        let img = image::load_from_memory_with_format(buf, image::ImageFormat::Jpeg)
+-          .map_err(|err| RawlerError::DecoderFailed(format!("Failed to read JPEG image: {:?}", err)))?;
+-        return Ok(Some(img));
++    // SRF uses the chained thumbnail IFD instead of the root directory.
++    for ifd in self.tiff.chains() {
++      if ifd.get_entry(ExifTag::JPEGInterchangeFormat).is_some() && ifd.get_entry(ExifTag::JPEGInterchangeFormatLength).is_some() {
++        return super::dynamic_image_from_jpeg_interchange_format(ifd, file).map(Some);
+       }
+     }
+     Ok(None)
+diff --git a/src/decoders/crw.rs b/src/decoders/crw.rs
+index ddf7d71..0fdcaa4 100644
+--- a/src/decoders/crw.rs
++++ b/src/decoders/crw.rs
+@@ -3,6 +3,8 @@ use crate::decoders::*;
+ use crate::decompressors::ljpeg::huffman::*;
+ use crate::decompressors::packed::*;
+ use crate::formats::ciff::*;
++use crate::formats::tiff::Rational;
++use crate::lens::LensResolver;
+ use crate::pumps::BitPump;
+ use crate::pumps::BitPumpJPEG;
+ 
+@@ -103,9 +105,45 @@ impl<'a> Decoder for CrwDecoder<'a> {
+   }
+ 
+   fn raw_metadata(&self, _file: &RawSource, __params: &RawDecodeParams) -> Result<RawMetadata> {
+-    // TODO: Add EXIF info
+-    let exif = Exif::default();
+-    Ok(RawMetadata::new(&self.camera, exif))
++    // CIFF stores a signed clockwise angle, independent of the lens settings.
++    let orientation = self.ciff.find_entry(CiffTag::ImageInfo).filter(|v| v.count >= 4).and_then(|info| {
++      match (info.get_u32(3) as i32).rem_euclid(360) {
++        0 => Some(1),
++        90 => Some(6),
++        180 => Some(3),
++        270 => Some(8),
++        _ => None,
++      }
++    });
++    let mut exif = Exif { orientation, ..Exif::default() };
++    let Some(settings) = self.ciff.find_entry(CiffTag::CameraSettings).filter(|s| s.count > 25) else {
++      return Ok(RawMetadata::new(&self.camera, exif));
++    };
++    let units = settings.get_u32(25);
++    if units != 0 && settings.get_u32(23) == settings.get_u32(24) {
++      exif.focal_length = Some(Rational { n: settings.get_u32(23), d: units });
++    }
++    if let Some(shot) = self.ciff.find_entry(CiffTag::ShotInfo).filter(|s| s.count > 21) {
++      let aperture = shot.get_u32(21);
++      if (1..=400).contains(&aperture) {
++        exif.fnumber = Some(Rational { n: (1000.0 * (aperture as f32 / 64.0).exp2()).round() as u32, d: 1000 });
++      }
++    }
++    let lens = LensResolver::new()
++      .with_camera(&self.camera)
++      .with_lens_id((settings.get_u32(22), 0))
++      .with_focal_len(exif.focal_length)
++      .with_mounts(&["ef-mount".into()])
++      .resolve();
++    Ok(RawMetadata::new_with_lens(&self.camera, exif, lens.cloned()))
++  }
++
++  fn preview_image(&self, _file: &RawSource, params: &RawDecodeParams) -> Result<Option<image::DynamicImage>> {
++    let Some(jpeg) = self.ciff.find_entry(CiffTag::JpegFromRaw).filter(|_| params.image_index == 0) else {
++      return Ok(None);
++    };
++    image::load_from_memory_with_format(&jpeg.data, image::ImageFormat::Jpeg)
++      .map(Some).map_err(|err| RawlerError::DecoderFailed(format!("CRW preview: {err}")))
+   }
+ 
+   fn format_hint(&self) -> FormatHint {
+@@ -136,13 +174,17 @@ impl<'a> CrwDecoder<'a> {
+     }
+     if let Some(cinfo) = self.ciff.find_entry(CiffTag::ColorInfo1) {
+       if cinfo.count == 768 {
+-        // D30
+-        return Ok([
+-          1024.0 / (cinfo.get_force_u16(36) as f32),
+-          1024.0 / (cinfo.get_force_u16(37) as f32),
+-          1024.0 / (cinfo.get_force_u16(38) as f32),
+-          1024.0 / (cinfo.get_force_u16(39) as f32),
+-        ]);
++        // The EOS D30 records preset multipliers separately from its automatic
++        // measurement. ShotInfo selects daylight, cloudy, tungsten, fluorescent or flash.
++        let mode = self.ciff.find_entry(CiffTag::ShotInfo).filter(|s| s.count > 7).map(|s| s.get_usize(7));
++        let offset = match mode {
++          Some(preset @ 1..=5) => 2 + 4 * (preset - 1),
++          // With auto WB selected the four saved multipliers describe the
++          // previous manual setting. Let development estimate the illuminant.
++          Some(0) => return Ok([f32::NAN; 4]),
++          _ => 36,
++        };
++        return Ok(std::array::from_fn(|i| 1024.0 / cinfo.get_force_u16(offset + i).max(1) as f32));
+       }
+       let off = self.camera.param_usize("wb_offset").unwrap_or(0);
+       let key: [u16; 2] = if self.camera.find_hint("wb_mangle") { [0x410, 0x45f3] } else { [0, 0] };
+diff --git a/src/decoders/dng.rs b/src/decoders/dng.rs
+index 0003314..9fd1d2c 100644
+--- a/src/decoders/dng.rs
++++ b/src/decoders/dng.rs
+@@ -36,7 +36,8 @@ impl<'a> Decoder for DngDecoder<'a> {
+     let raw = self.get_raw_ifd()?;
+     let width = fetch_tiff_tag!(raw, TiffCommonTag::ImageWidth).force_usize(0);
+     let height = fetch_tiff_tag!(raw, TiffCommonTag::ImageLength).force_usize(0);
+-    let cpp = fetch_tiff_tag!(raw, TiffCommonTag::SamplesPerPixel).force_usize(0);
++    let samples = raw.get_entry(TiffCommonTag::SamplesPerPixel);
++    let mut cpp = samples.map_or(1, |e| e.force_usize(0));
+     let bits = fetch_tiff_tag!(raw, TiffCommonTag::BitsPerSample).force_u32(0);
+     let orientation = Orientation::from_tiff(self.tiff.root_ifd());
+ 
+@@ -56,19 +57,52 @@ impl<'a> Decoder for DngDecoder<'a> {
+       // panic!("Camera {} / {} is not in the camera catalog", cam.make, cam.model);
+     }
+ 
+-    let blacklevel = self.get_blacklevels(raw)?;
+-    let whitelevel = self.get_whitelevels(raw)?.or(Some(WhiteLevel::new_bits(bits, cpp)));
+-
+     let photometric = match fetch_tiff_tag!(raw, TiffCommonTag::PhotometricInt).force_u32(0) {
+       1 => RawPhotometricInterpretation::BlackIsZero,
+       32803 => RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+       34892 => RawPhotometricInterpretation::LinearRaw,
+-      _ => todo!(),
++      value => return Err(RawlerError::unsupported(&cam, format!("Unsupported DNG photometric interpretation: {value}"))),
+     };
+ 
+-    let raw_data = plain_image_from_ifd(raw, file)?;
++    // Header probes must not allocate or decompress the image before the caller checks its dimensions.
++    if width == 0 || height == 0 || !(1..=4).contains(&cpp) || width.checked_mul(cpp).and_then(|n| n.checked_mul(height)).is_none() {
++      return Err("Invalid DNG dimensions".into());
++    }
++    let mut blacklevel = self.get_blacklevels(raw, cpp)?;
++    let mut whitelevel = self.get_whitelevels(raw, cpp, bits)?;
++    let mut raw_data = if dummy {
++      RawImageData::Integer(Vec::new())
++    } else {
++      // The strip and tile readers both require the TIFF default to be explicit.
++      let mut raw = std::borrow::Cow::Borrowed(raw);
++      if samples.is_none() {
++        let tag = TiffCommonTag::SamplesPerPixel.into();
++        raw.to_mut().entries.insert(tag, Entry { tag, value: Value::Short(vec![1]), embedded: None });
++      }
++      plain_image_from_ifd(&raw, file)?
++    };
++    // Dual-sample CFA files store two measurements at each photosite. Use
++    // the first exposure and its calibration, just as for a single-plane RAW.
++    if cpp == 2 && matches!(photometric, RawPhotometricInterpretation::Cfa(_)) {
++      fn first_plane<T: Copy>(samples: &mut Vec<T>) {
++        for i in 0..samples.len() / 2 {
++          samples[i] = samples[2 * i];
++        }
++        samples.truncate(samples.len() / 2);
++      }
++      match &mut raw_data {
++        RawImageData::Integer(samples) => first_plane(samples),
++        RawImageData::Float(samples) => first_plane(samples),
++      }
++      if let Some(black) = &mut blacklevel {
++        first_plane(&mut black.levels);
++        black.cpp = 1;
++      }
++      whitelevel.0.truncate(1);
++      cpp = 1;
++    }
+     let wb_coeffs = self.get_wb(&cam)?;
+-    let mut image = RawImage::new_with_data(cam, raw_data, width * cpp, height, cpp, wb_coeffs, photometric, blacklevel, whitelevel, dummy);
++    let mut image = RawImage::new_with_data(cam, raw_data, width * cpp, height, cpp, wb_coeffs, photometric, blacklevel, Some(whitelevel), dummy);
+     image.orientation = orientation;
+     Ok(image)
+   }
+@@ -88,8 +122,23 @@ impl<'a> Decoder for DngDecoder<'a> {
+       cam.clean_model = known_cam.clean_model;
+     }
+     let exif = Exif::new(self.tiff.root_ifd())?;
+-    let mdata = RawMetadata::new(&cam, exif);
+-    Ok(mdata)
++    // A native Pentax DNG stores the maker IFD relative to the private block.
++    // Restrict the TIFF reader to that block. Optional lens data must not
++    // prevent opening the photo or override an explicit EXIF lens name.
++    if exif.lens_model.is_none()
++      && let Some(entry) = self.tiff.root_ifd().get_entry(DngTag::DNGPrivateData)
++      && let Value::Byte(data) | Value::Undefined(data) = &entry.value
++      && let Some(endian) = match data.get(..10) {
++        Some(b"PENTAX \0II") => Some(crate::bits::Endian::Little),
++        Some(b"PENTAX \0MM") => Some(crate::bits::Endian::Big),
++        _ => None,
++      }
++      && let Ok(notes) = IFD::new(&mut std::io::Cursor::new(data), 10, 0, 0, endian, &[])
++      && let Some(lens) = pef::pentax_lens(&cam, &notes)
++    {
++      return Ok(RawMetadata::new_with_lens(&cam, exif, Some(lens.clone())));
++    }
++    Ok(RawMetadata::new(&cam, exif))
+   }
+ 
+   fn thumbnail_image(&self, file: &RawSource, _params: &RawDecodeParams) -> Result<Option<DynamicImage>> {
+@@ -203,27 +252,27 @@ impl<'a> Decoder for DngDecoder<'a> {
+ 
+ impl<'a> DngDecoder<'a> {
+   fn get_raw_ifd(&self) -> Result<&IFD> {
+-    let ifds = self
+-      .tiff
+-      .find_ifds_with_tag(TiffCommonTag::Compression)
+-      .into_iter()
+-      .filter(|ifd| {
+-        let compression = (**ifd)
+-          .get_entry(TiffCommonTag::Compression)
+-          .expect("This IFD must contains this tag")
+-          .force_u32(0);
+-        let subsampled = match (**ifd).get_entry(TiffCommonTag::NewSubFileType) {
+-          Some(e) => e.force_u32(0) & 1 != 0,
+-          None => false,
+-        };
+-        !subsampled && (compression == 7 || compression == 8 || compression == 1 || compression == 0x884c || compression == 52546)
+-      })
+-      .collect::<Vec<&IFD>>();
+-    if let Some(first) = ifds.first() {
+-      Ok(first)
+-    } else {
+-      Err(RawlerError::DecoderFailed(format!("TODO: Unsupported DNG compression")))
++    let mut unsupported = None;
++    for ifd in self.tiff.find_ifds_with_tag(TiffCommonTag::PhotometricInt) {
++      // Enhanced images, previews, depth maps and masks can precede the primary RAW.
++      if ifd.get_entry(TiffCommonTag::NewSubFileType).is_some_and(|e| e.force_u32(0) != 0) {
++        continue;
++      }
++      let compression = ifd.get_entry(TiffCommonTag::Compression).map_or(1, |e| e.force_u32(0));
++      if matches!(compression, 1 | 7 | 8 | 0x884c | 52546) {
++        return Ok(ifd);
++      }
++      unsupported = Some(compression);
+     }
++    Err(match unsupported {
++      Some(id) => RawlerError::Unsupported {
++        what: format!("Unsupported DNG compression {id}"),
++        make: String::new(),
++        model: String::new(),
++        mode: "dng".into(),
++      },
++      None => RawlerError::DecoderFailed("Missing DNG image directory".into()),
++    })
+   }
+ 
+   fn make_camera(&self, raw: &IFD, width: usize, height: usize) -> Result<Camera> {
+@@ -258,8 +307,8 @@ impl<'a> DngDecoder<'a> {
+       None
+     };
+ 
+-    let linear = fetch_tiff_tag!(raw, TiffCommonTag::PhotometricInt).force_usize(0) == 34892;
+-    let cfa = if linear { CFA::default() } else { self.get_cfa(raw)? };
++    let mosaic = fetch_tiff_tag!(raw, TiffCommonTag::PhotometricInt).force_usize(0) == 32803;
++    let cfa = if mosaic { self.get_cfa(raw)? } else { CFA::default() };
+     let color_matrix = self.get_color_matrix()?;
+     let real_bps = if raw.has_entry(TiffCommonTag::Linearization) {
+       // If DNG contains linearization table, output is always 16 bits
+@@ -306,13 +355,15 @@ impl<'a> DngDecoder<'a> {
+     }
+   }
+ 
+-  fn get_blacklevels(&self, raw: &IFD) -> Result<Option<BlackLevel>> {
+-    let cpp = raw.get_entry(TiffCommonTag::SamplesPerPixel).map(|entry| entry.force_usize(0)).unwrap_or(1);
++  fn get_blacklevels(&self, raw: &IFD, cpp: usize) -> Result<Option<BlackLevel>> {
+     if let Some(entry) = raw.get_entry(TiffCommonTag::BlackLevels) {
+       let levels = match &entry.value {
+         Value::Short(black) => black.iter().copied().map(Rational::from).collect(),
+         Value::Long(black) => black.iter().copied().map(Rational::from).collect(),
+         Value::Rational(black) => black.clone(),
++        Value::SRational(black) if black.iter().all(|v| v.n >= 0 && v.d > 0) => {
++          black.iter().map(|v| Rational::new(v.n as u32, v.d as u32)).collect()
++        }
+         _ => return Err(format!("Unsupported BlackLevel type: {}", entry.value_type_name()).into()),
+       };
+       let mut repeat = (1, 1);
+@@ -327,40 +378,54 @@ impl<'a> DngDecoder<'a> {
+           log::warn!("File has BlackLevelRepeatDim tag but with invalid length: {}", value.len());
+         }
+       }
+-      Ok(Some(BlackLevel::new(&levels, repeat.1, repeat.0, cpp)))
++      if repeat.1.checked_mul(repeat.0).and_then(|n| n.checked_mul(cpp)) != Some(levels.len()) || levels.is_empty() {
++        return Err("Invalid DNG black level dimensions".into());
++      }
++      let mut black = BlackLevel::new(&levels, repeat.1, repeat.0, cpp);
++      if let Some((x, y)) = self.sensor_shift(raw, black.width, black.height) {
++        black = black.shift(x, y);
++      }
++      Ok(Some(black))
+     } else {
+       Ok(None)
+     }
+   }
+ 
+-  fn get_whitelevels(&self, raw: &IFD) -> Result<Option<WhiteLevel>> {
+-    let cpp = fetch_tiff_tag!(raw, TiffCommonTag::SamplesPerPixel).force_usize(0);
++  fn get_whitelevels(&self, raw: &IFD, cpp: usize, bits: u32) -> Result<WhiteLevel> {
+     if let Some(levels) = raw.get_entry(TiffCommonTag::WhiteLevel) {
+       let mut whitelevels = WhiteLevel((0..levels.count()).map(|i| levels.force_u32(i as usize)).collect());
+       // Fixes a bug where only a single whitelevel value is given.
+       if whitelevels.0.len() == 1 && cpp > 1 {
+         whitelevels.0 = vec![whitelevels.0[0]; cpp];
+       }
+-      return Ok(Some(whitelevels));
++      Ok(whitelevels)
++    } else if SampleFormat::extract(raw)? == Some(SampleFormat::IEEEFP) {
++      Ok(WhiteLevel::new(vec![1; cpp]))
++    } else {
++      Ok(WhiteLevel::new_bits(bits, cpp))
+     }
+-    Ok(None)
+   }
+ 
+   fn get_cfa(&self, raw: &IFD) -> Result<CFA> {
+     let pattern = fetch_tiff_tag!(raw, TiffCommonTag::CFAPattern);
+     let cfa = CFA::new_from_tag(pattern);
+-    // If DNG has active area, we need to calulate back the CFA pattern,
+-    // because for DNG the CFAPattern is relative to ActiveArea and we
+-    // use (0, 0) as starting point.
+-    if let Some(active_area) = self.get_active_area_borders(raw) {
+-      let top = active_area[0];
+-      let left = active_area[1];
+-      Ok(cfa.shift(left % cfa.width, top % cfa.height))
++    if !cfa.is_valid() {
++      return Err("Empty DNG CFA pattern".into());
++    }
++    if let Some((x, y)) = self.sensor_shift(raw, cfa.width, cfa.height) {
++      Ok(cfa.shift(x, y))
+     } else {
+       Ok(cfa)
+     }
+   }
+ 
++  // Both DNG patterns start at ActiveArea. The decoder indexes them from sensor (0, 0).
++  fn sensor_shift(&self, raw: &IFD, width: usize, height: usize) -> Option<(usize, usize)> {
++    let [top, left, ..] = self.get_active_area_borders(raw)?;
++    let (x, y) = (left % width, top % height);
++    (x != 0 || y != 0).then_some((width - x, height - y))
++  }
++
+   fn get_active_area_borders(&self, raw: &IFD) -> Option<[usize; 4]> {
+     if let Some(crops) = raw.get_entry(DngTag::ActiveArea) {
+       let rect = [crops.force_usize(0), crops.force_usize(1), crops.force_usize(2), crops.force_usize(3)];
+diff --git a/src/decoders/iiq.rs b/src/decoders/iiq.rs
+index adeef1e..c8480b2 100644
+--- a/src/decoders/iiq.rs
++++ b/src/decoders/iiq.rs
+@@ -290,6 +290,18 @@ impl<'a> Decoder for IiqDecoder<'a> {
+     })
+   }
+ 
++  fn preview_image(&self, file: &RawSource, params: &RawDecodeParams) -> Result<Option<image::DynamicImage>> {
++    use crate::tags::TiffCommonTag;
++    let ifd = self.tiff.root_ifd();
++    let value = |tag| ifd.get_entry(tag).map(|v| v.force_usize(0)).unwrap_or(0);
++    let count = value(TiffCommonTag::ImageWidth).saturating_mul(value(TiffCommonTag::ImageLength));
++    if params.image_index != 0 || !(1..=16_000_000).contains(&count) || value(TiffCommonTag::SamplesPerPixel) != 3
++      || value(TiffCommonTag::BitsPerSample) != 8 || value(TiffCommonTag::Compression) != 1 {
++      return Ok(None);
++    }
++    super::dynamic_image_from_ifd(ifd, file).map(Some)
++  }
++
+   fn raw_metadata(&self, _file: &RawSource, _params: &RawDecodeParams) -> Result<RawMetadata> {
+     let exif = Exif::new(self.tiff.root_ifd())?;
+     let mdata = RawMetadata::new_with_lens(&self.camera, exif, self.get_lens_description()?.cloned());
+diff --git a/src/decoders/mod.rs b/src/decoders/mod.rs
+index 3785444..65adb79 100644
+--- a/src/decoders/mod.rs
++++ b/src/decoders/mod.rs
+@@ -685,9 +685,16 @@ pub fn plain_image_from_ifd(ifd: &IFD, rawsource: &RawSource) -> Result<RawImage
+       let mut pixbuf = match (compression, ifd.data_mode()?) {
+         (CompressionMethod::None, DataMode::Strips) => decode_strips::<f32>(rawsource, ifd, PackedDecompressor::new(bits, endian), dummy)?,
+         (CompressionMethod::None, DataMode::Tiles) => decode_tiles::<f32>(rawsource, ifd, PackedDecompressor::new(bits, endian), dummy)?,
+-        (CompressionMethod::Deflate, DataMode::Tiles) => {
++        (CompressionMethod::Deflate, layout) => {
+           let predictor = fetch_tiff_tag!(ifd, TiffCommonTag::Predictor).force_u16(0);
+-          decode_tiles::<f32>(rawsource, ifd, DeflateDecompressor::new(cpp, predictor, bits), dummy)?
++          if !matches!(predictor, 3 | 34894 | 34895) || !matches!(bits, 16 | 24 | 32) {
++            return Err(format!("Unsupported Deflate format: {bits} bits, predictor {predictor}").into());
++          }
++          let decoder = DeflateDecompressor::new(cpp, predictor, bits);
++          match layout {
++            DataMode::Strips => decode_strips::<f32>(rawsource, ifd, decoder, dummy)?,
++            DataMode::Tiles => decode_tiles::<f32>(rawsource, ifd, decoder, dummy)?,
++          }
+         }
+         _ => {
+           return Err(RawlerError::DecoderFailed(format!(
+@@ -734,7 +741,10 @@ where
+   let width = fetch_tiff_tag!(raw, TiffCommonTag::ImageWidth).force_usize(0);
+   let height = fetch_tiff_tag!(raw, TiffCommonTag::ImageLength).force_usize(0);
+   let cpp = fetch_tiff_tag!(raw, TiffCommonTag::SamplesPerPixel).force_usize(0);
+-  let rows_per_strip = raw.get_entry(TiffCommonTag::RowsPerStrip).map(|tag| tag.force_usize(0)).unwrap_or(height);
++  let rows_per_strip = raw.get_entry(TiffCommonTag::RowsPerStrip).map(|tag| tag.force_usize(0)).unwrap_or(height).min(height);
++  if rows_per_strip == 0 || strips.len() != height.div_ceil(rows_per_strip) {
++    return Err("Invalid RAW strip count".into());
++  }
+   let line_width = width * cpp;
+   // If we have a continous buffer, we can optimize decompression of multiple strips.
+   if let Some(src) = cont
+diff --git a/src/decoders/pef.rs b/src/decoders/pef.rs
+index f40eef6..0c1923e 100644
+--- a/src/decoders/pef.rs
++++ b/src/decoders/pef.rs
+@@ -37,6 +37,24 @@ use crate::rawsource::RawSource;
+ use crate::tags::ExifTag;
+ use crate::tags::TiffCommonTag;
+ 
++// Pentax stores the same K-mount lens record in PEF and native DNG files.
++pub(super) fn pentax_lens(camera: &Camera, makernote: &IFD) -> Option<&'static LensDescription> {
++  let Value::Byte(record) = &makernote.get_entry(PefMakernote::LensRec)?.value else {
++    return None;
++  };
++  let &[id, sub_id, ..] = record.as_slice() else {
++    return None;
++  };
++  if id <= 2 {
++    return None; // No unique lens ID for manual M42, K, M or A lenses.
++  }
++  LensResolver::new()
++    .with_camera(camera)
++    .with_lens_id((id.into(), sub_id.into()))
++    .with_mounts(&["k-mount".into()])
++    .resolve()
++}
++
+ #[derive(Debug, Clone)]
+ pub struct PefDecoder<'a> {
+   camera: Camera,
+@@ -189,7 +207,7 @@ impl<'a> Decoder for PefDecoder<'a> {
+ 
+   fn raw_metadata(&self, _file: &RawSource, _params: &RawDecodeParams) -> Result<RawMetadata> {
+     let exif = Exif::new(self.tiff.root_ifd())?;
+-    let mdata = RawMetadata::new_with_lens(&self.camera, exif, self.get_lens_description()?.cloned());
++    let mdata = RawMetadata::new_with_lens(&self.camera, exif, pentax_lens(&self.camera, &self.makernote).cloned());
+     Ok(mdata)
+   }
+ 
+@@ -225,30 +243,6 @@ impl<'a> PefDecoder<'a> {
+     }
+   }
+ 
+-  /// Get lens description by analyzing TIFF tags and makernotes
+-  fn get_lens_description(&self) -> Result<Option<&'static LensDescription>> {
+-    if let Some(Entry {
+-      value: Value::Byte(settings), ..
+-    }) = self.makernote.get_entry(PefMakernote::LensRec)
+-    {
+-      let lens_id = (settings[0] as u32, settings[1] as u32);
+-      debug!("LensRec tag: {:?}", lens_id);
+-      if [0, 1, 2].contains(&lens_id.0) {
+-        // 0 = M-42 or no lens
+-        // 1 = K or M lens
+-        // 2 = A Series lens
+-        return Ok(None);
+-      } else {
+-        let resolver = LensResolver::new()
+-          .with_camera(&self.camera)
+-          .with_lens_id(lens_id)
+-          .with_mounts(&["k-mount".into()]);
+-        return Ok(resolver.resolve());
+-      }
+-    }
+-    Ok(None)
+-  }
+-
+   fn decode_compressed(&self, src: &[u8], width: usize, height: usize, dummy: bool) -> Result<PixU16> {
+     if let Some(huff) = self.makernote.get_entry(PefMakernote::HuffmanTable) {
+       match &huff.value {
+diff --git a/src/decompressors/deflate.rs b/src/decompressors/deflate.rs
+index b1fa9e4..111a689 100644
+--- a/src/decompressors/deflate.rs
++++ b/src/decompressors/deflate.rs
+@@ -86,14 +86,14 @@ impl<'a> Decompressor<'a, f32> for DeflateDecompressor {
+   /// # Panics
+   /// Panics if `bps` is not 16, 24, or 32.
+   fn decompress(&self, src: &[u8], skip_rows: usize, lines: impl LineIteratorMut<'a, f32>, line_width: usize) -> std::result::Result<(), String> {
+-    let mut decoder = Decoder::new(src).map_err(|err| err.to_string())?;
+-    let mut decoded_data = Vec::new();
+-    decoder.read_to_end(&mut decoded_data).map_err(|err| err.to_string())?;
+-
++    let decoder = Decoder::new(src).map_err(|err| err.to_string())?;
+     let bytesps = self.bps as usize / 8;
+     assert!(bytesps >= 2 && bytesps <= 4);
+-    if decoded_data.len() != bytesps * line_width * lines.len() {
+-      return Err(format!("DeflateDecompressor: buffer length mismatch"));
++    let expected = bytesps * line_width * lines.len();
++    let mut decoded_data = Vec::with_capacity(expected);
++    decoder.take(expected as u64 + 1).read_to_end(&mut decoded_data).map_err(|err| err.to_string())?;
++    if decoded_data.len() != expected {
++      return Err("DeflateDecompressor: buffer length mismatch".into());
+     }
+ 
+     for (line, row) in lines.zip(decoded_data.chunks_exact_mut(bytesps as usize * line_width)).skip(skip_rows) {
+diff --git a/src/decompressors/packed.rs b/src/decompressors/packed.rs
+index 53fcd7e..893c0df 100644
+--- a/src/decompressors/packed.rs
++++ b/src/decompressors/packed.rs
+@@ -1,8 +1,8 @@
+ //! Unpacking of packed bits.
+ //!
+ //! Raw image data stored with `CompressionMethod::None` packs samples
+-//! back-to-back with no padding between them. This module provides
+-//! [`PackedDecompressor`], which dispatches to a bit-depth-specific
++//! back-to-back within each row. Each row starts on a byte boundary.
++//! [`PackedDecompressor`] dispatches to a bit-depth-specific
+ //! unpacker based on the bits-per-sample and byte order declared in the
+ //! TIFF IFD:
+ //!
+@@ -52,20 +52,16 @@ impl<'a> Decompressor<'a, u16> for PackedDecompressor {
+   /// generic MSB bit pump.
+   ///
+   /// # Errors
+-  /// Returns `Err` for unsupported bit depths (0 or > 16).
++  /// Returns `Err` for unsupported bit depths, invalid packed rows or short input.
+   fn decompress(&self, src: &[u8], skip_rows: usize, lines: impl LineIteratorMut<'a, u16>, line_width: usize) -> std::result::Result<(), String> {
+     match (self.endian, self.bps) {
+       // 16 bits, encoding depends on TIFF endianess
+       (Endian::Big, 16) => unpack_16be(lines, src, skip_rows, line_width),
+       (Endian::Little, 16) => unpack_16le(lines, src, skip_rows, line_width),
+-      // 12 Bits, DNG spec says it must be always encoded as big-endian
+-      (_, 12) => unpack_12be(lines, src, skip_rows, line_width),
+-      // 10 Bits, DNG spec says it must be always encoded as big-endian
+-      (_, 10) => unpack_10be(lines, src, skip_rows, line_width),
+       // 8 bits
+       (_, 8) => unpack_8bit(lines, src, skip_rows, line_width),
+-      // Generic MSB decoder for exotic packed bit sizes
+-      (_, bps) if bps > 0 && bps < 16 => unpack_generic_msb(lines, src, skip_rows, line_width, self.bps),
++      // Packed TIFF samples are MSB-first regardless of IFD byte order.
++      (_, bps @ 1..=15) => unpack_msb_rows(lines, src, skip_rows, line_width, bps),
+       // Unhandled bits
+       (_, bps) => return Err(format!("unsupported packed compression scheme: {bps} bps")),
+     }
+@@ -108,53 +104,76 @@ fn unpack_16le<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows:
+   Ok(())
+ }
+ 
+-#[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
+-fn unpack_12be<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize) -> std::result::Result<(), String> {
+-  const BITS: usize = 12;
+-  let need = ((skip_rows + lines.len()) * width * BITS).div_ceil(u8::BITS as usize);
+-  if src.len() < need {
+-    return Err(format!("unpack_12be(): buffer too short ({} < {})", src.len(), need));
++fn packed_stride(src: &[u8], width: usize, rows: usize, bits: u32) -> Result<usize, String> {
++  let stride = width.checked_mul(bits as usize).ok_or("packed row size overflow")?.div_ceil(8);
++  if stride == 0 {
++    return Err("empty packed row".into());
+   }
+-  for (row, line) in lines.enumerate() {
+-    let inb = &src[((skip_rows + row) * width * BITS / 8)..];
+-    for (o, i) in line.as_chunks_mut::<2>().0.into_iter().zip(inb.as_chunks::<3>().0.into_iter()) {
+-      let g1: u16 = i[0] as u16;
+-      let g2: u16 = i[1] as u16;
+-      let g3: u16 = i[2] as u16;
+-
+-      o[0] = (g1 << 4) | (g2 >> 4);
+-      o[1] = ((g2 & 0x0f) << 8) | g3;
+-    }
++  if src.len() / stride < rows {
++    return Err(format!("packed buffer too short ({} rows available, {rows} needed)", src.len() / stride));
+   }
+-  Ok(())
++  Ok(stride)
+ }
+ 
+ #[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
+-fn unpack_10be<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize) -> std::result::Result<(), String> {
+-  const BITS: usize = 10;
+-  let need = ((skip_rows + lines.len()) * width * BITS).div_ceil(u8::BITS as usize);
+-  if src.len() < need {
+-    return Err(format!("unpack_10be(): buffer too short ({} < {})", src.len(), need));
+-  }
+-  for (row, line) in lines.enumerate() {
+-    let inb = &src[((skip_rows + row) * width * BITS / 8)..];
+-
+-    for (o, i) in line.as_chunks_mut::<4>().0.into_iter().zip(inb.as_chunks::<5>().0) {
+-      let g1: u16 = i[0] as u16;
+-      let g2: u16 = i[1] as u16;
+-      let g3: u16 = i[2] as u16;
+-      let g4: u16 = i[3] as u16;
+-      let g5: u16 = i[4] as u16;
+-
+-      o[0] = (g1 << 2) | (g2 >> 6);
+-      o[1] = ((g2 & 0x3f) << 4) | (g3 >> 4);
+-      o[2] = ((g3 & 0x0f) << 6) | (g4 >> 2);
+-      o[3] = ((g4 & 0x03) << 8) | g5;
++fn unpack_msb_rows<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize, bits: u32) -> Result<(), String> {
++  let rows = skip_rows.checked_add(lines.len()).ok_or("packed row count overflow")?;
++  let stride = packed_stride(src, width, rows, bits)?;
++  for (line, row) in lines.zip(src.chunks_exact(stride).skip(skip_rows)) {
++    if line.len() != width {
++      return Err("packed row width mismatch".into());
++    }
++    match bits {
++      12 => unpack_12be(line, row),
++      10 => unpack_10be(line, row),
++      _ => unpack_generic_msb(line, row, bits),
+     }
+   }
+   Ok(())
+ }
+ 
++#[inline(always)]
++fn unpack_12be(line: &mut [u16], row: &[u8]) {
++  let (pairs, tail) = line.as_chunks_mut::<2>();
++  let (bytes, rest) = row.as_chunks::<3>();
++  for (o, i) in pairs.iter_mut().zip(bytes) {
++    let g1 = i[0] as u16;
++    let g2 = i[1] as u16;
++    let g3 = i[2] as u16;
++
++    o[0] = (g1 << 4) | (g2 >> 4);
++    o[1] = ((g2 & 0x0f) << 8) | g3;
++  }
++  unpack_generic_msb(tail, rest, 12);
++}
++
++#[inline(always)]
++fn unpack_10be(line: &mut [u16], row: &[u8]) {
++  let (groups, tail) = line.as_chunks_mut::<4>();
++  let (bytes, rest) = row.as_chunks::<5>();
++  for (o, i) in groups.iter_mut().zip(bytes) {
++    let g1 = i[0] as u16;
++    let g2 = i[1] as u16;
++    let g3 = i[2] as u16;
++    let g4 = i[3] as u16;
++    let g5 = i[4] as u16;
++
++    o[0] = (g1 << 2) | (g2 >> 6);
++    o[1] = ((g2 & 0x3f) << 4) | (g3 >> 4);
++    o[2] = ((g3 & 0x0f) << 6) | (g4 >> 2);
++    o[3] = ((g4 & 0x03) << 8) | g5;
++  }
++  unpack_generic_msb(tail, rest, 10);
++}
++
++#[inline(always)]
++fn unpack_generic_msb(line: &mut [u16], row: &[u8], bits: u32) {
++  let mut pump = BitPumpMSB::new(row);
++  for p in line {
++    *p = pump.get_bits(bits) as u16;
++  }
++}
++
+ #[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
+ fn unpack_8bit<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize) -> std::result::Result<(), String> {
+   const BITS: usize = 8;
+@@ -171,26 +190,6 @@ fn unpack_8bit<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows:
+   Ok(())
+ }
+ 
+-#[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
+-fn unpack_generic_msb<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize, bits: u32) -> std::result::Result<(), String> {
+-  let need = ((skip_rows + lines.len()) * width * bits as usize).div_ceil(u8::BITS as usize);
+-  if src.len() < need {
+-    return Err(format!("unpack_generic_msb(): buffer too short ({} < {})", src.len(), need));
+-  }
+-  assert!(bits <= 16);
+-  let skip_bits = skip_rows * width * bits as usize;
+-  let offset = skip_bits / 8;
+-  let bias = skip_bits % 8;
+-  let mut pump = BitPumpMSB::new(&src[offset..]);
+-  pump.consume_bits(bias as u32);
+-  for line in lines {
+-    for p in line {
+-      *p = pump.get_bits(bits) as u16;
+-    }
+-  }
+-  Ok(())
+-}
+-
+ impl<'a> Decompressor<'a, f32> for PackedDecompressor {
+   fn decompress(&self, src: &[u8], skip_rows: usize, lines: impl LineIteratorMut<'a, f32>, line_width: usize) -> std::result::Result<(), String> {
+     match (self.endian, self.bps) {
+@@ -430,10 +429,7 @@ pub(crate) fn decompress_10le_lsb16(buf: &[u8], width: usize, height: usize, dum
+ /// ```
+ #[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
+ pub(crate) fn decompress_10be(buf: &[u8], width: usize, height: usize, dummy: bool) -> std::result::Result<PixU16, String> {
+-  let need = (height * width * 10).div_ceil(8);
+-  if buf.len() < need {
+-    return Err(format!("decompress_10be(): buffer too short ({} < {})", buf.len(), need));
+-  }
++  packed_stride(buf, width, height, 10)?;
+   decompress_lines(buf, width, height, dummy, PackedDecompressor::new(10, Endian::Big))
+ }
+ 
+@@ -449,6 +445,9 @@ pub(crate) fn decompress_10be(buf: &[u8], width: usize, height: usize, dummy: bo
+ /// ```
+ #[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
+ pub(crate) fn decompress_12be(buf: &[u8], width: usize, height: usize, dummy: bool) -> std::result::Result<PixU16, String> {
++  if !dummy {
++    packed_stride(buf, width, height, 12)?;
++  }
+   decompress_lines(buf, width, height, dummy, PackedDecompressor::new(12, Endian::Big))
+ }
+ 
+diff --git a/src/formats/ciff/mod.rs b/src/formats/ciff/mod.rs
+index cb61299..b7c69c4 100644
+--- a/src/formats/ciff/mod.rs
++++ b/src/formats/ciff/mod.rs
+@@ -7,11 +7,13 @@ pub enum CiffTag {
+   //Null         = 0x0000,
+   ColorInfo1 = 0x0032,
+   MakeModel = 0x080a,
+-  //ShotInfo     = 0x102a,
++  ShotInfo = 0x102a,
++  CameraSettings = 0x102d,
++  JpegFromRaw = 0x2007,
+   ColorInfo2 = 0x102c,
+   WhiteBalance = 0x10a9,
+   SensorInfo = 0x1031,
+-  //ImageInfo    = 0x1810,
++  ImageInfo = 0x1810,
+   DecoderTable = 0x1835,
+   //RawData      = 0x2005,
+   //SubIFD       = 0x300a,
+diff --git a/src/formats/tiff/ifd.rs b/src/formats/tiff/ifd.rs
+index 5b5239a..d40660f 100644
+--- a/src/formats/tiff/ifd.rs
++++ b/src/formats/tiff/ifd.rs
+@@ -501,73 +501,45 @@ impl IFD {
+     Ok(rawsource.subview((self.base + offset) as u64, len as u64)?)
+   }
+ 
+-  /// Return byte slices to strip data.
+-  /// If there exists a single strip only or if all strips are continous,
+-  /// the second return value contains the whole strip data in a single slice.
+-  pub fn strip_data<'a>(&self, rawsource: &'a RawSource) -> Result<(Vec<&'a [u8]>, Option<&'a [u8]>)> {
+-    if !self.has_entry(TiffCommonTag::StripOffsets) {
+-      return Err(TiffError::General("IFD contains no strip data".into()));
+-    }
+-    let offsets = if let Some(Entry { value: Value::Long(data), .. }) = self.get_entry(TiffCommonTag::StripOffsets) {
+-      data
+-    } else {
+-      return Err(TiffError::General("Invalid datatype for StripOffsets".to_string()));
++  /// TIFF permits SHORT as well as LONG byte counts and strip offsets.
++  fn image_blocks<'a>(&self, source: &'a RawSource, mode: DataMode) -> Result<(Vec<&'a [u8]>, Option<&'a [u8]>)> {
++    use TiffCommonTag::{StripByteCounts, StripOffsets, TileByteCounts, TileOffsets};
++    let (offset_tag, size_tag, base) = match mode {
++      DataMode::Strips => (StripOffsets, StripByteCounts, u64::from(self.base)),
++      DataMode::Tiles => (TileOffsets, TileByteCounts, 0),
+     };
+-    let sizes = if let Some(Entry { value: Value::Long(data), .. }) = self.get_entry(TiffCommonTag::StripByteCounts) {
+-      data
+-    } else {
+-      return Err(TiffError::General("Invalid datatype for StripByteCounts".to_string()));
++    let values = |tag| {
++      self.get_entry(tag).map(|e| &e.value)
++        .filter(|v| matches!(v, Value::Long(_) | Value::Short(_)))
++        .ok_or_else(|| TiffError::General("Invalid TIFF offset or byte count".into()))
+     };
+-
+-    if offsets.len() != sizes.len() {
+-      return Err(TiffError::General(format!(
+-        "Can't get data from strips: offsets has len {} but sizes has len {}",
+-        offsets.len(),
+-        sizes.len()
+-      )));
++    let offsets = values(offset_tag)?;
++    let sizes = values(size_tag)?;
++    if offsets.count() == 0 || offsets.count() != sizes.count() {
++      return Err(TiffError::General("Invalid TIFF block count".into()));
+     }
+-
+-    // Check if all slices are continous
+-    let (is_continous, end_off) =
+-      offsets.iter().zip(sizes.iter()).fold(
+-        (true, offsets[0]),
+-        |acc, val| {
+-          if acc.0 && acc.1 == *val.0 { (true, acc.1 + *val.1) } else { (false, 0) }
+-        },
+-      );
+-
+-    let mut subviews = Vec::with_capacity(offsets.len());
+-    for (offset, size) in offsets.iter().zip(sizes.iter()) {
+-      subviews.push(rawsource.subview((self.base + *offset) as u64, *size as u64)?);
++    let start = base + u64::from(offsets.force_u32(0));
++    let mut end = start;
++    let mut contiguous = true;
++    let mut blocks = Vec::with_capacity(offsets.count());
++    for i in 0..offsets.count() {
++      let offset = base + u64::from(offsets.force_u32(i));
++      let size = u64::from(sizes.force_u32(i));
++      blocks.push(source.subview(offset, size)?);
++      contiguous &= offset == end;
++      end = offset + size;
+     }
+-
+-    let continous = if is_continous {
+-      Some(rawsource.subview((self.base + offsets[0]) as u64, (end_off - offsets[0]) as u64)?)
+-    } else {
+-      None
+-    };
+-
+-    Ok((subviews, continous))
++    let whole = contiguous.then(|| source.subview(start, end - start)).transpose()?;
++    Ok((blocks, whole))
+   }
+ 
+-  pub fn tile_data<'a>(&self, rawsource: &'a RawSource) -> Result<Vec<&'a [u8]>> {
+-    let offsets = if let Some(Entry { value: Value::Long(data), .. }) = self.get_entry(TiffCommonTag::TileOffsets) {
+-      data
+-    } else {
+-      return Err(TiffError::General("Invalid datatype for TileOffsets".to_string()));
+-    };
+-
+-    let byte_counts = if let Some(Entry { value: Value::Long(data), .. }) = self.get_entry(TiffCommonTag::TileByteCounts) {
+-      data
+-    } else {
+-      return Err(TiffError::General("Invalid datatype for TileByteCounts".to_string()));
+-    };
++  /// Return individual strips and, if contiguous, a view over the whole image.
++  pub fn strip_data<'a>(&self, source: &'a RawSource) -> Result<(Vec<&'a [u8]>, Option<&'a [u8]>)> {
++    self.image_blocks(source, DataMode::Strips)
++  }
+ 
+-    let mut tile_slices = Vec::with_capacity(offsets.len());
+-    offsets.iter().zip(byte_counts.iter()).for_each(|(offset, size)| {
+-      tile_slices.push(rawsource.subview(*offset as u64, *size as u64).map_err(TiffError::Io));
+-    });
+-    Ok(tile_slices.into_iter().collect::<Result<Vec<_>>>()?)
++  pub fn tile_data<'a>(&self, source: &'a RawSource) -> Result<Vec<&'a [u8]>> {
++    Ok(self.image_blocks(source, DataMode::Tiles)?.0)
+   }
+ 
+   /// Check for the data mode (Strips or Tiles)
+diff --git a/src/imgop/develop.rs b/src/imgop/develop.rs
+index 96d7e44..4ab3799 100644
+--- a/src/imgop/develop.rs
++++ b/src/imgop/develop.rs
+@@ -185,6 +185,7 @@ impl RawDevelop {
+       _ => todo!(),
+     };
+ 
++    let mut applied_crop = None;
+     if self.steps.contains(&ProcessingStep::Demosaic) {
+       intermediate = match &rawimage.photometric {
+         RawPhotometricInterpretation::Cfa(config) => {
+@@ -193,7 +194,8 @@ impl RawDevelop {
+               if rawimage.active_area.is_some() && rawimage.fuji_rotation_width.is_some() {
+                 panic!("ActiveArea is not possible when rotation is not normalized");
+               }
+-              rawimage.active_area.unwrap_or(pixels.rect())
++              applied_crop = rawimage.active_area;
++              applied_crop.unwrap_or(pixels.rect())
+             } else {
+               pixels.rect()
+             };
+@@ -266,15 +268,23 @@ impl RawDevelop {
+         }
+       }
+ 
+-      // Some old images may not provide WB coeffs. Assume 1.0 in this case.
+-      let mut wb = if rawimage.wb_coeffs[0].is_nan() {
+-        [1.0, 1.0, 1.0, 1.0]
+-      } else {
++      let wb = if !self.steps.contains(&ProcessingStep::WhiteBalance) {
++        [1.0; 4]
++      } else if !rawimage.wb_coeffs[0].is_nan() {
+         rawimage.wb_coeffs
++      } else if components == 4 {
++        // Older RGBE files can omit WB. Estimate the neutral response of all
++        // four sites from the same D65 matrix used below for color conversion.
++        let [x, y, z] = super::xyz::CIE_1931_TRISTIMULUS_D65;
++        let white = xyz2cam.map(|[r, g, b]| r * x + g * y + b * z);
++        if white.iter().all(|v| v.is_finite() && *v > 0.01) {
++          white.map(|v| white[1] / v)
++        } else {
++          [1.0; 4]
++        }
++      } else {
++        [1.0; 4]
+       };
+-      if !self.steps.contains(&ProcessingStep::WhiteBalance) {
+-        wb = [1.0, 1.0, 1.0, 1.0];
+-      }
+ 
+       log::debug!("wb: {:?}, coeff: {:?}", wb, xyz2cam);
+ 
+@@ -290,13 +300,9 @@ impl RawDevelop {
+       log::debug!("Crop: {:?}", rawimage.crop_area);
+       log::debug!("active_area: {:?}", rawimage.active_area);
+       if let Some(mut crop) = rawimage.crop_area.or(rawimage.active_area) {
+-        if self.steps.contains(&ProcessingStep::Demosaic) && self.steps.contains(&ProcessingStep::CropActiveArea) {
+-          // If active area crop was already applied during demosaic, we need to
+-          // adapt default crop to active area crop.
+-          if let Some(active_area) = &rawimage.active_area {
+-            crop = crop.adapt(active_area);
+-            log::debug!("Adapt crop to active_area: {:?}", crop);
+-          }
++        if let Some(active_area) = &applied_crop {
++          crop = crop.adapt(active_area);
++          log::debug!("Adapt crop to active_area: {:?}", crop);
+         }
+         if intermediate.dim().w == rawimage.active_area.map(|area| area.d).unwrap_or(rawimage.dim()).w / 2 {
+           // Superpixel debayer used
+diff --git a/src/rawimage.rs b/src/rawimage.rs
+index 510f2e7..378d3ef 100644
+--- a/src/rawimage.rs
++++ b/src/rawimage.rs
+@@ -517,22 +517,39 @@ impl RawImage {
+   /// with floating point values in range 0.0 .. 1.0.
+   /// Internal blacklevel and whitelevel is reset to 0.0 and 1.0 to match image data.
+   pub fn apply_scaling(&mut self) -> crate::Result<()> {
+-    let mut pixels = self.data.as_f32();
++    if let RawImageData::Integer(data) = &self.data {
++      self.data = RawImageData::Float(convert_to_f32_unscaled(data));
++    }
++    let RawImageData::Float(pixels) = &mut self.data else { unreachable!() };
+     match &self.photometric {
+-      RawPhotometricInterpretation::BlackIsZero => todo!(),
+       RawPhotometricInterpretation::Cfa(_) => {
+         correct_blacklevel_cfa(
+-          pixels.to_mut(),
++          pixels,
+           self.width,
+           self.height,
+           &self.blacklevel.as_bayer_array(),
+           &self.whitelevel.as_bayer_array(),
+         );
+-        self.data = RawImageData::Float(pixels.into_owned());
+       }
+-      RawPhotometricInterpretation::LinearRaw => {
+-        correct_blacklevel(pixels.to_mut(), &self.blacklevel.as_vec(), &self.whitelevel.as_vec());
+-        self.data = RawImageData::Float(pixels.into_owned());
++      RawPhotometricInterpretation::BlackIsZero | RawPhotometricInterpretation::LinearRaw => {
++        let black = self.blacklevel.as_vec();
++        let white = self.whitelevel.as_vec();
++        let (w, h) = (self.blacklevel.width, self.blacklevel.height);
++        if w == 1 && h == 1 {
++          correct_blacklevel(pixels, &black, &white);
++        } else if self.cpp == white.len() && self.cpp * w * h == black.len() && w > 0 && h > 0 {
++          // DNG BlackLevelRepeatDim repeats in two dimensions, independently of the channels.
++          let row = w * self.cpp;
++          for (y, samples) in pixels.chunks_exact_mut(self.width * self.cpp).enumerate() {
++            let origin = (y % h) * row;
++            for (i, value) in samples.iter_mut().enumerate() {
++              let b = black[origin + i % row];
++              *value = (*value - b).max(0.0) / (white[i % self.cpp] - b);
++            }
++          }
++        } else {
++          return Err("Invalid linear RAW levels".into());
++        }
+       }
+     }
+     self.blacklevel.levels.iter_mut().for_each(|x| *x = Rational::new(0, 1));
+diff --git a/src/rawsource.rs b/src/rawsource.rs
+index 83ef0d8..f6a6cd3 100644
+--- a/src/rawsource.rs
++++ b/src/rawsource.rs
+@@ -83,7 +83,7 @@ impl RawSource {
+   }
+ 
+   pub fn subview(&self, offset: u64, size: u64) -> std::io::Result<&[u8]> {
+-    self.buf().get(offset as usize..(offset + size) as usize).ok_or(std::io::Error::new(
++    self.buf().get(offset as usize..(offset + size) as usize).ok_or_else(|| std::io::Error::new(
+       std::io::ErrorKind::UnexpectedEof,
+       format!("subview(): Offset {}+{} is behind EOF", offset, size),
+     ))
+@@ -108,7 +108,7 @@ impl RawSource {
+   }
+ 
+   pub fn subview_until_eof(&self, offset: u64) -> std::io::Result<&[u8]> {
+-    self.buf().get(offset as usize..).ok_or(std::io::Error::new(
++    self.buf().get(offset as usize..).ok_or_else(|| std::io::Error::new(
+       std::io::ErrorKind::UnexpectedEof,
+       format!("subview_until_eof(): Offset {} is behind EOF", offset),
+     ))

@@ -1,6 +1,6 @@
 //! Full sensor input for development, separate from embedded library previews.
 use anyhow::{Context, Result, ensure};
-use image::{DynamicImage, ImageBuffer, ImageDecoder, Rgb, metadata::Orientation};
+use image::{DynamicImage, ImageBuffer, ImageDecoder, metadata::Orientation};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -112,7 +112,9 @@ fn raster(mut decoder: impl ImageDecoder) -> Result<DecodedPhoto> {
 
 fn check_develop_dimensions(width: u32, height: u32) -> Result<()> {
     ensure!(
-        width > 0 && height > 0 && u64::from(width) * u64::from(height) <= crate::MAX_DEVELOP_PIXELS,
+        width > 0
+            && height > 0
+            && u64::from(width) * u64::from(height) <= crate::MAX_DEVELOP_PIXELS,
         "Development input exceeds 120 megapixels or is empty"
     );
     Ok(())
@@ -127,25 +129,62 @@ fn large_sensor_dimensions_are_bounded() {
     assert!(check_develop_dimensions(0, 10000).is_err());
 }
 
-fn decode_raw(path: &Path) -> Result<DecodedPhoto> {
-    use rawler::{
-        decoders::RawDecodeParams,
-        imgop::develop::{Intermediate, ProcessingStep, RawDevelop},
-        rawsource::RawSource,
-    };
+pub struct SensorInput {
+    pub raw: rawler::RawImage,
+    pub color: Option<RawColor>,
+    pub exif: Option<rawler::exif::Exif>,
+    pub format: rawler::decoders::FormatHint,
+    pub orientation: Orientation,
+}
+
+pub const UNSUPPORTED_RAW: &str = "RAW camera/encoding is not supported";
+
+/// Decode the sensor once. Keep its native samples until the requested view is known.
+pub fn decode_sensor(path: &Path) -> Result<SensorInput> {
+    ensure!(
+        path.metadata()?.len() <= 1024 * 1024 * 1024,
+        "Photo exceeds 1 GiB"
+    );
+    std::panic::catch_unwind(|| read_sensor(path))
+        .map_err(|_| anyhow::anyhow!("Invalid RAW data"))?
+        .map_err(|error| match error.downcast_ref::<rawler::RawlerError>() {
+            Some(rawler::RawlerError::Unsupported { .. }) => error.context(UNSUPPORTED_RAW),
+            _ => error,
+        })
+}
+
+fn read_sensor(path: &Path) -> Result<SensorInput> {
+    use rawler::{decoders::RawDecodeParams, rawsource::RawSource};
     let source = RawSource::new(path)?;
-    let decoder = rawler::get_decoder(&source).context("RAW camera/encoding is not supported")?;
+    let decoder = rawler::get_decoder(&source)?;
     let parameters = RawDecodeParams::default();
     let dimensions = decoder.raw_image(&source, &parameters, true)?;
-    check_develop_dimensions(dimensions.width as u32, dimensions.height as u32)?;
+    check_develop_dimensions(dimensions.width.try_into()?, dimensions.height.try_into()?)?;
+    let cpp = dimensions.cpp;
+    ensure!(matches!(cpp, 1 | 3 | 4), UNSUPPORTED_RAW);
     drop(dimensions);
     let raw = decoder.raw_image(&source, &parameters, false)?;
-    check_develop_dimensions(raw.width as u32, raw.height as u32)?;
-    let orientation = decoder
+    check_develop_dimensions(raw.width.try_into()?, raw.height.try_into()?)?;
+    ensure!(raw.cpp == cpp, "RAW channel count changed");
+    ensure!(
+        raw.width
+            .checked_mul(raw.height)
+            .and_then(|n| n.checked_mul(raw.cpp))
+            == Some(match &raw.data {
+                rawler::RawImageData::Integer(data) => data.len(),
+                rawler::RawImageData::Float(data) => data.len(),
+            }),
+        "Truncated RAW pixels"
+    );
+    let exif = decoder
         .raw_metadata(&source, &parameters)
         .ok()
-        .and_then(|metadata| metadata.exif.orientation)
+        .map(|m| m.exif);
+    let orientation = exif
+        .as_ref()
+        .and_then(|metadata| metadata.orientation)
         .and_then(|value| Orientation::from_exif(value as u8))
+        .or_else(|| Orientation::from_exif(raw.orientation.to_u16() as u8))
         .unwrap_or(Orientation::NoTransforms);
     let matrix = raw.color_matrix_find_first([
         rawler::imgop::xyz::Illuminant::D65,
@@ -155,9 +194,8 @@ fn decode_raw(path: &Path) -> Result<DecodedPhoto> {
     ]);
     // rawler does not populate RawImage::dng_tags when decoding a DNG.
     let mut calibration_tags = raw.dng_tags.clone();
-    let is_dng = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"));
+    let format = decoder.format_hint();
+    let is_dng = format == rawler::decoders::FormatHint::DNG;
     if is_dng {
         use rawler::formats::tiff::{GenericTiffReader, reader::TiffReader};
         let tiff = GenericTiffReader::new_with_buffer(source.buf(), 0, 0, Some(1))?;
@@ -245,36 +283,93 @@ fn decode_raw(path: &Path) -> Result<DecodedPhoto> {
     if let Some(color) = &raw_color {
         color.validate()?;
     }
-    let mut develop = RawDevelop::default();
-    develop.steps.retain(|step| {
-        *step != ProcessingStep::SRgb && (raw_color.is_none() || *step != ProcessingStep::Calibrate)
-    });
-    let intermediate = develop.develop_intermediate(&raw)?;
-    drop(raw);
-    drop(decoder);
-    drop(source);
-    let dimensions = intermediate.dim();
-    let pixels = match intermediate {
-        // Reuse the owned RGB allocation instead of copying every float.
-        Intermediate::ThreeColor(pixels) => pixels.into_inner().into_flattened(),
-        Intermediate::Monochrome(pixels) => pixels
-            .data
-            .into_iter()
-            .flat_map(|value| [value; 3])
-            .collect(),
-        Intermediate::FourColor(_) => anyhow::bail!("RAW calibration did not produce RGB"),
-    };
-    let image: ImageBuffer<Rgb<f32>, Vec<f32>> =
-        ImageBuffer::from_raw(dimensions.w as u32, dimensions.h as u32, pixels)
-            .context("Invalid RAW working dimensions")?;
-    let mut image = DynamicImage::ImageRgb32F(image);
-    image.apply_orientation(orientation);
-    Ok(DecodedPhoto {
-        image,
-        linear: true,
-        icc: None,
-        raw: raw_color,
+    Ok(SensorInput {
+        raw,
+        color: raw_color,
+        orientation,
+        exif,
+        format,
     })
+}
+
+fn decode_raw(path: &Path) -> Result<DecodedPhoto> {
+    decode_sensor(path)?.develop()
+}
+
+impl SensorInput {
+    /// Use the decoder's own calibration for non-RGB and rotated sensor layouts.
+    pub fn develop(self) -> Result<DecodedPhoto> {
+        let SensorInput {
+            raw,
+            color: raw_color,
+            orientation,
+            ..
+        } = self;
+        // A malformed or unsupported layout must not bring down the resident worker.
+        let calibrate = raw_color.is_none();
+        let image = std::panic::catch_unwind(|| sensor_rgb(raw, calibrate))
+            .map_err(|_| anyhow::anyhow!("Invalid RAW layout"))??;
+        let mut image = DynamicImage::ImageRgb32F(image);
+        image.apply_orientation(orientation);
+        Ok(DecodedPhoto {
+            image,
+            linear: true,
+            icc: None,
+            raw: raw_color,
+        })
+    }
+}
+
+fn sensor_rgb(mut raw: rawler::RawImage, calibrate: bool) -> Result<image::Rgb32FImage> {
+    use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
+    use rawler::rawimage::RawPhotometricInterpretation::LinearRaw;
+
+    if calibrate || raw.cpp != 3 || !matches!(raw.photometric, LinearRaw) {
+        let mut develop = RawDevelop::default();
+        develop.steps.retain(|step| {
+            *step != ProcessingStep::SRgb && (calibrate || *step != ProcessingStep::Calibrate)
+        });
+        let intermediate = develop.develop_intermediate(&raw)?;
+        drop(raw);
+        let dimensions = intermediate.dim();
+        let pixels = match intermediate {
+            // Reuse the owned RGB allocation instead of copying every float.
+            Intermediate::ThreeColor(pixels) => pixels.into_inner().into_flattened(),
+            Intermediate::Monochrome(pixels) => pixels
+                .data
+                .into_iter()
+                .flat_map(|value| [value; 3])
+                .collect(),
+            Intermediate::FourColor(_) => anyhow::bail!("RAW calibration did not produce RGB"),
+        };
+        return ImageBuffer::from_raw(dimensions.w as u32, dimensions.h as u32, pixels)
+            .context("Invalid RAW working dimensions");
+    }
+    // Already demosaiced. Reuse the interleaved buffer, keeping WB and calibration editable.
+    raw.apply_scaling()?;
+    let rawler::RawImageData::Float(mut pixels) = raw.data else {
+        anyhow::bail!("Invalid linear RAW data");
+    };
+    let (mut w, mut h) = (raw.width, raw.height);
+    if let Some(rect) = raw.crop_area.or(raw.active_area) {
+        let (x, y) = (rect.x(), rect.y());
+        (w, h) = (rect.width(), rect.height());
+        ensure!(
+            w > 0
+                && h > 0
+                && w <= raw.width
+                && h <= raw.height
+                && x <= raw.width - w
+                && y <= raw.height - h,
+            "Invalid linear RAW crop"
+        );
+        for row in 0..h {
+            let start = 3 * ((row + y) * raw.width + x);
+            pixels.copy_within(start..start + w * 3, row * w * 3);
+        }
+        pixels.truncate(w * h * 3);
+    }
+    ImageBuffer::from_raw(w as u32, h as u32, pixels).context("Invalid linear RAW dimensions")
 }
 
 // BaselineExposure from LRC 15.4 DNG exports of the six documented RAW fixtures.

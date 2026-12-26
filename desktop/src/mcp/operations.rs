@@ -575,8 +575,10 @@ impl Operations {
                 self.jobs.start("denoise", self.app.clone(), move |cancel, _| {
                     let (recipe, revision) = operations.state.with_catalog(|catalog| settings(catalog, input.id))?;
                     let token = format!("mcp-{:032x}", rand::random::<u128>());
-                    let comparison = crate::ai_denoise::preview_trial(&operations.state, &operations.denoise,
-                        input.id, token.clone(), None, strength, recipe, cancel)?;
+                    let trial = crate::ai_denoise::TrialRequest {
+                        id: input.id, token: token.clone(), previous_token: None, strength, settings: recipe,
+                    };
+                    let comparison = crate::ai_denoise::preview_trial(&operations.state, &operations.denoise, trial, cancel)?;
                     Ok(json!({"token":token,"id":input.id,"revision":revision,"metrics":comparison.metrics}))
                 })?
             }
@@ -668,7 +670,7 @@ impl Operations {
                                 input.destination.join(format!("{stem}-{photo_id}-edited.{extension}"))
                             };
                             crate::batch_export::export_to(
-                                (&operations.state.db, photo_id), &source, &settings, &input.format, &input.options, &destination, &cancelled,
+                                &source, &settings, &input.format, &input.options, &destination, &cancelled,
                             )?;
                             Ok(destination)
                         });

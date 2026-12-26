@@ -76,7 +76,12 @@ impl Renderer {
         );
         #[cfg(target_os = "macos")]
         if ext == "dng" {
-            return self.native.render(source, destination, bound, cancelled);
+            let native = self.native.render(source, destination, bound, cancelled);
+            if native.is_ok() || cancelled() || destination.exists() {
+                return native;
+            }
+            // ImageIO can reject the sensor encoding even when the DNG contains
+            // a readable camera preview. Try the same isolated reader as other RAWs.
         }
         if openroom_catalog::RAW_EXTENSIONS.contains(&ext)
             || ["heic", "heif", "hif", "tif", "tiff", "avif", "psd", "psb"].contains(&ext)

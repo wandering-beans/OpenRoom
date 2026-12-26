@@ -517,22 +517,39 @@ impl RawImage {
   /// with floating point values in range 0.0 .. 1.0.
   /// Internal blacklevel and whitelevel is reset to 0.0 and 1.0 to match image data.
   pub fn apply_scaling(&mut self) -> crate::Result<()> {
-    let mut pixels = self.data.as_f32();
+    if let RawImageData::Integer(data) = &self.data {
+      self.data = RawImageData::Float(convert_to_f32_unscaled(data));
+    }
+    let RawImageData::Float(pixels) = &mut self.data else { unreachable!() };
     match &self.photometric {
-      RawPhotometricInterpretation::BlackIsZero => todo!(),
       RawPhotometricInterpretation::Cfa(_) => {
         correct_blacklevel_cfa(
-          pixels.to_mut(),
+          pixels,
           self.width,
           self.height,
           &self.blacklevel.as_bayer_array(),
           &self.whitelevel.as_bayer_array(),
         );
-        self.data = RawImageData::Float(pixels.into_owned());
       }
-      RawPhotometricInterpretation::LinearRaw => {
-        correct_blacklevel(pixels.to_mut(), &self.blacklevel.as_vec(), &self.whitelevel.as_vec());
-        self.data = RawImageData::Float(pixels.into_owned());
+      RawPhotometricInterpretation::BlackIsZero | RawPhotometricInterpretation::LinearRaw => {
+        let black = self.blacklevel.as_vec();
+        let white = self.whitelevel.as_vec();
+        let (w, h) = (self.blacklevel.width, self.blacklevel.height);
+        if w == 1 && h == 1 {
+          correct_blacklevel(pixels, &black, &white);
+        } else if self.cpp == white.len() && self.cpp * w * h == black.len() && w > 0 && h > 0 {
+          // DNG BlackLevelRepeatDim repeats in two dimensions, independently of the channels.
+          let row = w * self.cpp;
+          for (y, samples) in pixels.chunks_exact_mut(self.width * self.cpp).enumerate() {
+            let origin = (y % h) * row;
+            for (i, value) in samples.iter_mut().enumerate() {
+              let b = black[origin + i % row];
+              *value = (*value - b).max(0.0) / (white[i % self.cpp] - b);
+            }
+          }
+        } else {
+          return Err("Invalid linear RAW levels".into());
+        }
       }
     }
     self.blacklevel.levels.iter_mut().for_each(|x| *x = Rational::new(0, 1));

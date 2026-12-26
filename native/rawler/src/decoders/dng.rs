@@ -36,7 +36,8 @@ impl<'a> Decoder for DngDecoder<'a> {
     let raw = self.get_raw_ifd()?;
     let width = fetch_tiff_tag!(raw, TiffCommonTag::ImageWidth).force_usize(0);
     let height = fetch_tiff_tag!(raw, TiffCommonTag::ImageLength).force_usize(0);
-    let cpp = fetch_tiff_tag!(raw, TiffCommonTag::SamplesPerPixel).force_usize(0);
+    let samples = raw.get_entry(TiffCommonTag::SamplesPerPixel);
+    let mut cpp = samples.map_or(1, |e| e.force_usize(0));
     let bits = fetch_tiff_tag!(raw, TiffCommonTag::BitsPerSample).force_u32(0);
     let orientation = Orientation::from_tiff(self.tiff.root_ifd());
 
@@ -56,19 +57,52 @@ impl<'a> Decoder for DngDecoder<'a> {
       // panic!("Camera {} / {} is not in the camera catalog", cam.make, cam.model);
     }
 
-    let blacklevel = self.get_blacklevels(raw)?;
-    let whitelevel = self.get_whitelevels(raw)?.or(Some(WhiteLevel::new_bits(bits, cpp)));
-
     let photometric = match fetch_tiff_tag!(raw, TiffCommonTag::PhotometricInt).force_u32(0) {
       1 => RawPhotometricInterpretation::BlackIsZero,
       32803 => RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
       34892 => RawPhotometricInterpretation::LinearRaw,
-      _ => todo!(),
+      value => return Err(RawlerError::unsupported(&cam, format!("Unsupported DNG photometric interpretation: {value}"))),
     };
 
-    let raw_data = plain_image_from_ifd(raw, file)?;
+    // Header probes must not allocate or decompress the image before the caller checks its dimensions.
+    if width == 0 || height == 0 || !(1..=4).contains(&cpp) || width.checked_mul(cpp).and_then(|n| n.checked_mul(height)).is_none() {
+      return Err("Invalid DNG dimensions".into());
+    }
+    let mut blacklevel = self.get_blacklevels(raw, cpp)?;
+    let mut whitelevel = self.get_whitelevels(raw, cpp, bits)?;
+    let mut raw_data = if dummy {
+      RawImageData::Integer(Vec::new())
+    } else {
+      // The strip and tile readers both require the TIFF default to be explicit.
+      let mut raw = std::borrow::Cow::Borrowed(raw);
+      if samples.is_none() {
+        let tag = TiffCommonTag::SamplesPerPixel.into();
+        raw.to_mut().entries.insert(tag, Entry { tag, value: Value::Short(vec![1]), embedded: None });
+      }
+      plain_image_from_ifd(&raw, file)?
+    };
+    // Dual-sample CFA files store two measurements at each photosite. Use
+    // the first exposure and its calibration, just as for a single-plane RAW.
+    if cpp == 2 && matches!(photometric, RawPhotometricInterpretation::Cfa(_)) {
+      fn first_plane<T: Copy>(samples: &mut Vec<T>) {
+        for i in 0..samples.len() / 2 {
+          samples[i] = samples[2 * i];
+        }
+        samples.truncate(samples.len() / 2);
+      }
+      match &mut raw_data {
+        RawImageData::Integer(samples) => first_plane(samples),
+        RawImageData::Float(samples) => first_plane(samples),
+      }
+      if let Some(black) = &mut blacklevel {
+        first_plane(&mut black.levels);
+        black.cpp = 1;
+      }
+      whitelevel.0.truncate(1);
+      cpp = 1;
+    }
     let wb_coeffs = self.get_wb(&cam)?;
-    let mut image = RawImage::new_with_data(cam, raw_data, width * cpp, height, cpp, wb_coeffs, photometric, blacklevel, whitelevel, dummy);
+    let mut image = RawImage::new_with_data(cam, raw_data, width * cpp, height, cpp, wb_coeffs, photometric, blacklevel, Some(whitelevel), dummy);
     image.orientation = orientation;
     Ok(image)
   }
@@ -88,8 +122,23 @@ impl<'a> Decoder for DngDecoder<'a> {
       cam.clean_model = known_cam.clean_model;
     }
     let exif = Exif::new(self.tiff.root_ifd())?;
-    let mdata = RawMetadata::new(&cam, exif);
-    Ok(mdata)
+    // A native Pentax DNG stores the maker IFD relative to the private block.
+    // Restrict the TIFF reader to that block. Optional lens data must not
+    // prevent opening the photo or override an explicit EXIF lens name.
+    if exif.lens_model.is_none()
+      && let Some(entry) = self.tiff.root_ifd().get_entry(DngTag::DNGPrivateData)
+      && let Value::Byte(data) | Value::Undefined(data) = &entry.value
+      && let Some(endian) = match data.get(..10) {
+        Some(b"PENTAX \0II") => Some(crate::bits::Endian::Little),
+        Some(b"PENTAX \0MM") => Some(crate::bits::Endian::Big),
+        _ => None,
+      }
+      && let Ok(notes) = IFD::new(&mut std::io::Cursor::new(data), 10, 0, 0, endian, &[])
+      && let Some(lens) = pef::pentax_lens(&cam, &notes)
+    {
+      return Ok(RawMetadata::new_with_lens(&cam, exif, Some(lens.clone())));
+    }
+    Ok(RawMetadata::new(&cam, exif))
   }
 
   fn thumbnail_image(&self, file: &RawSource, _params: &RawDecodeParams) -> Result<Option<DynamicImage>> {
@@ -203,27 +252,27 @@ impl<'a> Decoder for DngDecoder<'a> {
 
 impl<'a> DngDecoder<'a> {
   fn get_raw_ifd(&self) -> Result<&IFD> {
-    let ifds = self
-      .tiff
-      .find_ifds_with_tag(TiffCommonTag::Compression)
-      .into_iter()
-      .filter(|ifd| {
-        let compression = (**ifd)
-          .get_entry(TiffCommonTag::Compression)
-          .expect("This IFD must contains this tag")
-          .force_u32(0);
-        let subsampled = match (**ifd).get_entry(TiffCommonTag::NewSubFileType) {
-          Some(e) => e.force_u32(0) & 1 != 0,
-          None => false,
-        };
-        !subsampled && (compression == 7 || compression == 8 || compression == 1 || compression == 0x884c || compression == 52546)
-      })
-      .collect::<Vec<&IFD>>();
-    if let Some(first) = ifds.first() {
-      Ok(first)
-    } else {
-      Err(RawlerError::DecoderFailed(format!("TODO: Unsupported DNG compression")))
+    let mut unsupported = None;
+    for ifd in self.tiff.find_ifds_with_tag(TiffCommonTag::PhotometricInt) {
+      // Enhanced images, previews, depth maps and masks can precede the primary RAW.
+      if ifd.get_entry(TiffCommonTag::NewSubFileType).is_some_and(|e| e.force_u32(0) != 0) {
+        continue;
+      }
+      let compression = ifd.get_entry(TiffCommonTag::Compression).map_or(1, |e| e.force_u32(0));
+      if matches!(compression, 1 | 7 | 8 | 0x884c | 52546) {
+        return Ok(ifd);
+      }
+      unsupported = Some(compression);
     }
+    Err(match unsupported {
+      Some(id) => RawlerError::Unsupported {
+        what: format!("Unsupported DNG compression {id}"),
+        make: String::new(),
+        model: String::new(),
+        mode: "dng".into(),
+      },
+      None => RawlerError::DecoderFailed("Missing DNG image directory".into()),
+    })
   }
 
   fn make_camera(&self, raw: &IFD, width: usize, height: usize) -> Result<Camera> {
@@ -258,8 +307,8 @@ impl<'a> DngDecoder<'a> {
       None
     };
 
-    let linear = fetch_tiff_tag!(raw, TiffCommonTag::PhotometricInt).force_usize(0) == 34892;
-    let cfa = if linear { CFA::default() } else { self.get_cfa(raw)? };
+    let mosaic = fetch_tiff_tag!(raw, TiffCommonTag::PhotometricInt).force_usize(0) == 32803;
+    let cfa = if mosaic { self.get_cfa(raw)? } else { CFA::default() };
     let color_matrix = self.get_color_matrix()?;
     let real_bps = if raw.has_entry(TiffCommonTag::Linearization) {
       // If DNG contains linearization table, output is always 16 bits
@@ -306,13 +355,15 @@ impl<'a> DngDecoder<'a> {
     }
   }
 
-  fn get_blacklevels(&self, raw: &IFD) -> Result<Option<BlackLevel>> {
-    let cpp = raw.get_entry(TiffCommonTag::SamplesPerPixel).map(|entry| entry.force_usize(0)).unwrap_or(1);
+  fn get_blacklevels(&self, raw: &IFD, cpp: usize) -> Result<Option<BlackLevel>> {
     if let Some(entry) = raw.get_entry(TiffCommonTag::BlackLevels) {
       let levels = match &entry.value {
         Value::Short(black) => black.iter().copied().map(Rational::from).collect(),
         Value::Long(black) => black.iter().copied().map(Rational::from).collect(),
         Value::Rational(black) => black.clone(),
+        Value::SRational(black) if black.iter().all(|v| v.n >= 0 && v.d > 0) => {
+          black.iter().map(|v| Rational::new(v.n as u32, v.d as u32)).collect()
+        }
         _ => return Err(format!("Unsupported BlackLevel type: {}", entry.value_type_name()).into()),
       };
       let mut repeat = (1, 1);
@@ -327,38 +378,52 @@ impl<'a> DngDecoder<'a> {
           log::warn!("File has BlackLevelRepeatDim tag but with invalid length: {}", value.len());
         }
       }
-      Ok(Some(BlackLevel::new(&levels, repeat.1, repeat.0, cpp)))
+      if repeat.1.checked_mul(repeat.0).and_then(|n| n.checked_mul(cpp)) != Some(levels.len()) || levels.is_empty() {
+        return Err("Invalid DNG black level dimensions".into());
+      }
+      let mut black = BlackLevel::new(&levels, repeat.1, repeat.0, cpp);
+      if let Some((x, y)) = self.sensor_shift(raw, black.width, black.height) {
+        black = black.shift(x, y);
+      }
+      Ok(Some(black))
     } else {
       Ok(None)
     }
   }
 
-  fn get_whitelevels(&self, raw: &IFD) -> Result<Option<WhiteLevel>> {
-    let cpp = fetch_tiff_tag!(raw, TiffCommonTag::SamplesPerPixel).force_usize(0);
+  fn get_whitelevels(&self, raw: &IFD, cpp: usize, bits: u32) -> Result<WhiteLevel> {
     if let Some(levels) = raw.get_entry(TiffCommonTag::WhiteLevel) {
       let mut whitelevels = WhiteLevel((0..levels.count()).map(|i| levels.force_u32(i as usize)).collect());
       // Fixes a bug where only a single whitelevel value is given.
       if whitelevels.0.len() == 1 && cpp > 1 {
         whitelevels.0 = vec![whitelevels.0[0]; cpp];
       }
-      return Ok(Some(whitelevels));
+      Ok(whitelevels)
+    } else if SampleFormat::extract(raw)? == Some(SampleFormat::IEEEFP) {
+      Ok(WhiteLevel::new(vec![1; cpp]))
+    } else {
+      Ok(WhiteLevel::new_bits(bits, cpp))
     }
-    Ok(None)
   }
 
   fn get_cfa(&self, raw: &IFD) -> Result<CFA> {
     let pattern = fetch_tiff_tag!(raw, TiffCommonTag::CFAPattern);
     let cfa = CFA::new_from_tag(pattern);
-    // If DNG has active area, we need to calulate back the CFA pattern,
-    // because for DNG the CFAPattern is relative to ActiveArea and we
-    // use (0, 0) as starting point.
-    if let Some(active_area) = self.get_active_area_borders(raw) {
-      let top = active_area[0];
-      let left = active_area[1];
-      Ok(cfa.shift(left % cfa.width, top % cfa.height))
+    if !cfa.is_valid() {
+      return Err("Empty DNG CFA pattern".into());
+    }
+    if let Some((x, y)) = self.sensor_shift(raw, cfa.width, cfa.height) {
+      Ok(cfa.shift(x, y))
     } else {
       Ok(cfa)
     }
+  }
+
+  // Both DNG patterns start at ActiveArea. The decoder indexes them from sensor (0, 0).
+  fn sensor_shift(&self, raw: &IFD, width: usize, height: usize) -> Option<(usize, usize)> {
+    let [top, left, ..] = self.get_active_area_borders(raw)?;
+    let (x, y) = (left % width, top % height);
+    (x != 0 || y != 0).then_some((width - x, height - y))
   }
 
   fn get_active_area_borders(&self, raw: &IFD) -> Option<[usize; 4]> {

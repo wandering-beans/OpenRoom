@@ -13,8 +13,7 @@ mod preferences;
 mod profile;
 mod updates;
 mod trash;
-#[cfg(desktop_rtengine)]
-mod rtengine_worker;
+mod develop_worker;
 mod workflow;
 use openroom_catalog::{Annotation, Catalog, Cursor, Detail, Folder, Query, Root, ScanReport};
 use media::Renderer;

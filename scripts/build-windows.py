@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+import camera_data
+
 
 def vc_runtime():
     # The desktop app and CLI share the release MSVC runtime.
@@ -30,8 +32,7 @@ def main():
         raise SystemExit('Build this installer on Windows with scripts/windows-dev.ps1 loaded.')
     root = Path(__file__).resolve().parents[1]
     subprocess.run([sys.executable, str(root / "scripts/check-lensfun-release.py")], check=True)
-    result = subprocess.check_output([sys.executable, str(root / 'scripts/build-rtengine.py')], cwd=root)
-    native = json.loads(result)
+    camera_data.build(root / ".tools/camera.zip")
     target = root / '.tools/windows-bundle'
     target.parent.mkdir(exist_ok=True)
     cli_manifest = str(root / 'desktop/cli/Cargo.toml')
@@ -46,9 +47,7 @@ def main():
         for name in ['msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll']:
             shutil.copy2(crt / name, staging / name)
         shutil.copy2(Path(metadata['target_directory']) / 'release/openroomctl.exe', staging)
-        for dll in [native['library'], *native['runtime']]:
-            shutil.copy2(dll, staging / Path(dll).name)
-        shutil.copytree(native['data'], staging / 'rtengine')
+        shutil.copy2(root / ".tools/camera.zip", staging)
         notices = staging / 'licenses'
         shutil.copytree(root / 'licenses', notices / 'third-party')
         for name in ['LICENSE', 'COPYRIGHT.md', 'THIRD_PARTY.md', 'DISCLAIMER.md', 'TERMS.md']:
@@ -57,15 +56,8 @@ def main():
         shutil.copy2(rawler / 'LICENSE', notices / 'Rawler-LGPL-2.1.txt')
         for source in [rawler / 'OPENROOM_PATCH.txt', *rawler.glob('*.patch')]:
             shutil.copy2(source, notices / source.name)
-        for name in ['source.json', 'float-preview.patch', 'metadata-time.patch', 'lens-candidates.patch',
-                     'preview-region.patch', 'lens-map.patch', 'lens-batch.patch', 'denoise-region.patch',
-                     'decoded-thumbnail.patch', 'mosaic-prepare.patch', 'amaze-tiles.patch',
-                     'lens-rgb.patch', 'portrait-preview.patch', 'nikon-he.patch', 'linear-preview.patch',
-                     'fit-preview.patch', 'sensor-preview.patch', 'zoom-preview.patch',
-                     'COPYING.GPL-3.0']:
-            shutil.copy2(root / 'native/rtengine' / name, notices / name)
-        prefix = Path(os.environ['OPENROOM_MSYS2_PREFIX'])
-        shutil.copytree(prefix / 'share/licenses', notices / 'msys2')
+        for name in ['source.json', 'COPYING.GPL-3.0']:
+            shutil.copy2(root / 'native/camera' / name, notices / name)
         vcpkg = Path(os.environ['VCPKG_ROOT']) / 'installed/x64-windows-static-md/share'
         for copyright in vcpkg.glob('*/copyright'):
             destination = notices / 'vcpkg' / copyright.parent.name

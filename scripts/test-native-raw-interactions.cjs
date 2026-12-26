@@ -1,4 +1,4 @@
-// Real WebView2 and rtengine, against the benchmark's disposable catalog.
+// Real WebView2 and RAW development, against the benchmark's disposable catalog.
 const assert = require('node:assert/strict');
 
 module.exports = async function interactions(page, photo, second) {

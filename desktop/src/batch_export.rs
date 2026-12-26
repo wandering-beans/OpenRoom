@@ -180,7 +180,6 @@ pub(crate) fn copy_raw(source: &Path, folder: &Path, cancelled: &dyn Fn() -> boo
 
 /// Render into the destination directory and publish without replacing existing files.
 pub fn export_to(
-    catalog_photo: (&Path, i64),
     source: &Path,
     settings: &Settings,
     format: &str,
@@ -205,10 +204,7 @@ pub fn export_to(
     let output = temporary.path().join("image");
     let recipe = temporary.path().join("recipe.json");
     std::fs::write(&recipe, serde_json::to_vec(settings)?)?;
-    let calibration = openroom_media::is_raw(source).then(|| {
-        crate::library_previews::CameraMatch::lookup(catalog_photo.0, catalog_photo.1, source)
-    }).flatten().filter(|matched| matched.gain.is_some());
-    let gain = calibration.as_ref().and_then(|matched| matched.gain);
+    let original = crate::library_previews::file_id(source);
     #[cfg(not(test))]
     {
         let mut command = std::process::Command::new(std::env::current_exe()?);
@@ -219,17 +215,16 @@ pub fn export_to(
             .arg(&recipe)
             .arg(format)
             .arg(serde_json::to_string(options)?);
-        if let Some(gain) = gain { command.arg(gain.to_string()); }
         let _: serde_json::Value = crate::media::run_worker(command, Some(&output), cancelled)?;
     }
     #[cfg(test)]
     {
         openroom_develop::export_source_with_calibration(
-            source, settings, &output, format, options, gain,
+            source, settings, &output, format, options, None,
         )?;
     }
     ensure!(!cancelled(), "書き出しを中止しました");
-    ensure!(calibration.is_none_or(|matched| matched.matches(source)), "書き出し中に原本が変更されました。");
+    ensure!(original.is_none() || original == crate::library_previews::file_id(source), "書き出し中に原本が変更されました。");
     publish(&output, destination)
 }
 
@@ -314,7 +309,7 @@ pub async fn export_develop_batch(
                 if let Some((extension, settings)) = render {
                     let stem = output_stem(&naming, &source, id, index + 1)?;
                     let destination = available_destination(&folder, &stem, extension);
-                    export_to((&db, id), &source, &settings, &format, &options, &destination, &cancelled)
+                    export_to(&source, &settings, &format, &options, &destination, &cancelled)
                 } else {
                     copy_raw(&source, &folder, &cancelled).map(|_| ())
                 }

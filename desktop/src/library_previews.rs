@@ -51,10 +51,7 @@ pub struct Progress {
 #[derive(Serialize, Deserialize)]
 struct Images {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    camera_saturation: Option<f32>,
-    // Legacy preview files keep their original storage stamp. Bind only the new RAW measurement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    camera_saturation_source: Option<String>,
+    camera_profile: Option<openroom_develop::CameraProfileKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<Binding>,
     version: String,
@@ -106,49 +103,6 @@ impl StoredPair {
     }
 }
 
-// A source-only value from the neutral RAW render, independent of the editing recipe.
-pub(super) struct CameraMatch {
-    pub(super) gain: Option<f32>,
-    record: openroom_catalog::previews::PreviewRecord,
-    source_id: String,
-}
-
-impl CameraMatch {
-    pub(super) fn lookup(db: &Path, id: i64, source: &Path) -> Option<Self> {
-        Self::from_catalog(&Catalog::open(db).ok()?, id, source)
-    }
-
-    pub(super) fn from_catalog(catalog: &Catalog, id: i64, source: &Path) -> Option<Self> {
-        let record = catalog.library_preview(id).ok()??;
-        let images: Images = serde_json::from_str(record.data.as_deref()?).ok()?;
-        if !images.raw_developed || images.camera_fallback || images.version != VERSION
-            || images.render_version != format!("{}-raw-library-v1", openroom_develop::RAW_RENDER_VERSION)
-        {
-            return None;
-        }
-        let source_id = relocation::file_id(source)?;
-        let verified = match images.binding {
-            Some(binding) if binding.file_id != source_id => return None,
-            Some(_) => true,
-            None => images.camera_saturation_source.as_ref() == Some(&source_id),
-        };
-        let gain = images.camera_saturation.filter(|v| verified && (0.75..=1.8).contains(v));
-        Some(Self { gain, record, source_id })
-    }
-
-    pub(super) fn matches(&self, source: &Path) -> bool {
-        relocation::file_id(source).as_ref() == Some(&self.source_id)
-    }
-
-    pub(super) fn remember(&self, db: &Path, id: i64, source: &Path, computed: Option<f32>) {
-        if self.gain.is_some() { return; }
-        if let Some(gain) = computed.filter(|v| (0.75..=1.8).contains(v))
-            && self.matches(source) && let Ok(catalog) = Catalog::open(db) {
-            let _ = catalog.cache_camera_saturation(id, &self.record, gain, &self.source_id);
-        }
-    }
-}
-
 fn dominant_colors(image: &image::RgbImage) -> Vec<u8> {
     let (w, h) = image.dimensions();
     let (nx, ny) = (w.min(64), h.min(64));
@@ -173,6 +127,7 @@ impl Images {
     fn outdated(&self, raw: bool) -> bool {
         if raw {
             (!self.raw_developed && !self.camera_fallback)
+                || self.camera_profile.as_ref().is_some_and(|key| !key.is_current())
                 || self.render_version != format!("{}-raw-library-v1", openroom_develop::RAW_RENDER_VERSION)
         } else {
             self.render_version != openroom_develop::RENDER_VERSION
@@ -1306,9 +1261,9 @@ impl Store {
                     invalid_source = !cancelled() && crate::media::confirmed_bad_input(&request.as_ref().unwrap().source);
                 })
             };
-            let mut camera_saturation = None;
+            let mut camera_profile = None;
             let (pixels, info) = if let Some(pixels) = stored_pixels {
-                camera_saturation = previous.as_ref().and_then(|images| images.camera_saturation);
+                camera_profile = previous.as_ref().and_then(|images| images.camera_profile.clone());
                 (pixels, stored.as_ref().unwrap().clone())
             } else if json.is_some() || raw {
                 let settings = json
@@ -1317,19 +1272,19 @@ impl Store {
                     .transpose()?
                     .unwrap_or_default();
                 let develop = crate::develop::request_for_source(
-                    state, catalog, id, &settings, 1600, request.as_ref().unwrap().clone(),
+                    state, id, &settings, 1600, request.as_ref().unwrap().clone(),
                 )?;
                 match crate::develop::library_pixels(state, &develop, &settings, cancelled) {
-                    Ok((pixels, info, gain)) => {
-                        camera_saturation = gain;
+                    Ok((pixels, info, profile)) => {
+                        camera_profile = profile;
                         (pixels, info)
                     }
                     Err(error)
                         if raw
                             && json.is_none()
-                            && error.to_string().contains("rtengine cannot decode the photo (-2)") =>
+                            && error.to_string().contains(openroom_media::develop_input::UNSUPPORTED_RAW) =>
                     {
-                        // LibRaw -2 is unsupported input; never hide edits or transient failures.
+                        // Use the embedded image only for unsupported cameras with no edits.
                         camera_fallback = true;
                         raw_developed = false;
                         render_source()?
@@ -1372,8 +1327,7 @@ impl Store {
                 waiter.notify_waiters();
             }
             let mut images = Images {
-                camera_saturation_source: stored.as_ref().and_then(|_| previous.as_ref()?.camera_saturation_source.clone()),
-                camera_saturation,
+                camera_profile,
                 binding: binding.clone(),
                 version: VERSION.into(),
                 render_version: render_version.clone(),
@@ -1621,8 +1575,7 @@ pub(super) fn prepare_batch(
                 let pending = &pending;
                 let stopped = &stopped;
                 scope.spawn(move || {
-                    #[cfg(desktop_rtengine)]
-                    crate::rtengine_worker::begin_batch();
+                    crate::develop_worker::begin_batch();
                     let cancelled =
                         || state.cancel.load(Ordering::SeqCst) || stopped.load(Ordering::SeqCst);
                     let catalog = match Catalog::open(&state.db) {
@@ -1903,7 +1856,7 @@ mod tests {
     }
 
     #[test]
-    fn camera_match_backfills_only_the_same_source_and_preview_record() {
+    fn library_frames_follow_the_profile_and_source_that_produced_them() {
         let (_dir, state, _root) = fixture();
         let catalog = Catalog::open(&state.db).unwrap();
         let id = catalog.preview_items(None, 0).unwrap()[0];
@@ -1920,39 +1873,12 @@ mod tests {
             assert!(catalog.save_library_preview(id, &record.stamp, Some(&value.to_string()), None).unwrap());
         };
         store(&metadata);
-        let lookup = || CameraMatch::lookup(&state.db, id, &source);
-        let stale = lookup().unwrap();
-        let legacy = lookup().unwrap();
-        assert_eq!(legacy.gain, None);
-        legacy.remember(&state.db, id, &source, Some(1.25));
-        stale.remember(&state.db, id, &source, Some(0.75));
-        assert_eq!(lookup().unwrap().gain, Some(1.25));
-        let mut old = metadata.clone();
-        old.as_object_mut().unwrap().remove("binding");
-        old["camera_saturation"] = 1.8.into();
-        store(&old);
-        let unchecked = lookup().unwrap();
-        assert_eq!(unchecked.gain, None);
-        unchecked.remember(&state.db, id, &source, Some(1.35));
-        assert_eq!(lookup().unwrap().gain, Some(1.35));
-        let saved: serde_json::Value = serde_json::from_str(&catalog.library_preview(id).unwrap().unwrap().data.unwrap()).unwrap();
-        assert!(saved.get("binding").is_none());
-        let original = std::fs::read(&source).unwrap();
-        std::fs::write(&source, b"another RAW").unwrap();
-        assert_eq!(lookup().unwrap().gain, None);
-        std::fs::write(&source, original).unwrap();
-        // Use the current file identity for the remaining bound-record cases.
-        metadata["binding"] = serde_json::to_value(Binding::new(&source, id, &record.stamp)).unwrap();
-        metadata["camera_saturation"] = 8.into();
-        store(&metadata);
-        assert_eq!(lookup().unwrap().gain, None);
-        metadata["render_version"] = "old".into();
-        store(&metadata);
-        assert!(lookup().is_none());
+        // An old, persisted saturation value cannot identify the profile that produced it.
+        metadata["camera_saturation"] = 1.8.into();
+        metadata["camera_profile"] = serde_json::json!({"camera":"Test", "signature":"superseded"});
+        let images: Images = serde_json::from_value(metadata.clone()).unwrap();
+        assert!(images.outdated(true));
         std::fs::write(&source, b"replacement").unwrap();
-        metadata["render_version"] = format!("{}-raw-library-v1", openroom_develop::RAW_RENDER_VERSION).into();
-        store(&metadata);
-        assert!(lookup().is_none());
         assert!(display(0).is_none());
     }
 
@@ -2310,7 +2236,7 @@ mod tests {
             .save_develop_recipe(id, &settings.catalog_recipe().unwrap(), 0)
             .unwrap();
         let error = state.library.generate_explicit(&state, id).unwrap_err();
-        assert!(error.to_string().contains("rtengine cannot decode the photo (-2)"));
+        assert!(error.to_string().contains(openroom_media::develop_input::UNSUPPORTED_RAW));
         assert_eq!(catalog.library_preview(id).unwrap().unwrap().stamp, record.stamp);
         assert_ne!(catalog.preview_stamp(id).unwrap(), record.stamp);
     }

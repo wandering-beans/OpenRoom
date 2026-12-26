@@ -185,6 +185,7 @@ impl RawDevelop {
       _ => todo!(),
     };
 
+    let mut applied_crop = None;
     if self.steps.contains(&ProcessingStep::Demosaic) {
       intermediate = match &rawimage.photometric {
         RawPhotometricInterpretation::Cfa(config) => {
@@ -193,7 +194,8 @@ impl RawDevelop {
               if rawimage.active_area.is_some() && rawimage.fuji_rotation_width.is_some() {
                 panic!("ActiveArea is not possible when rotation is not normalized");
               }
-              rawimage.active_area.unwrap_or(pixels.rect())
+              applied_crop = rawimage.active_area;
+              applied_crop.unwrap_or(pixels.rect())
             } else {
               pixels.rect()
             };
@@ -266,15 +268,23 @@ impl RawDevelop {
         }
       }
 
-      // Some old images may not provide WB coeffs. Assume 1.0 in this case.
-      let mut wb = if rawimage.wb_coeffs[0].is_nan() {
-        [1.0, 1.0, 1.0, 1.0]
-      } else {
+      let wb = if !self.steps.contains(&ProcessingStep::WhiteBalance) {
+        [1.0; 4]
+      } else if !rawimage.wb_coeffs[0].is_nan() {
         rawimage.wb_coeffs
+      } else if components == 4 {
+        // Older RGBE files can omit WB. Estimate the neutral response of all
+        // four sites from the same D65 matrix used below for color conversion.
+        let [x, y, z] = super::xyz::CIE_1931_TRISTIMULUS_D65;
+        let white = xyz2cam.map(|[r, g, b]| r * x + g * y + b * z);
+        if white.iter().all(|v| v.is_finite() && *v > 0.01) {
+          white.map(|v| white[1] / v)
+        } else {
+          [1.0; 4]
+        }
+      } else {
+        [1.0; 4]
       };
-      if !self.steps.contains(&ProcessingStep::WhiteBalance) {
-        wb = [1.0, 1.0, 1.0, 1.0];
-      }
 
       log::debug!("wb: {:?}, coeff: {:?}", wb, xyz2cam);
 
@@ -290,13 +300,9 @@ impl RawDevelop {
       log::debug!("Crop: {:?}", rawimage.crop_area);
       log::debug!("active_area: {:?}", rawimage.active_area);
       if let Some(mut crop) = rawimage.crop_area.or(rawimage.active_area) {
-        if self.steps.contains(&ProcessingStep::Demosaic) && self.steps.contains(&ProcessingStep::CropActiveArea) {
-          // If active area crop was already applied during demosaic, we need to
-          // adapt default crop to active area crop.
-          if let Some(active_area) = &rawimage.active_area {
-            crop = crop.adapt(active_area);
-            log::debug!("Adapt crop to active_area: {:?}", crop);
-          }
+        if let Some(active_area) = &applied_crop {
+          crop = crop.adapt(active_area);
+          log::debug!("Adapt crop to active_area: {:?}", crop);
         }
         if intermediate.dim().w == rawimage.active_area.map(|area| area.d).unwrap_or(rawimage.dim()).w / 2 {
           // Superpixel debayer used

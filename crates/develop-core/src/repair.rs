@@ -109,8 +109,7 @@ impl Spot {
 impl SpotLayout<'_> {
     /// Work backwards through the edits. If this destination is needed, include
     /// its source and the full perimeter sampled by Heal, including earlier repairs.
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-    pub(crate) fn include_if_needed(&self, rect: &mut [u32; 4]) -> bool {
+        pub(crate) fn include_if_needed(&self, rect: &mut [u32; 4]) -> bool {
         let [x, y, w, h] = rect.map(|v| v as i32);
         let [left, top, right, bottom] = self.bounds;
         if left >= x + w || top >= y + h || right < x || bottom < y {

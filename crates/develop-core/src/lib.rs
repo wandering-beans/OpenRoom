@@ -1,9 +1,5 @@
-//! Non-destructive photo development with optional native processing and Metal acceleration.
+//! Non-destructive development from sensor samples to color-managed output.
 mod camera_profile;
-#[cfg(any(
-    test,
-    all(desktop_rtengine, feature = "rtengine")
-))]
 mod camera_saturation;
 mod color;
 mod curve;
@@ -15,8 +11,7 @@ mod raw_color;
 #[cfg(any(test, target_arch = "aarch64"))]
 mod raw_resize;
 pub use raw_color::raster_gray_point;
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-mod rtengine;
+mod engine;
 mod settings;
 pub mod timing;
 #[cfg(all(target_os = "windows", feature = "direct3d"))]
@@ -38,15 +33,8 @@ use mask_space::CanvasMap;
 
 use std::{borrow::Cow, io::Write, path::Path, time::Instant};
 
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub const RENDER_VERSION: &str = "develop-rtengine-5.13-19241791-v14";
-#[cfg(not(all(desktop_rtengine, feature = "rtengine")))]
-pub const RENDER_VERSION: &str = "develop-v11";
-
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub const RAW_RENDER_VERSION: &str = concat!("develop-rtengine-5.13-19241791-v19-", env!("OPENROOM_LENS_DB_VERSION"));
-#[cfg(not(all(desktop_rtengine, feature = "rtengine")))]
-pub const RAW_RENDER_VERSION: &str = RENDER_VERSION;
+pub const RENDER_VERSION: &str = "develop-fast-v1";
+pub const RAW_RENDER_VERSION: &str = concat!("develop-fast-raw-v1-", env!("OPENROOM_LENS_DB_VERSION"));
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BaseInfo {
@@ -77,16 +65,14 @@ pub struct WorkingImage {
     pub info: BaseInfo,
 }
 
-/// Owns one immutable source and reuses its native stage while Rust-only sliders change.
+/// Owns one immutable source and reuses its spatial corrections during tone edits.
 pub struct PreviewRenderer {
     working: WorkingImage,
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
     native_preview: Option<NativePreview>,
 }
 
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
 struct NativePreview {
-    adjustments: openroom_rtengine::Adjustments,
+    adjustments: Settings,
     source_size: u64,
     source_modified: std::time::SystemTime,
     working: Option<WorkingImage>,
@@ -96,7 +82,6 @@ impl PreviewRenderer {
     pub fn new(working: WorkingImage) -> Self {
         Self {
             working,
-            #[cfg(all(desktop_rtengine, feature = "rtengine"))]
             native_preview: None,
         }
     }
@@ -110,25 +95,25 @@ impl PreviewRenderer {
         settings: &Settings,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<RenderedImage> {
-        #[cfg(all(desktop_rtengine, feature = "rtengine"))]
         if self
             .working
             .pixels
             .width()
             .max(self.working.pixels.height())
             <= 1600
-            && rtengine::required(&self.working, settings)
+            && engine::required(&self.working, settings)
         {
             let start = Instant::now();
             settings.validate()?;
             ensure!(!cancelled(), "現像対象が変更されました。");
-            let adjustments = rtengine::projection_key(rtengine::preview_adjustments(&self.working, settings));
+            let adjustments = engine::projection_key(settings, self.working.info.raw.is_some());
             let metadata = std::fs::metadata(self.working.info.native_source.as_ref().unwrap())?;
             let source_modified = metadata.modified()?;
             if self.native_preview.as_ref().is_none_or(|previous| {
                 previous.adjustments != adjustments
                     || previous.source_size != metadata.len()
                     || previous.source_modified != source_modified
+                    || !raw_profile_is_current(&self.working.info)
             }) {
                 self.native_preview = Some(NativePreview {
                     adjustments,
@@ -141,12 +126,12 @@ impl PreviewRenderer {
             }
             let cached = self.native_preview.as_mut().unwrap();
             if cached.working.is_none() {
-                let prepared = rtengine::render(&self.working, settings)?;
+                let prepared = engine::render(&self.working, settings)?;
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 // Retain one 1600px RGBA32F frame (41 MB); larger images stay uncached.
                 cached.working = Some(prepared);
             }
-            let remaining = rtengine::remaining(settings, self.working.info.raw.is_some());
+            let remaining = engine::remaining(settings, self.working.info.raw.is_some());
             let mut frame = render(cached.working.as_ref().unwrap(), &remaining, cancelled)?;
             frame.info.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
             return Ok(frame);
@@ -171,15 +156,7 @@ pub struct RenderedImage {
     pub info: RenderInfo,
 }
 
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub fn is_native_raw(source: &Path) -> bool {
-    rtengine::is_raw(source)
-}
-
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub use rtengine::{RawPreviewStage, release_raw_source, render_raster_region, render_raw_display};
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub use openroom_rtengine::set_preview_limits;
+pub use engine::{RawPreviewStage, release_raw_source, render_raster_region, render_raw_display};
 
 /// Decode only once per source/preview size. RAW always uses sensor data.
 pub fn prepare(source: &Path, bound: u32) -> Result<WorkingImage> {
@@ -216,15 +193,13 @@ fn integer_srgb(image: &DynamicImage) -> Option<Rgba32FImage> {
 pub fn prepare_with_camera_saturation(
     source: &Path,
     bound: u32,
-    _camera_saturation: Option<f32>,
+    camera_saturation: Option<f32>,
 ) -> Result<WorkingImage> {
     ensure!(bound == 0 || bound <= 4096, "Invalid working image bound");
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-    if rtengine::is_raw(source) {
-        return rtengine::prepare_raw(source, bound, _camera_saturation);
+    if openroom_media::is_raw(source) {
+        return engine::prepare_raw(source, bound, camera_saturation);
     }
-    let mut photo = openroom_media::develop_input::decode(source)?;
-    let is_raw = openroom_media::is_raw(source);
+    let photo = openroom_media::develop_input::decode(source)?;
     let (source_width, source_height) = (photo.image.width(), photo.image.height());
     let opaque = matches!(photo.image, DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgb16(_));
     let linear = if !photo.linear && photo.icc.is_none() { integer_srgb(&photo.image) } else { None };
@@ -259,10 +234,6 @@ pub fn prepare_with_camera_saturation(
             },
         )?;
         color_note = "ICCプロファイルから拡張線形sRGBへ変換".into();
-    } else if let Some(raw) = &mut photo.raw {
-        color_note = raw_color::describe(raw);
-    } else if photo.linear && is_raw {
-        color_note = "RAWカメラ行列・撮影時WBから線形sRGBへ変換".into();
     } else if photo.linear {
         color_note = "ICCなし・線形sRGBとして処理".into();
     } else {
@@ -285,14 +256,7 @@ pub fn prepare_with_camera_saturation(
             };
         });
     }
-    let has_raw_color = photo.raw.is_some();
-    let raster_wb_temperature = None;
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-    let raster_wb_temperature = if !is_raw {
-        openroom_rtengine::raster_temperature(source).unwrap_or(None)
-    } else {
-        raster_wb_temperature
-    };
+    let raster_wb_temperature = openroom_media::metadata::raster_temperature(source).unwrap_or(None);
     let mut image = WorkingImage {
         pixels,
         info: BaseInfo {
@@ -300,25 +264,14 @@ pub fn prepare_with_camera_saturation(
             lens_profiles: Vec::new(),
             auto_ca_supported: None,
             camera_saturation: None,
-            native_source: if cfg!(all(
-                desktop_rtengine,
-                feature = "rtengine"
-            )) {
-                Some(source.canonicalize()?)
-            } else {
-                None
-            },
+            native_source: Some(source.canonicalize()?),
             raw: photo.raw,
             raster_wb_temperature,
             source_width,
             source_height,
             width: source_width,
             height: source_height,
-            source_kind: if has_raw_color {
-                "raw-camera-linear".into()
-            } else if photo.linear && is_raw {
-                "raw-sensor-linear".into()
-            } else if !photo.linear {
+            source_kind: if !photo.linear {
                 "raster-display-linear".into()
             } else {
                 "raster-linear".into()
@@ -334,16 +287,38 @@ pub fn prepare_with_camera_saturation(
     Ok(image)
 }
 
+/// A rendered library image only needs the camera and its profile revision.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CameraProfileKey {
+    camera: String,
+    signature: String,
+}
+
+impl CameraProfileKey {
+    pub fn is_current(&self) -> bool {
+        self.signature == camera_profile::signature(&self.camera)
+    }
+}
+
+impl BaseInfo {
+    pub fn camera_profile(&self) -> Option<CameraProfileKey> {
+        self.raw.as_ref().map(|raw| CameraProfileKey {
+            camera: raw.camera.clone(),
+            signature: raw.profile_signature.clone(),
+        })
+    }
+}
+
 pub fn raw_profile_is_current(info: &BaseInfo) -> bool {
-    if info.source_kind == "raw-rtengine-linear" {
-        return info.auto_ca_supported.is_some();
+    if info.source_kind == "raw-fast-linear" && (info.auto_ca_supported.is_none() || info.raw.is_none()) {
+        return false;
     }
     info.raw
         .as_ref()
         .is_none_or(|raw| raw.profile_signature == camera_profile::signature(&raw.camera))
 }
 pub fn refresh_raw_profile(info: &mut BaseInfo) {
-    if info.source_kind == "raw-rtengine-linear" {
+    if info.source_kind == "raw-fast-linear" {
         return;
     }
     if let Some(raw) = &mut info.raw {
@@ -435,7 +410,7 @@ pub fn read_base(path: &Path, info: BaseInfo) -> Result<WorkingImage> {
         "Invalid raster white balance metadata"
     );
     ensure!(
-        info.source_kind != "raw-rtengine-linear" || info.native_source.is_some(),
+        info.source_kind != "raw-fast-linear" || info.native_source.is_some(),
         "Native working cache is missing its source identity"
     );
     if let Some(raw) = &info.raw {
@@ -750,7 +725,7 @@ struct PreviewTile {
 }
 
 fn local_pixels<'a>(
-    use_gpu: bool,
+    _use_gpu: bool,
     pixels: Cow<'a, Rgba32FImage>,
     info: &BaseInfo,
     settings: &Settings,
@@ -780,7 +755,7 @@ fn local_pixels<'a>(
             all(target_os = "windows", feature = "direct3d"),
             all(target_os = "linux", feature = "vulkan")
         ))]
-        if use_gpu && !needs_detail(&local) && !mask.needs_projection(settings.into())
+        if _use_gpu && !needs_detail(&local) && !mask.needs_projection(settings.into())
             && local_transform.apply_gpu_mask(pixels, &local, mask, settings.crop, aspect)
         {
             continue;
@@ -837,16 +812,15 @@ fn process_with<T>(
     cancelled: &(dyn Fn() -> bool + Sync),
     finish: impl FnOnce(Cow<'_, Rgba32FImage>, &mut color::ColorTransform, &Settings, &BaseInfo) -> Result<T>,
 ) -> Result<T> {
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-    if rtengine::required(&working, settings) {
+    if engine::required(&working, settings) {
         settings.validate()?;
         ensure!(!cancelled(), "現像対象が変更されました。");
-        let base = rtengine::render(&working, settings)?;
+        let base = engine::render(&working, settings)?;
         ensure!(!cancelled(), "現像対象が変更されました。");
         return process_with(
             use_gpu,
             Cow::Owned(base),
-            &rtengine::remaining(settings, working.info.raw.is_some()),
+            &engine::remaining(settings, working.info.raw.is_some()),
             tile,
             None,
             cancelled,
@@ -898,7 +872,7 @@ fn process_with<T>(
     };
     let mut transform = if let Some(raw) = raw_transform {
         color::ColorTransform::for_raw(settings, raw)
-    } else if info.source_kind == "rtengine-raw-linear" {
+    } else if info.source_kind == "raw-linear-srgb" {
         color::ColorTransform::for_native_raw(settings)
     } else if info.source_kind == "raster-display-linear" {
         color::ColorTransform::for_raster(settings)
@@ -1031,27 +1005,27 @@ pub fn render(
 
 /// One-shot, full-size DNG comparison. Apply the recipe in the first native
 /// projection and free the sensor before allocating the display image.
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
 pub fn render_dng_comparison(
     source: &Path,
     saved: &Path,
     settings: &Settings,
-) -> Result<RenderedImage> {
+) -> Result<(RenderedImage, Option<CameraProfileKey>)> {
     settings.validate()?;
-    let mut working = rtengine::prepare_export(source, settings, None)?;
+    let (mut working, profile) = engine::prepare_export(source, settings, None)?;
     if source != saved && settings.film_look.is_some() {
         // The uncompressed working copy has different bytes, but the film
         // pattern must match the file that will be reopened after saving.
         working.info.grain_seed = film::source_seed(saved)?;
     }
-    render_working(
+    let frame = render_working(
         Cow::Owned(working),
-        &rtengine::remaining(settings, true),
+        &engine::remaining(settings, true),
         &|| false,
         None,
         0,
         None,
-    )
+    )?;
+    Ok((frame, profile))
 }
 
 fn render_working(
@@ -1134,9 +1108,12 @@ fn finish_preview(
     Ok((image, bins, mask_crop))
 }
 // Match image's float conversion, including its treatment of NaN and rounding.
-fn preview_byte(value: f32) -> u8 {
+fn display_sample(value: f32, max: f32) -> f32 {
     let value = if value < 1. { value.max(0.) } else { 1. };
-    (value * 255.).round() as u8
+    (value * max).round()
+}
+fn preview_byte(value: f32) -> u8 {
+    display_sample(value, 255.) as u8
 }
 #[cfg(test)]
 fn preview_pixels(processed: &Rgba32FImage) -> RgbaImage {
@@ -1258,17 +1235,16 @@ pub fn export_source_with_calibration(
     destination: &Path,
     format: &str,
     options: &ExportOptions,
-    _camera_saturation: Option<f32>,
+    camera_saturation: Option<f32>,
 ) -> Result<()> {
     settings.validate()?;
     options.validate()?;
     ensure!(!destination.exists(), "Destination already exists");
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-    if rtengine::is_raw(source) {
-        let working = rtengine::prepare_export(source, settings, _camera_saturation)?;
+    if openroom_media::is_raw(source) {
+        let (working, _) = engine::prepare_export(source, settings, camera_saturation)?;
         return export_working(
             Cow::Owned(working),
-            &rtengine::remaining(settings, true),
+            &engine::remaining(settings, true),
             destination,
             format,
             options,
@@ -1309,6 +1285,36 @@ pub fn export_with_options(
     )
 }
 
+// Convert scanline blocks in parallel, dropping the float allocation before
+// the encoder starts. JPEG discards alpha. PNG and TIFF keep all four channels.
+fn export_rgb8(source: DynamicImage) -> image::RgbImage {
+    let _time = timing::start("export-rgb8");
+    let source = source.into_rgba32f();
+    let mut out = image::RgbImage::new(source.width(), source.height());
+    out.as_mut().par_chunks_mut(4096 * 3)
+        .zip(source.as_raw().par_chunks(4096 * 4))
+        .for_each(|(output, input)| {
+            for (rgb, &[r, g, b, _]) in output.as_chunks_mut::<3>().0.iter_mut().zip(input.as_chunks::<4>().0) {
+                *rgb = [r, g, b].map(preview_byte);
+            }
+        });
+    out
+}
+
+fn export_rgba16(source: DynamicImage) -> DynamicImage {
+    let _time = timing::start("export-rgba16");
+    let source = source.into_rgba32f();
+    let mut out = image::ImageBuffer::<Rgba<u16>, _>::new(source.width(), source.height());
+    out.as_mut().par_chunks_mut(16384)
+        .zip(source.as_raw().par_chunks(16384))
+        .for_each(|(output, input)| {
+            for (sample, &value) in output.iter_mut().zip(input) {
+                *sample = display_sample(value, 65535.) as u16;
+            }
+        });
+    DynamicImage::ImageRgba16(out)
+}
+
 fn export_working(
     working: Cow<'_, WorkingImage>,
     settings: &Settings,
@@ -1345,10 +1351,10 @@ fn export_working(
         let profile = moxcms::ColorProfile::new_srgb().encode()?;
         match format {
             "jpeg" if options.max_bytes == 0 => {
-                write_jpeg(&mut writer, &image.into_rgb8(), options.quality, profile)?;
+                write_jpeg(&mut writer, &export_rgb8(image), options.quality, profile)?;
             }
             "jpeg" => {
-                let pixels = image.into_rgb8();
+                let pixels = export_rgb8(image);
                 let encode = |quality| -> Result<Vec<u8>> {
                     let mut bytes = Vec::new();
                     write_jpeg(&mut bytes, &pixels, quality, profile.clone())?;
@@ -1380,12 +1386,12 @@ fn export_working(
             "png" => {
                 let mut encoder = image::codecs::png::PngEncoder::new(&mut writer);
                 encoder.set_icc_profile(profile)?;
-                DynamicImage::ImageRgba16(image.into_rgba16()).write_with_encoder(encoder)?;
+                export_rgba16(image).write_with_encoder(encoder)?;
             }
             "tiff" => {
                 let mut encoder = image::codecs::tiff::TiffEncoder::new(&mut writer);
                 encoder.set_icc_profile(profile)?;
-                DynamicImage::ImageRgba16(image.into_rgba16()).write_with_encoder(encoder)?;
+                export_rgba16(image).write_with_encoder(encoder)?;
             }
             _ => unreachable!(),
         }
@@ -1565,6 +1571,19 @@ mod regressions {
     }
 
     #[test]
+    fn export_samples_match_image_at_every_sixteen_bit_rounding_boundary() {
+        let mut values = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1., 0., 1., 2., -0.];
+        for value in 0..65535 {
+            let midpoint = (value as f32 + 0.5) / 65535.;
+            values.extend([midpoint.next_down(), midpoint, midpoint.next_up(), value as f32 / 65535.]);
+        }
+        let pixels = Rgba32FImage::from_raw((values.len() / 4) as u32, 1, values).unwrap();
+        let image = DynamicImage::ImageRgba32F(pixels);
+        assert!(export_rgb8(image.clone()) == image.to_rgb8());
+        assert!(export_rgba16(image.clone()).as_rgba16().unwrap() == &image.to_rgba16());
+    }
+
+    #[test]
     fn parallel_preview_conversion_matches_image_for_extended_values_and_rounding() {
         let mut values = vec![
             f32::NAN,
@@ -1628,8 +1647,7 @@ mod regressions {
             let full = render(&source, &settings, &|| false).unwrap();
             let (cw, ch) = settings.canvas_size(931, 647);
             let [cx, cy, w, h] = crop_rect(&settings, cw, ch);
-            #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-            {
+                        {
                 let tile = render_raster_region(&source, &settings, [cx+97,cy+51,307,201]).unwrap();
                 assert!(tile.image == imageops::crop_imm(&full.image, 97,51,307,201).to_image(), "{kind}");
             }

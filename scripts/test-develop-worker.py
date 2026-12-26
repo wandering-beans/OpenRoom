@@ -7,6 +7,7 @@ import os
 import sys
 import zlib
 import hashlib
+from importlib import import_module
 import json
 from pathlib import Path
 import struct
@@ -84,9 +85,9 @@ def export_content(path, format_name):
     return data
 
 
-def run(binary, *args):
+def run(binary, *args, threads=4):
     result = subprocess.run([str(binary), *map(str, args)], capture_output=True, timeout=90,
-                            env={**os.environ, 'OMP_NUM_THREADS': '4', 'OMP_MAX_ACTIVE_LEVELS': '1'})
+                            env={**os.environ, 'OMP_NUM_THREADS': str(threads), 'OMP_MAX_ACTIVE_LEVELS': '1'})
     assert result.returncode == 0, result.stderr.decode(errors='replace')
     return json.loads(result.stdout)
 
@@ -143,7 +144,20 @@ def main():
             assert max(info['width'], info['height']) <= 4096
             assert info['source_width'] > 0 and info['source_height'] > 0
             if source.suffix.lower() in ['.dng', '.cr2', '.cr3', '.crw', '.arw', '.sr2', '.srf', '.raf', '.nef', '.nrw', '.rw2', '.orf', '.pef', '.rwl', '.srw', '.3fr', '.fff', '.iiq']:
-                assert info['source_kind'] in ['raw-camera-linear', 'raw-sensor-linear', 'raw-rtengine-linear'], info
+                assert info['source_kind'] in ['raw-camera-linear', 'raw-sensor-linear', 'raw-fast-linear'], info
+                if info['source_kind'] == 'raw-fast-linear':
+                    assert info.get('raw') and info['raw'].get('camera'), info
+                    assert isinstance(info.get('auto_ca_supported'), bool), info
+                if (info.get('raw') or {}).get('camera', '').upper() == 'SONY DSC-F828':
+                    assert info['auto_ca_supported'], 'RGBE sensor lost automatic chromatic aberration correction'
+                    # This four-channel camera used to abort on a cold 384px draft.
+                    preview = import_module('test-preview-equivalence')
+                    with preview.worker(args.binary) as process:
+                        size, draft = preview.render(process, source, 384, {})
+                        assert max(size['width'], size['height']) == 384
+                        preview.render(process, source, 1600, {'ca_auto': True})
+                        restored, pixels = preview.render(process, source, 384, {})
+                        assert draft == pixels and size['histogram'] == restored['histogram']
             tags = tiff_tags(base)
             assert 339 in tags, 'Working cache must contain floating point samples'
             assert digest(source) == original, 'Source was modified'

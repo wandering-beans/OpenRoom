@@ -16,7 +16,7 @@ use std::{
 #[cfg(unix)]
 use std::os::{fd::OwnedFd, unix::net::UnixStream as WorkerInput};
 #[cfg(target_os = "windows")]
-#[path = "rtengine_pipe.rs"]
+#[path = "develop_pipe.rs"]
 mod pipe;
 #[cfg(target_os = "windows")]
 use pipe::WorkerInput;
@@ -25,8 +25,6 @@ use pipe::WorkerInput;
 struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     library: Option<bool>,
-    #[serde(default)]
-    retain_wb: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     camera_saturation: Option<f32>,
     #[serde(default)]
@@ -78,7 +76,7 @@ struct Worker {
 const KEEP_WARM: Duration = Duration::from_secs(180);
 
 fn can_handoff(source: &Path) -> bool {
-    engine::is_native_raw(source)
+    openroom_media::is_raw(source)
         && !source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("srf"))
 }
 
@@ -110,14 +108,14 @@ impl Workers {
         if sleeper.is_err() { *self = Self::default(); }
     }
     fn select_draft(&mut self, source: &Path) {
-        if !engine::is_native_raw(source) || !crate::preview_queue::raw_cache_headroom() {
+        if !openroom_media::is_raw(source) || !crate::preview_queue::raw_cache_headroom() {
             self.previous = None;
             return;
         }
         let loaded = |worker: &Worker| worker.loaded.as_ref().is_some_and(|key| key.0 == source);
         if self.current.as_ref().is_some_and(loaded) { return; }
         let retain = self.current.as_ref().is_some_and(|worker| worker.source_id.is_some()
-            && worker.loaded.as_ref().is_some_and(|key| engine::is_native_raw(&key.0)));
+            && worker.loaded.as_ref().is_some_and(|key| openroom_media::is_raw(&key.0)));
         if retain {
             // Keep only identifiable RAWs; reuse the evicted process for the incoming photo.
             std::mem::swap(&mut self.current, &mut self.previous);
@@ -161,16 +159,16 @@ pub(crate) fn with_workers_stopped<T>(install: impl FnOnce() -> crate::Reply<T>)
 }
 // A new viewport can arrive while the previous whole-photo histogram owns FULL.
 static WAITING_FOR_DISPLAY: AtomicBool = AtomicBool::new(false);
-const OVERVIEW_INTERRUPTED: &str = "rtengine: Overview interrupted";
+const OVERVIEW_INTERRUPTED: &str = "Overview interrupted";
 
 fn read_frame(reader: &mut impl BufRead) -> Frame {
     let mut header = String::new();
     (&mut *reader).take(8 * 1024 * 1024 + 1).read_line(&mut header)?;
-    ensure!(header.len() <= 8 * 1024 * 1024, "Invalid rtengine frame header");
+    ensure!(header.len() <= 8 * 1024 * 1024, "Invalid develop frame header");
     if !header.ends_with('\n') {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
-            "rtengine worker disconnected during frame header",
+            "develop worker disconnected during frame header",
         ).into());
     }
     let header: Header = serde_json::from_str(&header)?;
@@ -180,24 +178,24 @@ fn read_frame(reader: &mut impl BufRead) -> Frame {
         }
         anyhow::bail!("{error}");
     }
-    let base = header.base.context("Missing rtengine source metadata")?;
+    let base = header.base.context("Missing develop source metadata")?;
     let Some(info) = header.info else {
         return read_base(reader, base, header.bytes)
             .map(|base| Response::Prepared(Box::new(base)));
     };
     let pixels = u64::from(info.width) * u64::from(info.height);
-    ensure!(pixels > 0 && pixels <= openroom_media::MAX_DEVELOP_PIXELS, "Invalid rtengine frame dimensions");
+    ensure!(pixels > 0 && pixels <= openroom_media::MAX_DEVELOP_PIXELS, "Invalid develop frame dimensions");
     if header.bytes == 0 {
         return Ok(Response::Written(info, Box::new(base)));
     }
     ensure!(
         header.bytes as u64 == pixels * 4,
-        "Invalid rtengine frame dimensions"
+        "Invalid develop frame dimensions"
     );
     let mut bytes = vec![0; header.bytes];
     reader.read_exact(&mut bytes)?;
     let image = image::RgbaImage::from_raw(info.width, info.height, bytes)
-        .context("Invalid rtengine frame")?;
+        .context("Invalid develop frame")?;
     Ok(Response::Rendered(
         RenderedImage { image, info },
         Box::new(base),
@@ -257,13 +255,11 @@ impl Worker {
         let (reader, child_output) = frame_pipe();
         let mut child = Command::new(crate::media::worker_executable()?)
             .arg(if import {
-                "--rtengine-import"
+                "--develop-import"
             } else {
-                "--rtengine-resident"
+                "--develop-resident"
             })
             // Imports can run concurrently. A single foreground sensor can use more cores.
-            .env("OMP_NUM_THREADS", if import { "4" } else { "8" })
-            .env("OMP_MAX_ACTIVE_LEVELS", "1")
             .env("OPENROOM_OVERVIEW_INTERRUPT", "1")
             .envs((!import).then_some(("OPENROOM_CACHE_WB", "1")))
             .stdin(child_input)
@@ -275,11 +271,11 @@ impl Worker {
             child
                 .stdin
                 .take()
-                .context("Missing rtengine worker stdin")?,
+                .context("Missing develop worker stdin")?,
         );
         let mut stdout = BufReader::new(
             reader.or_else(|| child.stdout.take())
-                .context("Missing rtengine worker stdout")?,
+                .context("Missing develop worker stdout")?,
         );
         let (send, output) = mpsc::sync_channel(1);
         let reader = std::thread::spawn(move || {
@@ -315,7 +311,7 @@ impl Worker {
             metadata.modified()?,
         );
         let pixels = if let Some(working) = working.filter(|working| {
-            self.loaded.as_ref() != Some(&key) && working.info.source_kind != "raw-rtengine-linear"
+            self.loaded.as_ref() != Some(&key) && working.info.source_kind != "raw-fast-linear"
         }) {
             request.base = Some(working.info.clone());
             sample_bytes(working.pixels.as_raw())
@@ -324,7 +320,7 @@ impl Worker {
         };
         request.bytes = pixels.len();
         let started = std::time::Instant::now();
-        let mut overview = request.shared_draft && request.bound == 384 && request.region.is_none()
+        let overview = request.shared_draft && request.bound == 384 && request.region.is_none()
             && (request.settings.noise_luma > 0. || request.settings.noise_color > 0.)
             && request.settings.sharpen == 0. && !request.settings.defringe;
         if overview { WAITING_FOR_DISPLAY.store(false, Ordering::Relaxed); }
@@ -341,10 +337,10 @@ impl Worker {
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 ensure!(
                     started.elapsed() < Duration::from_secs(120),
-                    "rtengine worker timed out"
+                    "develop worker timed out"
                 );
                 match self.input.write(bytes) {
-                    Ok(0) => anyhow::bail!("rtengine worker disconnected"),
+                    Ok(0) => anyhow::bail!("develop worker disconnected"),
                     Ok(written) => bytes = &bytes[written..],
                     Err(error)
                         if [
@@ -361,24 +357,21 @@ impl Worker {
             ensure!(!cancelled(), "現像対象が変更されました。");
             ensure!(
                 started.elapsed() < Duration::from_secs(120),
-                "rtengine worker timed out"
+                "develop worker timed out"
             );
             #[cfg(target_os = "windows")]
             self.input.check()?;
-            if overview && WAITING_FOR_DISPLAY.load(Ordering::Relaxed) {
-                // The worker polls its input at tile boundaries. A blank line is
-                // harmless if the complete response is already on its way.
-                #[cfg(unix)]
-                self.input.write_all(b"\n")?;
-                #[cfg(target_os = "windows")]
-                self.input.send(vec![b'\n'], Vec::new())?;
-                overview = false;
-            }
             match self.output.recv_timeout(Duration::from_millis(10)) {
                 Ok(result) => {
                     if result.is_ok() {
                         self.loaded = Some(key);
                         self.draft_only = request.bound == 384 && !request.shared_draft;
+                        // The overview always renders from the 384px sensor cache. Drain its
+                        // bounded response before discarding a stale histogram, so the next
+                        // viewport reuses the decoder without racing a cancellation byte.
+                        if overview && WAITING_FOR_DISPLAY.load(Ordering::Relaxed) {
+                            return Ok(Response::Interrupted);
+                        }
                     }
                     return result;
                 }
@@ -417,7 +410,6 @@ pub fn render(
     match request(
         &mut Request {
             library: Some(false),
-            retain_wb: false,
             camera_saturation: working.info.camera_saturation,
             region: None,
             display_file: None,
@@ -451,7 +443,6 @@ pub fn prepare(
     match request(
         &mut Request {
             library: Some(false),
-            retain_wb: false,
             camera_saturation,
             region: None,
             display_file: None,
@@ -511,7 +502,7 @@ fn lock_workers<'a>(slot: &'a Mutex<Workers>, cancelled: &(dyn Fn() -> bool + Sy
                 if std::ptr::eq(slot, &FULL) { WAITING_FOR_DISPLAY.store(true, Ordering::Relaxed); }
                 std::thread::sleep(Duration::from_millis(5))
             }
-            Err(error) => anyhow::bail!("rtengine worker lock failed: {error}"),
+            Err(error) => anyhow::bail!("develop worker lock failed: {error}"),
         }
     }
 }
@@ -582,7 +573,6 @@ pub(super) fn warm_interactive(
 fn raw_request(source: PathBuf, bound: u32, camera_saturation: Option<f32>, settings: &Settings) -> Request {
     Request {
         library: Some(false),
-        retain_wb: false,
         region: None,
         display_file: None,
         shared_draft: false,
@@ -632,13 +622,19 @@ pub(super) fn raw_preview(
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(RenderedImage, BaseInfo)> {
-    raw_view(source, bound, camera_saturation, settings, None, false, cancelled, cancelled)
+    raw_view(source, bound, camera_saturation, settings, None, false, PreviewSignals { cancelled, interrupt: cancelled })
+}
+
+// A superseded edit can finish in a warm worker. Switching photos must stop it.
+pub(super) struct PreviewSignals<'a> {
+    pub cancelled: &'a (dyn Fn() -> bool + Sync),
+    pub interrupt: &'a (dyn Fn() -> bool + Sync),
 }
 
 pub(super) fn raw_view(source: &Path, bound: u32, camera_saturation: Option<f32>, settings: &Settings,
-    region: Option<[u32; 4]>, interactive: bool, cancelled: &(dyn Fn() -> bool + Sync),
-    interrupt: &(dyn Fn() -> bool + Sync),
+    region: Option<[u32; 4]>, interactive: bool, signals: PreviewSignals<'_>,
 ) -> Result<(RenderedImage, BaseInfo)> {
+    let PreviewSignals { cancelled, interrupt } = signals;
     let mut input = raw_request(source.canonicalize()?, bound, camera_saturation, settings);
     input.region = region;
     if interactive && bound == 384 {
@@ -726,9 +722,9 @@ pub fn library(
     gain: Option<f32>,
     cancelled: &(dyn Fn() -> bool + Sync),
     selected: &dyn Fn() -> bool,
-) -> Option<Result<(image::RgbImage, crate::Preview, Option<f32>)>> {
+) -> Option<Result<crate::develop::LibraryPixels>> {
     let batch = IMPORT_THREAD.get();
-    if !batch && (!engine::is_native_raw(source)
+    if !batch && (!openroom_media::is_raw(source)
         || (cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none())
         || std::env::var_os("AE_BENCH_SEPARATE_WORKERS").is_some()) {
         return None;
@@ -738,7 +734,6 @@ pub fn library(
         ensure!(!cancelled(), "Library preview cancelled");
         let mut request = raw_request(source.to_owned(), 1600, gain, settings);
         request.library = Some(true);
-        request.retain_wb = selected() && can_handoff(source);
         let reply = exchange(slot, true, &mut request, None, cancelled).or_else(|error| {
             // Decoder errors arrive as a complete error frame. Retry only a broken transport.
             use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
@@ -787,7 +782,7 @@ pub fn library(
         Ok((
             openroom_media::into_preview_rgb(frame.image)?,
             preview,
-            base.camera_saturation,
+            base.camera_profile(),
         ))
     };
     // A visible RAW outside a batch still uses the pixel pipe. Drop its decoder when
@@ -808,13 +803,10 @@ fn render_pool(import: bool) -> Result<rayon::ThreadPool> {
 
 pub fn run(import: bool) -> Result<()> {
     let mut background = import;
-    let mut retaining_wb = !import;
     let mut pool = render_pool(background)?;
     let mut input = BufReader::new(std::io::stdin().lock());
-    // The native engine redirects stdout during each call. A long-lived Windows
-    // StdoutLock can keep writing to the handle from the previous frame.
     let mut output = std::io::BufWriter::new(std::io::stdout());
-    let mut resident = None;
+    let mut resident: Option<(_, engine::PreviewRenderer)> = None;
     let mut raw_stage: Option<engine::RawPreviewStage> = None;
     let mut fit_stage: Option<engine::RawPreviewStage> = None;
     let mut draft_stage = None;
@@ -852,18 +844,11 @@ pub fn run(import: bool) -> Result<()> {
             None
         };
         let import = request.library.unwrap_or(import);
-        // A selected photo can keep its WB grid without raising the batch's
-        // thread limit. Switch both pools only on a permanent editor handoff.
-        if background && (!import || retaining_wb != request.retain_wb) {
-            if !import {
-                pool = render_pool(false)?;
-                background = false;
-            }
-            retaining_wb = !import || request.retain_wb;
-            engine::set_preview_limits(pool.current_num_threads(), retaining_wb)?;
+        if background && !import {
+            pool = render_pool(false)?;
+            background = false;
         }
-        // A wakeup sent immediately after the JSON may already be in the
-        // buffered reader, where the native pipe poll cannot see it.
+        // Older clients can queue a cancellation byte with the request.
         let interrupted = request.shared_draft && request.bound == 384 && request.region.is_none()
             && input.buffer().starts_with(b"\n");
         let result = pool.install(|| -> Result<Option<(RenderedImage, BaseInfo)>> {
@@ -881,11 +866,11 @@ pub fn run(import: bool) -> Result<()> {
                 engine::release_raw_source()?;
                 last_source = Some(request.source.clone());
             }
-            if import && !request.prepare && transferred.is_none() && request.bound == 1600 && engine::is_native_raw(&request.source) {
+            if import && !request.prepare && transferred.is_none() && request.bound == 1600 && openroom_media::is_raw(&request.source) {
                 return engine::render_raw_display(&request.source, &request.settings, request.camera_saturation).map(Some);
             }
             if !import && !request.prepare && transferred.is_none() && matches!(request.bound, 0 | 384 | 1600..=4096)
-                && engine::is_native_raw(&request.source) {
+                && openroom_media::is_raw(&request.source) {
                 resident = None;
                 let stage = if request.bound == 384 {
                     &mut draft_stage
@@ -910,10 +895,12 @@ pub fn run(import: bool) -> Result<()> {
                 request.bound,
                 metadata.len(),
                 metadata.modified()?,
+                request.camera_saturation,
             );
             if resident
                 .as_ref()
-                .is_none_or(|(previous, _)| previous != &key)
+                .is_none_or(|(previous, renderer)| previous != &key
+                    || !engine::raw_profile_is_current(&renderer.working().info))
             {
                 // Free the previous resolution before allocating another full float image.
                 resident.take();
@@ -1025,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires AE_TEST_EXECUTABLE pointing to the shipped rtengine worker"]
+    #[ignore = "requires AE_TEST_EXECUTABLE pointing to the shipped develop worker"]
     fn resident_worker_recovers_after_exit_and_cancellation() {
         assert!(std::env::var_os("AE_TEST_EXECUTABLE").is_some());
         let directory = tempfile::tempdir().unwrap();
@@ -1090,18 +1077,24 @@ mod tests {
         let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
         let settings = Settings { noise_luma: 18., noise_color: 14., ..Default::default() };
         let rect = Some([240, 210, 795, 507]);
-        let tile = |s: &Settings| raw_view(&source, 0, Some(1.1), s, rect, false, &|| false, &|| false).unwrap().0.image;
+        let tile = |s: &Settings| raw_view(&source, 0, Some(1.1), s, rect, false,
+            PreviewSignals { cancelled: &|| false, interrupt: &|| false }).unwrap().0.image;
         let first = tile(&settings);
         let pid = FULL.lock().unwrap().current.as_ref().unwrap().child.id();
         let (started, wait) = mpsc::sync_channel(1);
-        // Let the worker start projecting rows before requesting a new tile.
+        // A cached overview may finish in less than one scheduler tick. Coordinate
+        // with the viewport request while the background worker owns the lock.
         let start = Instant::now();
         std::thread::scope(|scope| {
             let background = scope.spawn(|| raw_view(&source, 384, Some(1.1), &settings, None, true,
-                &|| false, &|| {
-                    if start.elapsed() >= Duration::from_millis(50) { let _ = started.try_send(()); }
+                PreviewSignals { cancelled: &|| false, interrupt: &|| {
+                    let _ = started.try_send(());
+                    while !WAITING_FOR_DISPLAY.load(Ordering::Relaxed) {
+                        assert!(start.elapsed() < Duration::from_secs(5), "viewport did not request the worker");
+                        std::thread::yield_now();
+                    }
                     false
-                }));
+                }}));
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             let next = tile(&Settings { noise_luma: 31., ..settings.clone() });
             assert!(background.join().unwrap().is_err(), "histogram blocked the viewport");
@@ -1116,7 +1109,8 @@ mod tests {
     fn cold_drag_keeps_fast_drafts_and_reuses_the_sensor_on_release() {
         let source = PathBuf::from(std::env::var_os("AE_PREVIEW_PHOTO").unwrap());
         let settings = Settings { exposure: 0.5, ..Default::default() };
-        let draft = || raw_view(&source, 384, Some(1.1), &settings, None, true, &|| false, &|| false).unwrap().0.image;
+        let draft = || raw_view(&source, 384, Some(1.1), &settings, None, true,
+            PreviewSignals { cancelled: &|| false, interrupt: &|| false }).unwrap().0.image;
         let display = || raw_preview(&source, 1600, Some(1.1), &settings, &|| false).unwrap().0.image;
         let pid = || FULL.lock().unwrap().current.as_ref().unwrap().child.id();
         clear_workers();
@@ -1151,7 +1145,7 @@ mod tests {
         let now = Instant::now();
         std::thread::scope(|scope| {
             let draft = scope.spawn(|| raw_view(&source, 384, Some(1.1), &settings, None, true,
-                &|| { let _ = started.try_send(()); false }, &|| false));
+                PreviewSignals { cancelled: &|| { let _ = started.try_send(()); false }, interrupt: &|| false }));
             let signal = wait.recv_timeout(Duration::from_secs(5));
             drop(display);
             signal.unwrap();
@@ -1180,14 +1174,18 @@ mod tests {
         let edited = Settings { raw_temperature: Some(5000.), ..settings.clone() };
         // Supersede the edit after it has acquired the worker and started the exchange.
         let result = raw_view(&source, 1600, Some(1.1), &edited, None, false,
-            &|| stale.load(Ordering::SeqCst), &|| { stale.store(true, Ordering::SeqCst); false });
+            PreviewSignals {
+                cancelled: &|| stale.load(Ordering::SeqCst),
+                interrupt: &|| { stale.store(true, Ordering::SeqCst); false },
+            });
         assert!(result.is_err());
         assert_eq!(pid(), Some(original));
         let started = Instant::now();
         assert!(render() == expected);
         let reused = started.elapsed();
 
-        assert!(raw_view(&source, 1600, Some(1.1), &edited, None, false, &|| false, &|| true).is_err());
+        assert!(raw_view(&source, 1600, Some(1.1), &edited, None, false,
+            PreviewSignals { cancelled: &|| false, interrupt: &|| true }).is_err());
         assert_eq!(pid(), None);
         let started = Instant::now();
         assert!(render() == expected);
@@ -1225,7 +1223,7 @@ mod tests {
             height: 1,
             source_width: 1,
             source_height: 1,
-            source_kind: "raw-rtengine-linear".into(),
+            source_kind: "raw-fast-linear".into(),
             color_note: String::new(),
         };
         let bytes: Vec<u8> = [0.25f32, -0.1, 1.5, 1.]
@@ -1274,9 +1272,9 @@ mod tests {
         assert_eq!(pixels().unwrap().0, expected, "recover the interrupted photo in the same import");
         let next = PathBuf::from(std::env::var_os("AE_SECOND_PREVIEW_PHOTO").unwrap());
         assert!(std::fs::read(&next).unwrap() != std::fs::read(&source).unwrap(), "Expected two distinct RAWs");
-        let (recovered, _, gain) = library(&next, &Settings::default(), None, &|| false, &|| false).unwrap().unwrap();
+        let (recovered, _, profile) = library(&next, &Settings::default(), None, &|| false, &|| false).unwrap().unwrap();
         let base = engine::prepare(&next, 1600).unwrap();
-        assert_eq!(gain, base.info.camera_saturation);
+        assert_eq!(profile, base.info.camera_profile());
         let fresh = engine::render(&base, &Settings::default(), &|| false).unwrap();
         assert_eq!(recovered, image::DynamicImage::ImageRgba8(fresh.image).into_rgb8());
         assert_eq!(pixels().unwrap().0, expected);
@@ -1373,7 +1371,8 @@ mod tests {
         let edit = Settings { exposure: 0.5, ..Default::default() };
         clear_workers();
         begin_batch();
-        let (_, _, gain) = library(&a, &Settings::default(), None, &|| false, &|| true).unwrap().unwrap();
+        library(&a, &Settings::default(), None, &|| false, &|| true).unwrap().unwrap();
+        let gain = None;
         let active_pid = || INTERACTIVE.lock().unwrap().current.as_ref().unwrap().child.id();
         let pid = active_pid();
         let (first, _) = raw_preview(&a, 384, gain, &edit, &|| false).unwrap();

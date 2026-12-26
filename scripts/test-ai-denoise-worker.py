@@ -3,6 +3,7 @@
 import argparse
 from importlib import import_module
 import json
+import os
 from pathlib import Path
 import random
 import struct
@@ -44,7 +45,7 @@ def analytic_trials(binary, root):
         (trial / 'settings.json').write_text(settings)
         metrics = worker.run(binary, '--ai-denoise-session', raw, trial, 'analytic', 100)
         assert metrics['provider'] == 'analytic' and metrics['tiles'] == 0, metrics
-        expected = {'before.png', 'after.png', 'result.dng', 'settings.json', 'analytic.u16'}
+        expected = {'before.png', 'before.json', 'after.png', 'result.dng', 'settings.json', 'analytic.u16'}
         assert {f.name for f in trial.iterdir()} == expected
         rgb = (trial / 'analytic.u16').read_bytes()
         assert len(rgb) == 6 * len(samples)
@@ -53,7 +54,7 @@ def analytic_trials(binary, root):
             assert sum(e * e for e in errors) / len(errors) < 25, (pattern, channel)
             assert max(map(abs, errors)) < level * 0.5, (pattern, channel)
         assert worker.digest(trial / 'after.png') != worker.digest(trial / 'before.png')
-        worker.run(binary, '--develop-base', trial / 'result.dng', root / f'{pattern}.tif', 0)
+        base = worker.run(binary, '--develop-base', trial / 'result.dng', root / f'{pattern}.tif', 0)
         if pattern in ('RGGB', xtrans):
             # A reused session, a new session and reopening the compressed
             # output directly must all show and save the same pixels.
@@ -64,11 +65,16 @@ def analytic_trials(binary, root):
                 (repeat / 'settings.json').write_text(settings)
                 if mode == 'cached':
                     (repeat / 'analytic.u16').write_bytes(rgb)
-                    (repeat / 'before.png').write_bytes((trial / 'before.png').read_bytes())
+                    for name in ('before.png', 'before.json'):
+                        (repeat / name).write_bytes((trial / name).read_bytes())
+                    # A current preview must be reused even when re-rendering would look identical.
+                    os.utime(repeat / 'before.png', (0, 0))
                 command = '--ai-denoise' if mode == 'direct' else '--ai-denoise-session'
                 metrics = worker.run(binary, command, raw, repeat, 'analytic', 50)
                 assert metrics['provider'] == ('cached' if mode == 'cached' else 'analytic'), metrics
-                files = expected - {'analytic.u16'} if mode == 'direct' else expected
+                if mode == 'cached':
+                    assert (repeat / 'before.png').stat().st_mtime == 0
+                files = expected - {'analytic.u16', 'before.json'} if mode == 'direct' else expected
                 assert {f.name for f in repeat.iterdir()} == files
                 assert worker.digest(repeat / 'before.png') == worker.digest(trial / 'before.png')
                 results.append((worker.digest(repeat / 'after.png'), worker.digest(repeat / 'result.dng')))
@@ -76,11 +82,24 @@ def analytic_trials(binary, root):
             # Back at zero, a reused original must match the saved, unfiltered
             # result even when the film emulation adds visible grain.
             cached = trial / 'cached'
-            for name in ('after.png', 'result.dng'):
-                (cached / name).unlink()
-            worker.run(binary, '--ai-denoise-session', raw, cached, 'analytic', 0)
-            assert worker.digest(cached / 'after.png') == worker.digest(trial / 'before.png')
+            def rerun(strength):
+                for name in ('after.png', 'result.dng'):
+                    (cached / name).unlink()
+                return worker.run(binary, '--ai-denoise-session', raw, cached, 'analytic', strength)
+            rerun(0)
+            original_preview = worker.digest(trial / 'before.png')
+            assert worker.digest(cached / 'after.png') == original_preview
             assert {f.name for f in cached.iterdir()} == expected
+            if pattern == 'RGGB':
+                # Installing and removing a DCP changes only the rendered preview.
+                profile = root / (base['raw']['camera'] + '.dcp')
+                import_module('test-raw-engine').profile(profile, 1)
+                rerun(0)
+                updated = worker.digest(cached / 'before.png')
+                assert updated == worker.digest(cached / 'after.png') and updated != original_preview
+                profile.unlink()
+                metrics = rerun(50)
+                assert metrics['provider'] == 'cached' and worker.digest(cached / 'before.png') == original_preview
         assert worker.digest(raw) == original
     print('Mathematical model: all four Bayer patterns and X-Trans passed.', flush=True)
 
@@ -92,7 +111,24 @@ def main():
     binary = args.binary.resolve()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
+        os.environ['OPENROOM_CAMERA_PROFILES'] = str(root)
         analytic_trials(binary, root)
+        # Auto WB on some CRWs has no saved multipliers. A crop must still
+        # inherit the full-frame estimate, including colors outside the crop.
+        source = root / 'missing-wb.dng'
+        trial = root / 'estimated'
+        trial.mkdir()
+        samples = ((400, 970, 630 if x < 64 else 490)[x % 2 + y % 2]
+                   for y in range(128) for x in range(256))
+        neutral_dng(source, samples=samples, neutral=None)
+        worker.run(binary, '--ai-denoise', source, trial, 'analytic', '--crop')
+        resident = import_module('test-preview-equivalence')
+        with resident.worker(binary) as process:
+            def neutral(file):
+                return resident.request_frame(process, file, 384, {})[0]['base']['raw']['neutral']
+            expected, actual = neutral(source), neutral(trial / 'result.dng')
+            assert .39 < expected[0] < .44 and .53 < expected[2] < .58, expected
+            assert max(abs(x-y) for x, y in zip(expected, actual)) < .00002, (expected, actual)
         raw = root / '比較.dng'
         # A noiseless ramp can legitimately be unchanged at 100%. Use noisy samples here.
         (root / "RGGB.dng").rename(raw)

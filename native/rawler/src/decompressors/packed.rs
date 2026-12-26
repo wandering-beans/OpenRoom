@@ -1,8 +1,8 @@
 //! Unpacking of packed bits.
 //!
 //! Raw image data stored with `CompressionMethod::None` packs samples
-//! back-to-back with no padding between them. This module provides
-//! [`PackedDecompressor`], which dispatches to a bit-depth-specific
+//! back-to-back within each row. Each row starts on a byte boundary.
+//! [`PackedDecompressor`] dispatches to a bit-depth-specific
 //! unpacker based on the bits-per-sample and byte order declared in the
 //! TIFF IFD:
 //!
@@ -52,20 +52,16 @@ impl<'a> Decompressor<'a, u16> for PackedDecompressor {
   /// generic MSB bit pump.
   ///
   /// # Errors
-  /// Returns `Err` for unsupported bit depths (0 or > 16).
+  /// Returns `Err` for unsupported bit depths, invalid packed rows or short input.
   fn decompress(&self, src: &[u8], skip_rows: usize, lines: impl LineIteratorMut<'a, u16>, line_width: usize) -> std::result::Result<(), String> {
     match (self.endian, self.bps) {
       // 16 bits, encoding depends on TIFF endianess
       (Endian::Big, 16) => unpack_16be(lines, src, skip_rows, line_width),
       (Endian::Little, 16) => unpack_16le(lines, src, skip_rows, line_width),
-      // 12 Bits, DNG spec says it must be always encoded as big-endian
-      (_, 12) => unpack_12be(lines, src, skip_rows, line_width),
-      // 10 Bits, DNG spec says it must be always encoded as big-endian
-      (_, 10) => unpack_10be(lines, src, skip_rows, line_width),
       // 8 bits
       (_, 8) => unpack_8bit(lines, src, skip_rows, line_width),
-      // Generic MSB decoder for exotic packed bit sizes
-      (_, bps) if bps > 0 && bps < 16 => unpack_generic_msb(lines, src, skip_rows, line_width, self.bps),
+      // Packed TIFF samples are MSB-first regardless of IFD byte order.
+      (_, bps @ 1..=15) => unpack_msb_rows(lines, src, skip_rows, line_width, bps),
       // Unhandled bits
       (_, bps) => return Err(format!("unsupported packed compression scheme: {bps} bps")),
     }
@@ -108,51 +104,74 @@ fn unpack_16le<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: 
   Ok(())
 }
 
-#[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
-fn unpack_12be<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize) -> std::result::Result<(), String> {
-  const BITS: usize = 12;
-  let need = ((skip_rows + lines.len()) * width * BITS).div_ceil(u8::BITS as usize);
-  if src.len() < need {
-    return Err(format!("unpack_12be(): buffer too short ({} < {})", src.len(), need));
+fn packed_stride(src: &[u8], width: usize, rows: usize, bits: u32) -> Result<usize, String> {
+  let stride = width.checked_mul(bits as usize).ok_or("packed row size overflow")?.div_ceil(8);
+  if stride == 0 {
+    return Err("empty packed row".into());
   }
-  for (row, line) in lines.enumerate() {
-    let inb = &src[((skip_rows + row) * width * BITS / 8)..];
-    for (o, i) in line.as_chunks_mut::<2>().0.into_iter().zip(inb.as_chunks::<3>().0.into_iter()) {
-      let g1: u16 = i[0] as u16;
-      let g2: u16 = i[1] as u16;
-      let g3: u16 = i[2] as u16;
+  if src.len() / stride < rows {
+    return Err(format!("packed buffer too short ({} rows available, {rows} needed)", src.len() / stride));
+  }
+  Ok(stride)
+}
 
-      o[0] = (g1 << 4) | (g2 >> 4);
-      o[1] = ((g2 & 0x0f) << 8) | g3;
+#[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
+fn unpack_msb_rows<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize, bits: u32) -> Result<(), String> {
+  let rows = skip_rows.checked_add(lines.len()).ok_or("packed row count overflow")?;
+  let stride = packed_stride(src, width, rows, bits)?;
+  for (line, row) in lines.zip(src.chunks_exact(stride).skip(skip_rows)) {
+    if line.len() != width {
+      return Err("packed row width mismatch".into());
+    }
+    match bits {
+      12 => unpack_12be(line, row),
+      10 => unpack_10be(line, row),
+      _ => unpack_generic_msb(line, row, bits),
     }
   }
   Ok(())
 }
 
-#[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
-fn unpack_10be<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize) -> std::result::Result<(), String> {
-  const BITS: usize = 10;
-  let need = ((skip_rows + lines.len()) * width * BITS).div_ceil(u8::BITS as usize);
-  if src.len() < need {
-    return Err(format!("unpack_10be(): buffer too short ({} < {})", src.len(), need));
-  }
-  for (row, line) in lines.enumerate() {
-    let inb = &src[((skip_rows + row) * width * BITS / 8)..];
+#[inline(always)]
+fn unpack_12be(line: &mut [u16], row: &[u8]) {
+  let (pairs, tail) = line.as_chunks_mut::<2>();
+  let (bytes, rest) = row.as_chunks::<3>();
+  for (o, i) in pairs.iter_mut().zip(bytes) {
+    let g1 = i[0] as u16;
+    let g2 = i[1] as u16;
+    let g3 = i[2] as u16;
 
-    for (o, i) in line.as_chunks_mut::<4>().0.into_iter().zip(inb.as_chunks::<5>().0) {
-      let g1: u16 = i[0] as u16;
-      let g2: u16 = i[1] as u16;
-      let g3: u16 = i[2] as u16;
-      let g4: u16 = i[3] as u16;
-      let g5: u16 = i[4] as u16;
-
-      o[0] = (g1 << 2) | (g2 >> 6);
-      o[1] = ((g2 & 0x3f) << 4) | (g3 >> 4);
-      o[2] = ((g3 & 0x0f) << 6) | (g4 >> 2);
-      o[3] = ((g4 & 0x03) << 8) | g5;
-    }
+    o[0] = (g1 << 4) | (g2 >> 4);
+    o[1] = ((g2 & 0x0f) << 8) | g3;
   }
-  Ok(())
+  unpack_generic_msb(tail, rest, 12);
+}
+
+#[inline(always)]
+fn unpack_10be(line: &mut [u16], row: &[u8]) {
+  let (groups, tail) = line.as_chunks_mut::<4>();
+  let (bytes, rest) = row.as_chunks::<5>();
+  for (o, i) in groups.iter_mut().zip(bytes) {
+    let g1 = i[0] as u16;
+    let g2 = i[1] as u16;
+    let g3 = i[2] as u16;
+    let g4 = i[3] as u16;
+    let g5 = i[4] as u16;
+
+    o[0] = (g1 << 2) | (g2 >> 6);
+    o[1] = ((g2 & 0x3f) << 4) | (g3 >> 4);
+    o[2] = ((g3 & 0x0f) << 6) | (g4 >> 2);
+    o[3] = ((g4 & 0x03) << 8) | g5;
+  }
+  unpack_generic_msb(tail, rest, 10);
+}
+
+#[inline(always)]
+fn unpack_generic_msb(line: &mut [u16], row: &[u8], bits: u32) {
+  let mut pump = BitPumpMSB::new(row);
+  for p in line {
+    *p = pump.get_bits(bits) as u16;
+  }
 }
 
 #[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
@@ -166,26 +185,6 @@ fn unpack_8bit<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: 
     let inb = &src[((skip_rows + row) * width)..];
     for (o, i) in line.iter_mut().zip(inb.iter()) {
       *o = *i as u16;
-    }
-  }
-  Ok(())
-}
-
-#[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
-fn unpack_generic_msb<'a>(lines: impl LineIteratorMut<'a, u16>, src: &[u8], skip_rows: usize, width: usize, bits: u32) -> std::result::Result<(), String> {
-  let need = ((skip_rows + lines.len()) * width * bits as usize).div_ceil(u8::BITS as usize);
-  if src.len() < need {
-    return Err(format!("unpack_generic_msb(): buffer too short ({} < {})", src.len(), need));
-  }
-  assert!(bits <= 16);
-  let skip_bits = skip_rows * width * bits as usize;
-  let offset = skip_bits / 8;
-  let bias = skip_bits % 8;
-  let mut pump = BitPumpMSB::new(&src[offset..]);
-  pump.consume_bits(bias as u32);
-  for line in lines {
-    for p in line {
-      *p = pump.get_bits(bits) as u16;
     }
   }
   Ok(())
@@ -430,10 +429,7 @@ pub(crate) fn decompress_10le_lsb16(buf: &[u8], width: usize, height: usize, dum
 /// ```
 #[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
 pub(crate) fn decompress_10be(buf: &[u8], width: usize, height: usize, dummy: bool) -> std::result::Result<PixU16, String> {
-  let need = (height * width * 10).div_ceil(8);
-  if buf.len() < need {
-    return Err(format!("decompress_10be(): buffer too short ({} < {})", buf.len(), need));
-  }
+  packed_stride(buf, width, height, 10)?;
   decompress_lines(buf, width, height, dummy, PackedDecompressor::new(10, Endian::Big))
 }
 
@@ -449,6 +445,9 @@ pub(crate) fn decompress_10be(buf: &[u8], width: usize, height: usize, dummy: bo
 /// ```
 #[multiversion(targets("x86_64+avx+avx2+fma", "x86+sse", "aarch64+neon"))]
 pub(crate) fn decompress_12be(buf: &[u8], width: usize, height: usize, dummy: bool) -> std::result::Result<PixU16, String> {
+  if !dummy {
+    packed_stride(buf, width, height, 12)?;
+  }
   decompress_lines(buf, width, height, dummy, PackedDecompressor::new(12, Endian::Big))
 }
 

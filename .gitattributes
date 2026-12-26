@@ -6,4 +6,3 @@
 
 # Unified diffs require context markers on empty lines.
 /native/rawler/*.patch text eol=lf -whitespace
-/native/rtengine/*.patch text eol=lf -whitespace

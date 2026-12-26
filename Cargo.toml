@@ -1,5 +1,5 @@
 [workspace]
-members = ["desktop", "desktop/cli", "crates/develop-core", "crates/media-core", "crates/noise-reduction", "crates/rtengine"]
+members = ["desktop", "desktop/cli", "crates/develop-core", "crates/media-core", "crates/noise-reduction"]
 exclude = ["native/rawler", "crates/virtual-filter"]
 resolver = "3"
 
@@ -26,3 +26,10 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Strip the two shipping binaries. Keep symbols in core benchmarks and tests.
+[profile.release.package.openroom-desktop]
+strip = "symbols"
+
+[profile.release.package.openroomctl]
+strip = "symbols"

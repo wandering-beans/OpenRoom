@@ -25,7 +25,9 @@ cargo run --release --locked --manifest-path crates/virtual-filter/Cargo.toml --
 ゴールドフレアは `--filter gold-flare` で選びます。省略時はナイトミストです。どちらも `--strength` は0〜100%で、0%が元画像です。
 
 ## ビルドと起動
-Rust stable、Node.js 22.12以上と対象OSのビルド環境が必要です。デスクトップはTauri 2＋React＋TypeScript＋Viteです。ライブラリの未編集プレビューはmacOSでSwiftとImageIO/Core Imageを使用します。macOSとWindows x64の現像はrtengineとRustの組み合わせで、RAWには同じコミットとパッチで固定したrtengineを使います。Linuxと`--no-default-features`では従来のRAW現像を使います。rawlerは埋め込みプレビューやメタデータの読み込みにも必要なため残しています。HEIF/AVIFは全OSでlibheifを使います。
+Rust stable、Node.js 22.12以上、Python 3.11以上と対象OSのビルド環境を用意します。デスクトップアプリはTauri 2、React、TypeScript、Viteを使います。
+
+macOS、Windows x64、LinuxのRAW現像には共通のRustコードを使います。`rawler`がセンサーの値と撮影情報を読み込み、`develop-core`が表示範囲や書き出しサイズに合わせて現像します。GPUを使わない構成は`cargo test --locked -p openroom-develop --no-default-features`で検証できます。HEIFとAVIFの読み込みには全OSでlibheifが必要です。macOSではライブラリに未編集の写真を表示するときにSwiftとImageIO、Core Imageも使います。
 
 フロントエンドのソースは`desktop/ui/`、Viteの生成物は`desktop/ui-dist/`、Rustのバックエンドは`desktop/src/`に分離しています。フロントからのネイティブ呼び出しは`desktop/ui/backend.ts`を通します。フロント全体をTypeScript／TSXで記述し、厳格な型チェックを行います。写真一覧・現像操作・履歴・マスク・比較・設定・書き出しはReactで描画し、保存や画像の位置計算は型付きコントローラーが扱います。
 
@@ -38,13 +40,28 @@ macOSのビルドは一時フォルダで署名検証まで済ませてから`di
 macOSのビルドにはCommand Line Toolsと次の依存が必要です。
 
 ```sh
-brew install libheif pkgconf cmake ninja gtkmm3 fftw libiptcdata lensfun exiv2 little-cms2 libomp librsvg fmt libraw
+brew install libheif pkgconf
 npm ci --prefix desktop
 ./scripts/build-desktop.sh
 open dist/OpenRoom.app
 ```
 
-初回ビルドでは`native/rtengine/source.json`で固定したソースを`.tools/rtengine/`へ取得し、パッチを適用してCMakeでビルドします。アプリにはエンジン、カメラデータ、プロファイル、ライセンス本文とパッチを同梱します。
+初回の配布用ビルドで `scripts/camera_data.py` が `native/camera/source.json` に記録したコミットからカメラデータを取得します。各ファイルのSHA-256を `licenses/profile-notices.json` と照合し、`.tools/camera.zip` にまとめます。RawTherapeeのソースを取得済みの場合は、ソースツリーのルートを `OPENROOM_CAMERA_SOURCE` に指定できます。Lensfunの補正値はCargoのビルド時にリポジトリ内のデータから生成します。
+
+CargoやTauriで開発中のアプリを起動するときも、配布用と同じプロファイルで確認できます。リポジトリのルートで次のコマンドを実行してください。
+
+```sh
+python3 scripts/camera_data.py
+export OPENROOM_CAMERA_ARCHIVE="$PWD/.tools/camera.zip"
+```
+
+配布用のアプリは次の場所からカメラデータを読み込みます。独自のDCPやICCを優先するには、プロファイルを置いたフォルダーを `OPENROOM_CAMERA_PROFILES` に指定します。
+
+| OS | アプリ内の配置先 |
+| --- | --- |
+| macOS | `Contents/Resources/camera.zip` |
+| Windows | 実行ファイルと同じフォルダーの `camera.zip` |
+| Linux（AppImage） | `usr/share/openroom/camera.zip` |
 
 `dist/OpenRoom.app`はローカル開発用のad-hoc署名です。公開配布用の署名・公証は行っていません。最低OSはビルドに使うlibheifなどの依存ライブラリにも依存します。
 
@@ -54,14 +71,7 @@ Windows/Linuxでも共通の検索・カタログ・描画処理を使用しま�
 
 ### Windows x64のコア開発
 
-Windows 11 x64ではRustのMSVCツールチェーン、Visual Studio 2022 Build ToolsのC++開発ツールとWindows SDK、Node.js 24、MSYS2 UCRT64を使用します。Tauriの画面表示にはWebView2も必要です。rtengineだけをUCRT64でDLLにし、Rustとは既存のC ABIで接続します。C++オブジェクトの生成と解放はDLL内で完結します。
-
-MSYS2のUCRT64ターミナルで次のパッケージを導入します。
-
-```sh
-pacman -Syu
-pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,pkgconf,gtkmm3,lcms2,fftw,lensfun,libiptcdata,exiv2,fmt,libraw,python}
-```
+Windows 11 x64ではRustのMSVCツールチェーン、Visual Studio 2022 Build ToolsのC++開発ツールとWindows SDK、Node.js 24、Python 3.11以上を使います。Tauriの画面表示にはWebView2も必要です。
 
 PowerShellでvcpkgを用意し、HEVCとAV1に対応するlibheifをビルドします。すでにvcpkgがある場合は、その環境を使えます。
 
@@ -71,44 +81,52 @@ git clone https://github.com/microsoft/vcpkg.git .tools/vcpkg
 & .tools/vcpkg/vcpkg.exe install 'libheif[aom]:x64-windows-static-md'
 ```
 
-リポジトリ直下で次を実行します。`windows-dev.ps1`の既定のMSYS2配置先は`$env:USERPROFILE\.local\msys64\ucrt64`です。別の場所に導入した場合は`-Msys2Prefix`、vcpkgの配置先には`-VcpkgRoot`を指定します。PythonはUCRT64のものを使い、`-Python`で別の実行ファイルも指定できます。
+リポジトリのルートで次のコマンドを実行します。vcpkgを別の場所に用意した場合は`-VcpkgRoot`で指定してください。`windows-dev.ps1`は既定でPATH上の`python`を使います。別の実行ファイルを使う場合は`-Python`で指定します。
 
 ```powershell
 . ./scripts/windows-dev.ps1
-cargo test --manifest-path crates/rtengine/Cargo.toml --locked
+& $env:OPENROOM_PYTHON scripts/camera_data.py
+$env:OPENROOM_CAMERA_ARCHIVE = (Resolve-Path .tools/camera.zip).Path
 cargo test --manifest-path crates/develop-core/Cargo.toml --locked
-& $env:OPENROOM_PYTHON scripts/test-rtengine-contract.py .tools/rtengine/build-windows-x86_64/openroom_rtengine.dll
+
 npm ci --prefix desktop
 npm --prefix desktop run build
 cargo test --manifest-path desktop/Cargo.toml --locked
 cargo build --manifest-path desktop/Cargo.toml --locked
+& $env:OPENROOM_PYTHON scripts/test-raw-engine.py target/debug/openroom-desktop.exe
 ```
 
-`OPENROOM_MSYS2_PREFIX`と`OPENROOM_PYTHON`はrtengineのビルド専用です。GCCの実行ファイルを含むディレクトリをRustビルド全体のPATHに追加する必要はありません。DLLとその依存DLLはCargoの出力先と`deps/`に配置されます。開発時のカメラデータは`.tools/rtengine/data/`を使います。配布用のデータ探索先は、Windowsでは実行ファイルに隣接する`rtengine/`、macOSでは`Contents/Resources/rtengine/`です。Windowsインストーラーは、以下の手順で作成できます。
+### 現像プレビュー
 
 現像画面では、画面に合わせた表示と等倍表示で同じRAWワーカーを使います。ドラッグ中は長辺384画素以下の画像を先に表示し、操作が止まると高画質の画像に切り替えます。直前の現像が終わっていなくても、読み込み済みのRAWを再利用できます。写真の切り替えやタイムアウトで処理を中断した場合は、次の要求でワーカーを再作成します。Windowsでは専用のスレッドでパイプに書き込みます。
 
 macOSでは、不透明な現像プレビューをメモリから画面に渡すときに24ビットBMPを使えます。画面側が対応を明示した場合に限り、圧縮と展開の負担を減らせます。透明な画素がある場合や、旧版の画面、Windows、LinuxではPNGを使います。保存するプレビューや書き出しの形式は変わりません。
 
-CIにはmacOSとWindowsのコア検証を含めています。実機間の画素比較や速度比較には同じ写真・設定を使い、LibRawなどの依存バージョンも記録してください。同じrtengineでも、CPUやコンパイラによる浮動小数点演算の差があるため、OS間の完全な画素一致は保証していません。Windows ARM64とLinuxのrtengine対応は今回の対象外です。
+実機間で画質や速度を比べるときは同じ写真と設定を使い、OS、CPU、GPU、コンパイラのバージョンを記録してください。浮動小数点の計算結果は環境によってわずかに異なることがあります。旧版との比較手順と実測値は[RAW現像の検証結果](docs/fast-engine.md)にまとめています。
 
 ### Windowsインストーラー
 
-`scripts/windows-dev.ps1`を読み込んだPowerShellで、`& $env:OPENROOM_PYTHON scripts/build-windows.py`を実行します。Node.jsもPATHに必要です。出力は`dist/OpenRoom-VERSION-windows-x64-setup.exe`とSHA-256ファイルです。rtengineのDLL、依存DLL、カメラデータとライセンスを同梱します。現在のユーザーの`%LOCALAPPDATA%/OpenRoom`にインストールし、スタートメニューに登録します。管理者権限は不要です。
+`scripts/windows-dev.ps1`を読み込んだPowerShellで、`& $env:OPENROOM_PYTHON scripts/build-windows.py`を実行します。Node.jsもPATHに必要です。出力は`dist/OpenRoom-VERSION-windows-x64-setup.exe`とSHA-256ファイルです。インストーラーにはカメラデータとライセンスを同梱します。現在のユーザーの`%LOCALAPPDATA%/OpenRoom`にインストールし、スタートメニューに登録します。管理者権限は不要です。
 
-### WindowsのGPU処理
+### GPUでの処理
 
-WindowsではDirect3D 11を使い、複数のGPUがある場合は対応する高性能GPUを優先します。macOSではMetalを使います。トーン、カーブ、彩度、カラーミキサー、モノクロ、カラーグレーディング、周辺減光、粒子などの処理に加え、対応する単一図形のマスクにもGPUを使います。RAWの露光量とホワイトバランスはrtengineで適用します。
+macOSはMetal、WindowsはDirect3D 11、LinuxはVulkanを使います。Windowsで複数のGPUが使える場合は、対応する高性能GPUを優先します。3つのOSでトーン、カーブ、彩度、カラーミキサー、モノクロ、カラーグレーディング、周辺減光、粒子などをGPUで処理できます。一部の図形マスクは1枚だけ使う場合にGPUで処理できます。
 
-通常は512×512画素未満の画像と旧RAW色変換をCPUで処理します。等倍表示では、小さな領域を切り出したときも全体表示と同じ計算方法を選びます。Direct3Dは表示用の画像を最大32 MiBずつ転送し、同じ範囲の色を繰り返し調整するときは最大192 MiBの入力を再利用します。浮動小数点画像が128 MiBを超える場合も32 MiBずつ処理し、全領域の読み戻しが成功してから元のバッファを更新します。
+Metalでは、16ビット整数のBayerとX-Transの画像をセンサー配列のまま縮小できます。等倍表示や原寸での書き出しでは、周囲の画素からRGBを補間するデモザイク処理と撮影時の向きの反映にもMetalを使います。拡大表示では、表示範囲と補間に必要な行だけをGPUに渡します。
 
-GPUの初期化、メモリの確保、処理のいずれかに失敗した場合は、元の入力を使ってCPUで処理します。Direct3Dの完了待ちは1回につき5秒までです。応答停止やデバイス喪失の後は、ワーカーを再起動するまでCPUを使います。RAWのデコード、rtengineのノイズ除去とシャープ処理、幾何変換、ファイルへの書き出しはCPUが担当します。
+レンズの歪曲、倍率色収差、周辺減光の補正にもMetalを使えます。撮影時のJPEGから階調を推定できた場合は、26万2144画素以上のプレビューで露出と階調をまとめてGPUで処理します。露出だけを変えたときは、色変換と細部の補正を終えた画像を再利用します。
 
-一覧の読み込みでは、800万画素以上の8ビットRGB・RGBAのJPEG・PNGを長辺1600画素に縮小するときもGPUを使います。転送量が128 MiBを超える画像、縮小率が縦または横で64倍を超える画像、別の処理が同じGPUコンテキストを使用中の場合はCPUで縮小します。384画素のサムネイルは1600画素のプレビューから作ります。
+RAWに対応するDCPに線形の色相・彩度テーブルがある場合は、ホワイトバランス、カメラの色変換、白飛びの復元をGPUでまとめて処理できます。画像全体が512×512画素未満の場合や、テーブルがGPUの容量上限を超える場合はCPUを使います。ICCや色行列だけで変換する場合もCPUを使います。等倍表示で小さな領域を切り出したときは、全体表示と同じ計算方法を選びます。
+
+Direct3Dは表示用の画像を最大32 MiBずつ転送し、同じ範囲の色を繰り返し調整するときは最大192 MiBの入力を再利用します。浮動小数点画像が128 MiBを超える場合も32 MiBずつ処理し、全領域の読み戻しが成功してから元のバッファを更新します。
+
+GPUの初期化、メモリの確保、処理のいずれかに失敗した場合は、元の入力を使ってCPUで処理します。Direct3Dの完了待ちは1回につき5秒までです。応答停止やデバイス喪失の後は、ワーカーを再起動するまでCPUを使います。RAWのデコード、通常のノイズ軽減とシャープ処理、切り抜き、ファイルへの書き出しはCPUが担当します。
+
+Windowsの写真一覧では、800万画素以上の8ビットRGB・RGBAのJPEG・PNGを長辺1600画素に縮小するときもGPUを使います。転送量が128 MiBを超える画像、縮小率が縦または横で64倍を超える画像、別の処理が同じGPUコンテキストを使用中の場合はCPUで縮小します。384画素のサムネイルは1600画素のプレビューから作ります。
 
 GPUを無効にして比較する場合は、PowerShellで`$env:OPENROOM_DISABLE_GPU = '1'`を設定してからアプリを起動します。設定を外すには`Remove-Item Env:OPENROOM_DISABLE_GPU`を実行し、アプリを再起動してください。
 
-実GPUがある環境では、次のテストでCPUとの画素差、透過度、原寸画像の処理、GPU無効時の動作を確認できます。速度は最適化ビルドで測り、GPUへの転送と読み戻しを含めます。CIではGPU実機テストを自動実行せず、HLSLのコンパイルとCPUへの切り替えを検証します。
+実GPUがある環境では、次のテストでCPUとの画素差、透過度、原寸画像の処理、GPU無効時の動作を確認できます。速度は最適化ビルドで測り、GPUへの転送と読み戻しを含めます。CIではHLSLのコンパイルとCPUへの切り替えを検証します。Ubuntuの配布用ビルドではソフトウェア版Vulkanも使ってCPUとの画素差を調べます。
 
 ```powershell
 . ./scripts/windows-dev.ps1
@@ -139,13 +157,13 @@ node scripts/test-desktop-ui.cjs
 
 画面テストはTauriが同梱する`desktop/ui-dist/`を使います。Playwrightはnpm依存に含まれ、Chromiumは`desktop/`で`npx playwright install chromium`を実行して導入します。独自のChromium実行ファイルは`AE_CHROMIUM_EXECUTABLE`で指定できます。`npm --prefix desktop run test:ui`は単体テストとフロントのビルドを済ませてから画面テストを実行します。画面テストはTauri呼び出しを模擬するため、デコーダーやネイティブアプリの動作確認とは別です。実RAW/HEIFサンプルを使うテストは`AE_RAW_ASSETS`を指定して実行します。
 
-拡大表示では、見えている領域と補正に必要な周囲の画素を優先して現像します。1回に画面へ渡す領域の上限は3,200万画素です。回転、反転、切り抜き、歪曲補正、スポット修復、マスクにも対応します。自動切り抜きで画像全体の透明部分を調べる場合や、ノイズ軽減やシャープ処理で画面外の画素が必要な場合は、元の画像全体を使います。現像後の局所補正とぼかしの作業用キャッシュは、表示範囲ごとに合計64 MiBまでです。RAWの展開結果やシャープ処理など、rtengineの作業領域は別に必要です。
+拡大表示では見えている領域と補正に必要な周囲の画素を優先して現像します。1回に画面へ渡す領域の上限は3,200万画素です。回転、反転、切り抜き、歪曲補正、スポット修復、マスクにも対応します。自動切り抜きで画像全体の透明部分を調べる場合は、元の画像全体を使います。現像後の局所補正とぼかしの作業用キャッシュは、表示範囲ごとに合計64 MiBまでです。展開したRAWデータや再編集用の画像、シャープ処理の作業領域には別途メモリが必要です。
 
-レンズ補正を使う場合は、拡大中も補正済みの全体画像を最大48 MiBまで保持し、全体表示に戻った直後の露光量の変更に再利用します。拡大中にホワイトバランスを動かすときは、表示範囲を先に補正します。全体ヒストグラム用の画像は、必要になった時点で縮小済みの画像から作ります。
+等倍表示に切り替えるときは、全体表示用の現像画像が64 MiB以下なら保持し、全体表示に戻ったときに再利用します。全体表示用のぼかしや局所補正の作業用キャッシュは切り替え時に破棄します。RAWのセンサーデータは表示倍率にかかわらず共有します。
 
 実写RAWの等倍表示を検証するには、環境変数 `AE_PREVIEW_PHOTO` にテスト写真の絶対パスを指定して、`cargo test --manifest-path crates/develop-core/Cargo.toml --release --lib viewport_matches_full_pixels_after_switching_preview_scales -- --ignored --test-threads=1` を実行します。
 
-1億画素を超えるRAWの現像は、rtengineを組み込んだデスクトップ版で検証できます。`python3 scripts/test-large-raw.py <実行ファイル>` は一時フォルダーに約1億160万画素のDNGを作成します。露光量やホワイトバランスの調整、回転や切り抜き、修復、マスク、シャープ処理を試し、等倍表示と全体現像の画素を照合します。16ビットTIFFを書き出して再度開き、元のDNGに変更がないことも確認します。
+デスクトップアプリをビルドすると、1億画素を超えるRAWの現像も検証できます。`python3 scripts/test-large-raw.py <実行ファイル>` は一時フォルダーに約1億160万画素のDNGを作成します。露光量やホワイトバランスの調整、回転や切り抜き、修復、マスク、シャープ処理を試し、等倍表示と全体現像の画素を照合します。16ビットTIFFを書き出して再度開き、元のDNGに変更がないことも確認します。
 
 依存ライブラリの出典と配布時の注意は[THIRD_PARTY.md](THIRD_PARTY.md)を参照してください。
 
@@ -174,7 +192,6 @@ RAW検証用の写真はリポジトリに同梱せず、`reports/raw-heif-sampl
 共有前に`python3 scripts/test-privacy-check.py`と`python3 scripts/privacy-check.py --tracked`を実行してください。配布アプリは`python3 scripts/privacy-check.py dist/OpenRoom.app`でも確認できます。この検査はローカルパスや既知の秘密情報の形式を検出しますが、画像内の個人情報などを自動判定するものではありません。新しい画像やアーカイブを追加する場合は内容とメタデータも確認してください。
 
 開発フォルダ全体をZIPにすると、Gitの除外設定に関係なくローカルデータが入ります。ソースの配布には監査済みコミットの`git archive`、アプリの配布には`dist/OpenRoom.app`だけを使用してください。アプリを起動すると作成される利用者のカタログとキャッシュは、配布ファイルとは別に保存されます。
-
 
 ## 署名付きアプリ更新
 

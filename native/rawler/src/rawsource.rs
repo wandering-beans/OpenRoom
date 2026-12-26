@@ -83,7 +83,7 @@ impl RawSource {
   }
 
   pub fn subview(&self, offset: u64, size: u64) -> std::io::Result<&[u8]> {
-    self.buf().get(offset as usize..(offset + size) as usize).ok_or(std::io::Error::new(
+    self.buf().get(offset as usize..(offset + size) as usize).ok_or_else(|| std::io::Error::new(
       std::io::ErrorKind::UnexpectedEof,
       format!("subview(): Offset {}+{} is behind EOF", offset, size),
     ))
@@ -108,7 +108,7 @@ impl RawSource {
   }
 
   pub fn subview_until_eof(&self, offset: u64) -> std::io::Result<&[u8]> {
-    self.buf().get(offset as usize..).ok_or(std::io::Error::new(
+    self.buf().get(offset as usize..).ok_or_else(|| std::io::Error::new(
       std::io::ErrorKind::UnexpectedEof,
       format!("subview_until_eof(): Offset {} is behind EOF", offset),
     ))

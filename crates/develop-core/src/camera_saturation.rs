@@ -1,7 +1,6 @@
 //! Match RAW color strength to its embedded camera rendering.
 use crate::color::{luma, srgb};
 use image::{RgbImage, Rgba32FImage};
-use rayon::prelude::*;
 
 fn saturation(rgb: [f32; 3]) -> Option<f32> {
     let high = rgb.into_iter().fold(f32::NEG_INFINITY, f32::max);
@@ -38,7 +37,10 @@ pub fn estimate(raw: &Rgba32FImage, camera: &RgbImage) -> f32 {
         .pixels()
         .filter_map(|p| {
             let rgb = [p[0], p[1], p[2]];
-            saturation(rgb.map(srgb)).map(|_| (rgb, luma(rgb)))
+            saturation(rgb.map(srgb))?;
+            let low = p[0].min(p[1]).min(p[2]);
+            let high = p[0].max(p[1]).max(p[2]);
+            Some((low, high, luma(rgb)))
         })
         .collect();
     if samples.len() < 128 {
@@ -47,10 +49,9 @@ pub fn estimate(raw: &Rgba32FImage, camera: &RgbImage) -> f32 {
     let mean = |gain| {
         samples
             .iter()
-            .map(|(rgb, neutral)| {
-                let display = rgb.map(|v| srgb(neutral + (v - neutral) * gain).clamp(0., 1.));
-                let high = display.into_iter().fold(0., f32::max);
-                let low = display.into_iter().fold(1., f32::min);
+            .map(|&(low, high, neutral)| {
+                let display = |v| srgb(neutral + (v - neutral) * gain).clamp(0., 1.);
+                let (low, high) = (display(low), display(high));
                 (high - low) / high.max(1e-6)
             })
             .sum::<f32>()
@@ -61,14 +62,17 @@ pub fn estimate(raw: &Rgba32FImage, camera: &RgbImage) -> f32 {
     if (target - initial).abs() <= 0.02 || (target / initial - 1.).abs() <= 0.08 {
         return 1.;
     }
-    // shortcut: One bounded gain matches overall saturation; exact film looks need separate profiles.
-    // Evaluate independent candidates in the worker's bounded pool. Preserve pixel
-    // summation order and pick the earliest gain on ties, as in the serial search.
-    (0..=42).into_par_iter()
-        .map(|step| (0.75 + step as f32 * 0.025).min(1.8))
-        .map(|gain| (gain, (mean(gain) - target).abs()))
-        .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)))
-        .map_or(1., |(gain, _)| gain)
+    // Raising gain only increases the brightest channel and decreases the darkest.
+    // Search the original 43 gains in order, then compare the two nearest values.
+    let gains: [f32; 43] = std::array::from_fn(|i| (0.75 + i as f32 * 0.025).min(1.8));
+    let i = gains.partition_point(|&gain| mean(gain) < target);
+    let left = i.saturating_sub(1);
+    let right = i.min(gains.len() - 1);
+    if (mean(gains[left]) - target).abs() <= (mean(gains[right]) - target).abs() {
+        gains[left]
+    } else {
+        gains[right]
+    }
 }
 
 #[cfg(test)]

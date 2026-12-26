@@ -388,8 +388,8 @@ pub async fn install_app_update(
         let update = update.clone();
         move || update.install(bytes).map_err(|error| error.to_string())
     };
-    #[cfg(all(windows, desktop_rtengine))]
-    let install = move || crate::rtengine_worker::with_workers_stopped(install);
+    #[cfg(windows)]
+    let install = move || crate::develop_worker::with_workers_stopped(install);
     let installation = async move {
         tauri::async_runtime::spawn_blocking(install)
             .await

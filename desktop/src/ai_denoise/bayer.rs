@@ -269,13 +269,26 @@ pub(super) fn denoise(
             || matches!(&header.photometric, RawPhotometricInterpretation::Cfa(c) if c.cfa.width == 2 && c.cfa.height == 2)),
         "ノイズ除去にはBayerまたはX-Trans配列のRAWが必要です。"
     );
+    // Some cameras (e.g. EOS D30 in Auto) store no usable as-shot multipliers.
+    // Use the editor's whole-frame estimate even for cropped denoise trials.
+    let valid_wb = |raw: &RawImage| raw.wb_coeffs[..3].iter().all(|v| v.is_finite() && *v > 0.);
+    let estimated = if valid_wb(&header) {
+        None
+    } else {
+        let base = openroom_develop::prepare(source, 384)?;
+        openroom_develop::release_raw_source()?;
+        base.info.raw.map(|color| color.neutral.map(f32::recip))
+    };
     let mut raw = decoder.raw_image(&input, &params, false)?;
     ensure!(
         raw.dim() == header.dim() && raw.cpp == 1,
         "RAW dimensions changed"
     );
+    if !valid_wb(&raw) && let Some(wb) = estimated {
+        raw.wb_coeffs[..3].copy_from_slice(&wb);
+    }
     ensure!(
-        raw.wb_coeffs[..3].iter().all(|v| v.is_finite() && *v > 0.)
+        valid_wb(&raw)
             && !raw.color_matrix.is_empty()
             && raw
                 .color_matrix
@@ -450,7 +463,7 @@ mod tests {
         assert_eq!(offset(&data, &levels), -8.0 / 8192.0);
         assert_eq!(offset(&data, &[2032., 2064., 2064., 2064.]), 0.0);
         assert_eq!(offset(&data[..40 * 256], &levels), 0.0);
-        for row in data.chunks_exact_mut(40).skip(129).step_by(2) {
+        for row in data.as_chunks_mut::<40>().0.iter_mut().skip(129).step_by(2) {
             row.fill(2080);
         }
         assert_eq!(offset(&data, &levels), 0.0);

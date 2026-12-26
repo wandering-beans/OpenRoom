@@ -52,14 +52,14 @@ jobs:
             mv "$curl_opt" "$curl_opt.openroom-ci"
             trap 'mv "$curl_opt.openroom-ci" "$curl_opt"' EXIT
           fi
-          for formula in little-cms2 glib zstd xz; do
+          for formula in aom libheif libde265 libvmaf webp x265; do
             expected=$(jq -er --arg name "$formula" '.packages[] | select(.name == $name) | .version' licenses/manifest.json)
             prefix=$(brew --prefix "$formula")
             if [[ -d "$prefix" && "$(basename "$(cd "$prefix" && pwd -P)")" != "$expected" ]]; then
               brew uninstall --force --ignore-dependencies "$formula"
             fi
           done
-          brew install aom inih jpeg-turbo libheif pkgconf cmake ninja gtkmm3 fftw libiptcdata lensfun exiv2 little-cms2 libomp librsvg fmt libraw glib zstd xz
+          brew install aom libheif pkgconf
       - run: python3 scripts/audit-macos-dependencies.py
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -87,6 +87,9 @@ jobs:
           codesign --verify --deep --strict dist/OpenRoom.app
           test "$(lipo -archs dist/OpenRoom.app/Contents/MacOS/OpenRoom)" = arm64
           dist/OpenRoom.app/Contents/MacOS/openroomctl --version
+          OPENROOM_CAMERA_ARCHIVE="$PWD/dist/OpenRoom.app/Contents/Resources/camera.zip" cargo test --locked -p openroom-develop --lib every_packaged_input_profile_decodes -- --ignored
+          python3 scripts/test-raw-engine.py dist/OpenRoom.app/Contents/MacOS/OpenRoom --packaged
+          python3 scripts/test-highlight-recovery.py dist/OpenRoom.app/Contents/MacOS/OpenRoom
           python3 scripts/test-ai-denoise-worker.py dist/OpenRoom.app/Contents/MacOS/OpenRoom
           OPENROOM_TEST_CLI="$PWD/dist/OpenRoom.app/Contents/MacOS/openroomctl" cargo test --locked --manifest-path desktop/Cargo.toml http_roundtrip_lists_tools_searches_previews_edits_and_exports
           AE_DATA_DIR="$RUNNER_TEMP/openroom-smoke" dist/OpenRoom.app/Contents/MacOS/OpenRoom &

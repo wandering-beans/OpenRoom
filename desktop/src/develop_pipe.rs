@@ -14,8 +14,7 @@ pub(super) struct WorkerInput {
 }
 impl WorkerInput {
     pub(super) fn new(mut stdin: ChildStdin) -> Self {
-        // The previous response can beat its wakeup to the reader. Leave room
-        // for that byte, one new request and its wakeup even if the writer stalls.
+        // Keep the queue bounded, including segmented requests from older clients.
         let (sender, requests) = mpsc::sync_channel::<Payload>(3);
         let (done, completed) = mpsc::channel();
         let writer = thread::spawn(move || {

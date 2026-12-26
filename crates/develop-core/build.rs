@@ -16,6 +16,7 @@ fn precompile_direct3d(build: &mut cc::Build) {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let source = out.join("direct3d-preview.hlsl");
     std::fs::write(&source, concat!(include_str!("native/mask_weight.h"), "\n",
+        include_str!("native/camera.h"), "\n",
         include_str!("native/color.hlsl"), "\n", include_str!("native/preview.hlsl"))).unwrap();
     for (entry, input) in [("correct_color", source.as_path()), ("pack_preview", source.as_path()),
                            ("thumbnail", std::path::Path::new("native/thumbnail.hlsl"))] {
@@ -29,13 +30,19 @@ fn precompile_direct3d(build: &mut cc::Build) {
 
 fn main() {
     println!("cargo:rerun-if-changed=native/mask_weight.h");
-    println!("cargo:rerun-if-changed=../../native/rtengine/lensfun/sha256.txt");
-    let digest = include_str!("../../native/rtengine/lensfun/sha256.txt").trim();
+    println!("cargo:rerun-if-changed=native/camera.h");
+    println!("cargo:rerun-if-changed=../../native/camera/lensfun/sha256.txt");
+    println!("cargo:rerun-if-changed=../../native/camera/lensfun/version_1.tar.bz2");
+    println!("cargo:rerun-if-changed=../../scripts/lensfun_data.py");
+    println!("cargo:rerun-if-env-changed=OPENROOM_PYTHON");
+    let python = env::var_os("OPENROOM_PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let lenses = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("lenses.z");
+    assert!(Command::new(python).arg("../../scripts/lensfun_data.py").arg(lenses)
+        .status().expect("Python 3 is required to read the pinned Lensfun database").success(),
+        "Could not build lens calibration tables");
+    let digest = include_str!("../../native/camera/lensfun/sha256.txt").trim();
     println!("cargo:rustc-env=OPENROOM_LENS_DB_VERSION={}", &digest[..12]);
-    println!("cargo:rustc-check-cfg=cfg(desktop_rtengine)");
-    if matches!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("windows" | "macos" | "linux")) {
-        println!("cargo:rustc-cfg=desktop_rtengine");
-    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && std::env::var_os("CARGO_FEATURE_VULKAN").is_some()
     {

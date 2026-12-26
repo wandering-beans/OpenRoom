@@ -31,7 +31,7 @@ fn fixture() -> WorkingImage {
 #[test]
 fn film_base_neutralizes_the_scan_in_preview_and_export() {
     let mut scan = fixture();
-    scan.info.source_kind = "rtengine-raw-linear".into();
+    scan.info.source_kind = "raw-linear-srgb".into();
     scan.info.camera_saturation = Some(1.3);
     let base = [210u8, 146, 89];
     let linear = base.map(|v| ((f32::from(v) / 255. + 0.055) / 1.055).powf(2.4));
@@ -472,7 +472,6 @@ fn texture_changes_medium_detail_at_preview_and_full_size_without_tinting() {
         );
     }
 }
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
 #[test]
 fn native_adjustments_have_an_effect_and_are_deterministic() {
     let directory = tempfile::tempdir().unwrap();
@@ -489,7 +488,6 @@ fn native_adjustments_have_an_effect_and_are_deterministic() {
     .unwrap();
     assert_adjustments(&engine::prepare(&source, 0).unwrap());
 }
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
 #[test]
 fn lens_corrections_match_preview_and_export_without_changing_original() {
     let directory = tempfile::tempdir().unwrap();
@@ -1508,7 +1506,6 @@ fn raster_metadata_reference_is_neutral_and_survives_recipe_storage() {
     }
 }
 
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
 #[test]
 fn jpeg_makernote_temperature_ignores_unused_auto_wb_values_and_bad_metadata() {
     use image::ImageEncoder;
@@ -1551,7 +1548,7 @@ fn jpeg_makernote_temperature_ignores_unused_auto_wb_values_and_bad_metadata() {
             .encode(&[128; 40 * 30 * 3], 40, 30, image::ExtendedColorType::Rgb8)
             .unwrap();
         assert_eq!(
-            openroom_rtengine::raster_temperature(&path).unwrap(),
+            openroom_media::metadata::raster_temperature(&path).unwrap(),
             expected
         );
         if name != "damaged" {

@@ -501,73 +501,45 @@ impl IFD {
     Ok(rawsource.subview((self.base + offset) as u64, len as u64)?)
   }
 
-  /// Return byte slices to strip data.
-  /// If there exists a single strip only or if all strips are continous,
-  /// the second return value contains the whole strip data in a single slice.
-  pub fn strip_data<'a>(&self, rawsource: &'a RawSource) -> Result<(Vec<&'a [u8]>, Option<&'a [u8]>)> {
-    if !self.has_entry(TiffCommonTag::StripOffsets) {
-      return Err(TiffError::General("IFD contains no strip data".into()));
-    }
-    let offsets = if let Some(Entry { value: Value::Long(data), .. }) = self.get_entry(TiffCommonTag::StripOffsets) {
-      data
-    } else {
-      return Err(TiffError::General("Invalid datatype for StripOffsets".to_string()));
+  /// TIFF permits SHORT as well as LONG byte counts and strip offsets.
+  fn image_blocks<'a>(&self, source: &'a RawSource, mode: DataMode) -> Result<(Vec<&'a [u8]>, Option<&'a [u8]>)> {
+    use TiffCommonTag::{StripByteCounts, StripOffsets, TileByteCounts, TileOffsets};
+    let (offset_tag, size_tag, base) = match mode {
+      DataMode::Strips => (StripOffsets, StripByteCounts, u64::from(self.base)),
+      DataMode::Tiles => (TileOffsets, TileByteCounts, 0),
     };
-    let sizes = if let Some(Entry { value: Value::Long(data), .. }) = self.get_entry(TiffCommonTag::StripByteCounts) {
-      data
-    } else {
-      return Err(TiffError::General("Invalid datatype for StripByteCounts".to_string()));
+    let values = |tag| {
+      self.get_entry(tag).map(|e| &e.value)
+        .filter(|v| matches!(v, Value::Long(_) | Value::Short(_)))
+        .ok_or_else(|| TiffError::General("Invalid TIFF offset or byte count".into()))
     };
-
-    if offsets.len() != sizes.len() {
-      return Err(TiffError::General(format!(
-        "Can't get data from strips: offsets has len {} but sizes has len {}",
-        offsets.len(),
-        sizes.len()
-      )));
+    let offsets = values(offset_tag)?;
+    let sizes = values(size_tag)?;
+    if offsets.count() == 0 || offsets.count() != sizes.count() {
+      return Err(TiffError::General("Invalid TIFF block count".into()));
     }
-
-    // Check if all slices are continous
-    let (is_continous, end_off) =
-      offsets.iter().zip(sizes.iter()).fold(
-        (true, offsets[0]),
-        |acc, val| {
-          if acc.0 && acc.1 == *val.0 { (true, acc.1 + *val.1) } else { (false, 0) }
-        },
-      );
-
-    let mut subviews = Vec::with_capacity(offsets.len());
-    for (offset, size) in offsets.iter().zip(sizes.iter()) {
-      subviews.push(rawsource.subview((self.base + *offset) as u64, *size as u64)?);
+    let start = base + u64::from(offsets.force_u32(0));
+    let mut end = start;
+    let mut contiguous = true;
+    let mut blocks = Vec::with_capacity(offsets.count());
+    for i in 0..offsets.count() {
+      let offset = base + u64::from(offsets.force_u32(i));
+      let size = u64::from(sizes.force_u32(i));
+      blocks.push(source.subview(offset, size)?);
+      contiguous &= offset == end;
+      end = offset + size;
     }
-
-    let continous = if is_continous {
-      Some(rawsource.subview((self.base + offsets[0]) as u64, (end_off - offsets[0]) as u64)?)
-    } else {
-      None
-    };
-
-    Ok((subviews, continous))
+    let whole = contiguous.then(|| source.subview(start, end - start)).transpose()?;
+    Ok((blocks, whole))
   }
 
-  pub fn tile_data<'a>(&self, rawsource: &'a RawSource) -> Result<Vec<&'a [u8]>> {
-    let offsets = if let Some(Entry { value: Value::Long(data), .. }) = self.get_entry(TiffCommonTag::TileOffsets) {
-      data
-    } else {
-      return Err(TiffError::General("Invalid datatype for TileOffsets".to_string()));
-    };
+  /// Return individual strips and, if contiguous, a view over the whole image.
+  pub fn strip_data<'a>(&self, source: &'a RawSource) -> Result<(Vec<&'a [u8]>, Option<&'a [u8]>)> {
+    self.image_blocks(source, DataMode::Strips)
+  }
 
-    let byte_counts = if let Some(Entry { value: Value::Long(data), .. }) = self.get_entry(TiffCommonTag::TileByteCounts) {
-      data
-    } else {
-      return Err(TiffError::General("Invalid datatype for TileByteCounts".to_string()));
-    };
-
-    let mut tile_slices = Vec::with_capacity(offsets.len());
-    offsets.iter().zip(byte_counts.iter()).for_each(|(offset, size)| {
-      tile_slices.push(rawsource.subview(*offset as u64, *size as u64).map_err(TiffError::Io));
-    });
-    Ok(tile_slices.into_iter().collect::<Result<Vec<_>>>()?)
+  pub fn tile_data<'a>(&self, source: &'a RawSource) -> Result<Vec<&'a [u8]>> {
+    Ok(self.image_blocks(source, DataMode::Tiles)?.0)
   }
 
   /// Check for the data mode (Strips or Tiles)

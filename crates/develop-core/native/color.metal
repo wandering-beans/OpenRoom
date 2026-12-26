@@ -91,6 +91,11 @@ float4 corrected(float4 pixel, uint index, constant Parameters& p, device const 
                  device const float* curves, device const float* transfer) {
     uint width = p.dimensions_flags.x, height = p.dimensions_flags.y, flags = p.dimensions_flags.z;
     float3 rgb = pixel.rgb;
+    if (flags & (1u << 18)) {
+        float3 wide = multiply(p.to_wide, recover_channels(rgb, p.gains.xyz));
+        wide = dcp_color(wide, uint3(p.saturation.xyz), curves);
+        return float4(multiply(p.from_wide, wide), pixel.a);
+    }
     uint mask_kind = (flags >> 12) & 7u;
     float weight = 1.f;
     if (mask_kind != 0u) {

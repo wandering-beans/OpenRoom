@@ -14,8 +14,9 @@ worker = import_module("test-develop-worker")
 resident = import_module("test-preview-equivalence")
 
 
-def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None, *,
-                width=256, height=128, orientation=1, stagger=False, cfa=(0, 1, 1, 2)):
+def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None, *, private=None,
+                width=256, height=128, orientation=1, stagger=False, cfa=(0, 1, 1, 2), samples=None,
+                neutral=(.5, 1, .65)):
     assert width >= 4 and width % 2 == 0 and height > 0 and height % 2 == 0
     entries = []
 
@@ -47,12 +48,16 @@ def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None, *,
     tag(33422, 1, cfa)
     tag(50706, 1, [1, 4, 0, 0])
     tag(50707, 1, [1, 1, 0, 0])
-    tag(50728, 5, [.5, 1, .65])
+    if neutral is not None:
+        tag(50728, 5, neutral)
     # XYZ-to-sRGB matrix scaled by sensor sensitivity; neutral samples clip G, then B, then R.
     tag(50721, 10, [1.620227, -.768569, -.249266, -.969266, 1.876011, .041556, .03617, -.132616, .687696])
     # The optional EXIF subdirectory describes the lens on this synthetic exposure.
     if lens:
         tag(34665, 4, [0])
+    if private is not None:
+        tag(37386, 5, [35])
+        tag(50740, 1, private)
     entries.sort()
     data_offset = 8 + 2 + 12 * len(entries) + 4
     extra = bytearray()
@@ -78,15 +83,22 @@ def neutral_dng(path, maker='OpenRoom', model='Synthetic Bayer', lens=None, *,
     for index, entry in enumerate(entries):
         if entry[0] == 273:
             struct.pack_into('<I', directory, 2 + 12 * index + 8, data_offset + len(extra))
-    pixels = bytearray()
-    # The Bayer ramp repeats every two rows, even in a large sensor fixture.
-    for y in range(2):
-        for x in range(width):
-            sensitivity = [[.5, 1], [1, .65]][y % 2][x % 2]
-            exposure = .1 + 3.9 * (x // 2) / (width // 2 - 1)
-            pixels.extend(struct.pack('<H', min(4095, round(exposure * sensitivity * 4095))))
     with path.open('wb') as output:
         output.write(b'II*\0' + struct.pack('<I', 8) + directory + bytes(4) + extra)
+        if samples is not None:
+            data = array.array('H', samples)
+            assert len(data) == width * height
+            if sys.byteorder != 'little':
+                data.byteswap()
+            data.tofile(output)
+            return
+        pixels = bytearray()
+        # The Bayer ramp repeats every two rows, even in a large sensor fixture.
+        for y in range(2):
+            for x in range(width):
+                sensitivity = [[.5, 1], [1, .65]][y % 2][x % 2]
+                exposure = .1 + 3.9 * (x // 2) / (width // 2 - 1)
+                pixels.extend(struct.pack('<H', min(4095, round(exposure * sensitivity * 4095))))
         for y in range(height // 2):
             if stagger:
                 shift = 4 * (y % (width // 2))

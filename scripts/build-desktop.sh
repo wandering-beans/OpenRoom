@@ -45,8 +45,8 @@ plist = {
 PYTHON
 cp desktop/icons/icon.icns "$app/Contents/Resources/AppIcon.icns"
 cp desktop/icons/Assets.car "$app/Contents/Resources/Assets.car"
-mkdir -p "$app/Contents/Resources/rtengine"
-cp -R .tools/rtengine/data/. "$app/Contents/Resources/rtengine/"
+python3 scripts/camera_data.py
+cp .tools/camera.zip "$app/Contents/Resources/"
 python3 scripts/bundle-macos-libs.py "$app"
 python3 scripts/check-license-inventory.py "$app"
 mkdir -p "$app/Contents/Resources/licenses"
@@ -58,8 +58,8 @@ cp desktop/node_modules/scheduler/LICENSE "$app/Contents/Resources/licenses/Reac
 cp native/rawler/LICENSE "$app/Contents/Resources/licenses/Rawler-LGPL-2.1.txt"
 cp native/rawler/OPENROOM_PATCH.txt native/rawler/*.patch "$app/Contents/Resources/licenses/"
 cp THIRD_PARTY.md "$app/Contents/Resources/licenses/"
-cp native/rtengine/COPYING.GPL-3.0 "$app/Contents/Resources/licenses/RawTherapee-GPL-3.0.txt"
-cp native/rtengine/source.json native/rtengine/*.patch "$app/Contents/Resources/licenses/"
+cp native/camera/COPYING.GPL-3.0 "$app/Contents/Resources/licenses/RawTherapee-GPL-3.0.txt"
+cp native/camera/source.json "$app/Contents/Resources/licenses/"
 codesign --force --sign - "$app"
 # Refresh the bundle timestamp so macOS invalidates its cached app icon.
 touch "$app"

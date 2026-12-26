@@ -96,7 +96,7 @@ impl Prefetch {
         if selection
             .ready
             .get(&id)
-            .is_some_and(|entry| entry.key != request.image)
+            .is_some_and(|entry| entry.key != request.image || !engine::raw_profile_is_current(&entry.frame.base))
         {
             selection.ready.remove(&id);
         }
@@ -114,7 +114,7 @@ impl Prefetch {
 
 impl Entry {
     pub(super) fn has_editable_tiff(&self) -> bool {
-        self.frame.base.source_kind != "raw-rtengine-linear"
+        self.frame.base.source_kind != "raw-fast-linear"
     }
 
     pub(super) fn load_base(
@@ -259,18 +259,13 @@ fn prepare(
         let directory = tempfile::Builder::new()
             .prefix("develop-prefetch-")
             .tempdir_in(&state.cache)?;
-        let matched = request.camera_match();
-        let gain = matched.as_ref().and_then(|m| m.gain);
-        #[cfg(desktop_rtengine)]
         let editable = if selected && uses_raw_worker(&request.source) {
-            crate::rtengine_worker::try_prefetch_selected(&request.source, gain, settings, cancelled)?
+            crate::develop_worker::try_prefetch_selected(&request.source, None, settings, cancelled)?
         } else { None };
-        #[cfg(not(desktop_rtengine))]
-        let editable = { let _ = selected; None };
         let frame = if let Some((rendered, info)) = editable {
             write_frame(directory.path(), rendered, info)?
         } else if cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none() {
-            render_worker(&request.source, directory.path(), settings, gain)?
+            render_worker(&request.source, directory.path(), settings, None)?
         } else {
             let recipe = directory.path().join("recipe.json");
             std::fs::write(&recipe, serde_json::to_vec(settings)?)?;
@@ -282,15 +277,9 @@ fn prepare(
                 .arg(recipe)
                 .env("OMP_NUM_THREADS", "2")
                 .env("OMP_MAX_ACTIVE_LEVELS", "1");
-            if let Some(gain) = gain {
-                command.arg(gain.to_string());
-            }
             media::run_worker(command, None, cancelled)?
         };
         ensure!(!cancelled(), "Prefetch cancelled");
-        if let Some(matched) = matched {
-            matched.remember(&request.db, request.id, &request.source, frame.base.camera_saturation);
-        }
         Ok((directory, frame))
     })?;
     Ok(Entry {
@@ -314,14 +303,11 @@ pub(super) fn render_worker(
         engine::write_base(&directory.join("base.tif"), &base)?;
         Ok((rendered, base.info))
     };
-    #[cfg(desktop_rtengine)]
-    let (rendered, info) = if engine::is_native_raw(source) {
+    let (rendered, info) = if openroom_media::is_raw(source) {
         engine::render_raw_display(source, settings, gain)?
     } else {
         with_tiff()?
     };
-    #[cfg(not(desktop_rtengine))]
-    let (rendered, info) = with_tiff()?;
     write_frame(directory, rendered, info)
 }
 
@@ -402,11 +388,10 @@ mod tests {
         assert!(cancelled_at.elapsed() < Duration::from_secs(5));
         develop.prefetch.replace(vec![id]).unwrap();
         let entry = prepare(&state, &request, &settings, true, &|| false).unwrap();
-        #[cfg(desktop_rtengine)]
         {
             assert!(!entry.directory.path().join("base.tif").exists());
             assert!(!entry.directory.path().join("recipe.json").exists());
-            assert!(crate::rtengine_worker::display_loaded(&request.source));
+            assert!(crate::develop_worker::display_loaded(&request.source));
         }
         develop
             .prefetch

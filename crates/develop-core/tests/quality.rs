@@ -1,82 +1,6 @@
 use openroom_develop::{self as engine, Settings};
 use image::{DynamicImage, ImageEncoder, Rgba, Rgba32FImage};
 
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-#[test]
-fn native_raster_retains_display_tone_and_applies_adjustments_once() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = directory.path().join("display.png");
-    image::RgbaImage::from_fn(96, 64, |x, y| {
-        Rgba([(x * 2 + 30) as u8, (y * 3 + 20) as u8, 90, (x * 2) as u8])
-    })
-    .save(&source)
-    .unwrap();
-    let native = engine::prepare(&source, 0).unwrap();
-    let mut reference = native.clone();
-    reference.info.native_source = None;
-    let detail = openroom_rtengine::Adjustments {
-        sharpen: 40.,
-        noise_luma: 15.,
-        ..Default::default()
-    };
-    let mut session =
-        openroom_rtengine::Session::open(&source, Some(&native.pixels), 0).unwrap();
-    let mut detailed = session.render(&detail).unwrap().pixels;
-    for (pixel, input) in detailed.pixels_mut().zip(native.pixels.pixels()) {
-        pixel[3] = input[3];
-    }
-    drop(session);
-    for with_detail in [false, true] {
-        reference.pixels = if with_detail {
-            detailed.clone()
-        } else {
-            native.pixels.clone()
-        };
-        for kind in ["raster-display-linear", "raster-linear"] {
-            let mut native = native.clone();
-            native.info.source_kind = kind.into();
-            reference.info.source_kind = kind.into();
-            for recipe in [
-                "{}",
-                r#"{"saturation":300}"#,
-                r#"{"exposure":1,"contrast":35,"temperature":30,"tint":-20}"#,
-                r#"{"exposure":-2,"contrast":-50,"highlights":-60,"shadows":40}"#,
-                r#"{"exposure":0.5,"raster_temperature":8000,"raster_reference_temperature":5200,"raster_tint":15,"temperature":30,"tint":20,"crop":[0.1,0.1,0.8,0.8],"quarter_turns":1}"#,
-            ] {
-                let mut settings: Settings = serde_json::from_str(recipe).unwrap();
-                let expected = engine::render(&reference, &settings, &|| false)
-                    .unwrap()
-                    .image;
-                if with_detail {
-                    settings.sharpen = detail.sharpen;
-                    settings.noise_luma = detail.noise_luma;
-                }
-                let actual = engine::render(&native, &settings, &|| false).unwrap().image;
-                assert_eq!(actual.dimensions(), expected.dimensions());
-                assert!(
-                    actual
-                        .as_raw()
-                        .iter()
-                        .zip(expected.as_raw())
-                        .all(|(a, b)| a.abs_diff(*b) <= 1),
-                    "{kind}: {recipe}"
-                );
-                let output = directory.path().join("export.png");
-                engine::export(&native, &settings, &output, "png").unwrap();
-                let exported = image::open(&output).unwrap().into_rgba16();
-                assert!(
-                    exported
-                        .as_raw()
-                        .iter()
-                        .zip(actual.as_raw())
-                        .all(|(a, b)| a.abs_diff(u16::from(*b) * 257) <= 129)
-                );
-                std::fs::remove_file(output).unwrap();
-            }
-        }
-    }
-}
-
 #[test]
 fn native_raw_initial_tone_is_shared_by_preview_and_export_only_once() {
     let mut base = engine::WorkingImage {
@@ -93,7 +17,7 @@ fn native_raw_initial_tone_is_shared_by_preview_and_export_only_once() {
             source_height: 30,
             width: 40,
             height: 30,
-            source_kind: "rtengine-raw-linear".into(),
+            source_kind: "raw-linear-srgb".into(),
             color_note: String::new(),
         },
     };
@@ -109,7 +33,7 @@ fn native_raw_initial_tone_is_shared_by_preview_and_export_only_once() {
     let exported = image::open(&output).unwrap().into_rgba16();
     assert!(exported.get_pixel(20, 15)[0].abs_diff(u16::from(pixel[0]) * 257) <= 129);
     assert_eq!(exported.get_pixel(20, 15)[3], 32768);
-    base.info.source_kind = "rtengine-linear".into();
+    base.info.source_kind = "raw-camera-matched".into();
     let raster = engine::render(&base, &settings, &|| false).unwrap().image;
     assert_eq!(raster.get_pixel(20, 15)[0], 118);
     assert_eq!(base.pixels.get_pixel(20, 15)[0], 0.18);
@@ -138,7 +62,7 @@ fn camera_saturation_is_shared_by_cached_preview_and_export_without_changing_ras
             source_height: 16,
             width: 32,
             height: 16,
-            source_kind: "rtengine-raw-camera".into(),
+            source_kind: "raw-camera-matched".into(),
             color_note: String::new(),
         },
     };

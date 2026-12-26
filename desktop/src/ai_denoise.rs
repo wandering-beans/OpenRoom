@@ -13,13 +13,14 @@ use std::{
 };
 use tauri::State;
 #[cfg(ai_denoise)]
-use {crate::develop, std::path::Path};
+use {crate::develop, openroom_develop::CameraProfileKey, std::path::Path};
 
 #[cfg(ai_denoise)]
 mod bayer;
 #[cfg(all(ai_denoise, target_os = "macos"))]
 pub(crate) mod coreml_cache;
 const PIXEL_CACHE: &str = "analytic.u16";
+const BEFORE_PROFILE: &str = "before.json";
 pub const SUPPORTED: bool = cfg!(ai_denoise);
 
 struct Candidate {
@@ -125,12 +126,21 @@ pub async fn preview_ai_denoise(
 ) -> Reply<Comparison> {
     let state = (*state).clone();
     let denoise = (*denoise).clone();
-    work(move || preview_trial(&state, &denoise, id, token, previous_token, strength.unwrap_or(100),
-        settings, Arc::new(AtomicBool::new(false)))).await
+    let input = TrialRequest { id, token, previous_token, strength: strength.unwrap_or(100), settings };
+    work(move || preview_trial(&state, &denoise, input, Arc::new(AtomicBool::new(false)))).await
 }
 
-pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, token: String,
-    previous_token: Option<String>, strength: u8, settings: Settings, cancelled: Arc<AtomicBool>) -> Result<Comparison> {
+pub(crate) struct TrialRequest {
+    pub id: i64,
+    pub token: String,
+    pub previous_token: Option<String>,
+    pub strength: u8,
+    pub settings: Settings,
+}
+
+pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, input: TrialRequest,
+    cancelled: Arc<AtomicBool>) -> Result<Comparison> {
+    let TrialRequest { id, token, previous_token, strength, settings } = input;
     ensure!(strength <= 100 && SUPPORTED && token.len() == 36, "Unsupported denoise request");
     let previous = {
         let mut trial = denoise.trial.lock().unwrap();
@@ -159,7 +169,7 @@ pub(crate) fn preview_trial(state: &AppState, denoise: &DenoiseState, id: i64, t
                 // Transfer only reusable files; each result gets a fresh URL in the WebView.
                 let reuse = |name: &str| std::fs::rename(prior.directory.path().join(name), path.join(name));
                 let _ = reuse(PIXEL_CACHE);
-                if prior.settings == settings {
+                if prior.settings == settings && reuse(BEFORE_PROFILE).is_ok() {
                     let _ = reuse("before.png");
                 }
             }
@@ -308,14 +318,22 @@ pub fn run_worker(
         settings.validate()?;
         Some(settings)
     };
-    let reuse_before = session && directory.join("before.png").is_file();
+    // Only the rendered comparison depends on the installed camera profile.
+    let mut before_profile = if session && directory.join("before.png").is_file() {
+        std::fs::read(directory.join(BEFORE_PROFILE)).ok()
+            .and_then(|bytes| serde_json::from_slice::<CameraProfileKey>(&bytes).ok())
+            .filter(CameraProfileKey::is_current)
+    } else {
+        None
+    };
     // Both views need the same sensor bounds, orientation and lens correction at 1:1.
-    let reference_dir = if !crop && !reuse_before && strength != 0 {
+    let reference_dir = if !crop && before_profile.is_none() && (session || strength != 0) {
         Some(tempfile::tempdir_in(directory)?)
     } else {
         None
     };
-    let reference = reference_dir.as_ref().map(|d| d.path().join("original.dng"));
+    let reference = reference_dir.as_ref().filter(|_| strength != 0)
+        .map(|d| d.path().join("original.dng"));
     let (provider, preview) = bayer::denoise(
         source, &result, crop, strength, cache.as_deref(),
         reference.as_deref().zip(settings.as_ref()),
@@ -326,13 +344,14 @@ pub fn run_worker(
             (reference.as_deref().unwrap_or(&result), settings.clone(), "before.png"),
             (preview.as_deref().unwrap_or(&result), ai_settings(settings), "after.png"),
         ] {
-            if reuse_before && name == "before.png" {
+            let before = name == "before.png";
+            if before && before_profile.is_some() {
                 continue;
             }
             let saved = if preview.as_deref() == Some(path) { &result } else { path };
             let regular = || develop::render_source_preview(saved, 0, &recipe, None, &|| false)
-                .map(|(frame, _)| frame);
-            let frame = if session {
+                .map(|(frame, base)| (frame, base.camera_profile()));
+            let (frame, profile) = if session {
                 openroom_develop::render_dng_comparison(path, saved, &recipe).or_else(|_| regular())?
             } else {
                 regular()?
@@ -343,7 +362,21 @@ pub fn run_worker(
                 let _ = std::fs::remove_file(path);
             }
             let _encode = openroom_develop::timing::start("denoise-png");
-            openroom_media::write_preview(&directory.join(name), &frame.image)?;
+            if before {
+                before_profile = profile;
+            } else {
+                ensure!(before_profile == profile, "Camera profile changed during denoise comparison");
+            }
+            if session && before && let Some(dir) = &reference_dir {
+                let scratch = dir.path();
+                openroom_media::write_preview(&scratch.join(name), &frame.image)?;
+                std::fs::write(scratch.join(BEFORE_PROFILE), serde_json::to_vec(&before_profile)?)?;
+                for file in [name, BEFORE_PROFILE] {
+                    std::fs::rename(scratch.join(file), directory.join(file))?;
+                }
+            } else {
+                openroom_media::write_preview(&directory.join(name), &frame.image)?;
+            }
         }
     }
     #[cfg(target_os = "macos")]

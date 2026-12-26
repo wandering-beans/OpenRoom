@@ -3887,15 +3887,18 @@ dependencies = [
  "anyhow",
  "cc",
  "fast_image_resize",
+ "flate2",
  "image",
  "imageproc",
  "moxcms",
  "openroom-media",
- "openroom-rtengine",
+ "rawler",
  "rayon",
  "serde",
  "serde_json",
  "tempfile",
+ "ticoraw",
+ "zip",
 ]
 
 [[package]]
@@ -3921,16 +3924,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "rayon",
-]
-
-[[package]]
-name = "openroom-rtengine"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "image",
- "serde_json",
- "ticoraw",
 ]
 
 [[package]]
@@ -7766,6 +7759,7 @@ checksum = "caa8cd6af31c3b31c6631b8f483848b91589021b28fffe50adada48d4f4d2ed1"
 dependencies = [
  "arbitrary",
  "crc32fast",
+ "flate2",
  "indexmap 2.14.2",
  "memchr",
 ]

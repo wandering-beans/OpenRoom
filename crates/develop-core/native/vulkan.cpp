@@ -192,7 +192,8 @@ extern "C" bool openroom_gpu_color(float* pixels, size_t bytes, const uint32_t* 
         || paramsBytes != parameterSize || !params[0] || !params[1] || bytes % pixelStride
         || bytes / pixelStride != uint64_t(params[0]) * params[1] || bytes / pixelStride > 120000000
         || transferBytes != transferSize || toneBytes != ((params[2] & 1) ? toneSize : sizeof(float))
-        || curvesBytes != ((params[2] & 1024) ? curvesSize : (params[2] & 240) ? curvesSize / 2 : sizeof(float))) return false;
+        || ((params[2] & (1u << 18)) ? (curvesBytes < 12 || curvesBytes > curvesSize)
+            : curvesBytes != ((params[2] & 1024) ? curvesSize : (params[2] & 240) ? curvesSize / 2 : sizeof(float)))) return false;
 
     static std::mutex mutex;
     static std::unique_ptr<Vulkan> gpu;

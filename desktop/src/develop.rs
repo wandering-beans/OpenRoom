@@ -1,4 +1,5 @@
 //! Desktop boundary for the portable development engine and its isolated decoder.
+use crate::develop_worker::PreviewSignals;
 use crate::{AppState, Catalog, Preview, RenderRequest, Reply, media, work};
 use openroom_catalog::{HistoryEdit, HistoryEntry};
 use openroom_develop::{self as engine, BaseInfo, RenderInfo, Settings, WorkingImage};
@@ -34,15 +35,7 @@ fn render_frame(
     bound: u32,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<engine::RenderedImage> {
-    #[cfg(desktop_rtengine)]
-    {
-        crate::rtengine_worker::render(base, settings, bound, cancelled)
-    }
-    #[cfg(not(desktop_rtengine))]
-    {
-        let _ = bound;
-        engine::render(base, settings, cancelled)
-    }
+    crate::develop_worker::render(base, settings, bound, cancelled)
 }
 pub struct DevelopState {
     prefetch: Arc<prefetch::Prefetch>,
@@ -282,11 +275,9 @@ impl DevelopedPreview {
 
 #[derive(Clone)]
 pub(super) struct Request {
-    db: PathBuf,
     id: i64,
     source: PathBuf,
     source_key: PathBuf,
-    calibration: Option<Arc<crate::library_previews::CameraMatch>>,
     base: PathBuf,
     base_info: PathBuf,
     image: PathBuf,
@@ -304,12 +295,11 @@ pub(super) fn catalog_request(
     bound: u32,
 ) -> Result<Request> {
     let original = state.original(catalog, id)?;
-    request_for_source(state, catalog, id, settings, bound, original)
+    request_for_source(state, id, settings, bound, original)
 }
 
 pub(super) fn request_for_source(
     state: &AppState,
-    catalog: &Catalog,
     id: i64,
     settings: &Settings,
     bound: u32,
@@ -320,13 +310,11 @@ pub(super) fn request_for_source(
         matches!(bound, 0 | 384 | 1600..=4096),
         "Invalid preview size"
     );
-    // v6 also preserves extended ICC colors and scene-linear floating-point rasters.
-    let (version, calibration) = if openroom_media::is_raw(&original.source) {
-        // Resolve the camera calibration on the same connection as the photo.
-        let matched = crate::library_previews::CameraMatch::from_catalog(catalog, id, &original.source);
-        (engine::RAW_RENDER_VERSION, matched.map(Arc::new))
+    // The resident sensor session measures tone and saturation once per profile.
+    let version = if openroom_media::is_raw(&original.source) {
+        engine::RAW_RENDER_VERSION
     } else {
-        (engine::RENDER_VERSION, None)
+        engine::RENDER_VERSION
     };
     let base = original
         .image
@@ -347,11 +335,9 @@ pub(super) fn request_for_source(
     let image = state.cache.join(format!("develop-{:x}.png", hash.finish()));
     let metadata = image.with_extension("json");
     Ok(Request {
-        db: state.db.clone(),
         id,
         source: original.source,
         source_key: original.image,
-        calibration,
         base_info: base.with_extension("json"),
         base,
         image,
@@ -359,11 +345,13 @@ pub(super) fn request_for_source(
     })
 }
 impl Request {
-    fn source_version(&self) -> String {
-        self.source_key.file_stem().unwrap_or_default().to_string_lossy().into_owned()
-    }
-    fn camera_match(&self) -> Option<&crate::library_previews::CameraMatch> {
-        self.calibration.as_deref().filter(|m| m.matches(&self.source))
+    fn source_version(&self, base: &BaseInfo) -> String {
+        let version = self.source_key.file_stem().unwrap_or_default().to_string_lossy();
+        // Center, surrounding strips and comparison frames must use the same calibration.
+        match &base.raw {
+            Some(raw) => format!("{version}-{}", raw.profile_signature),
+            None => version.into_owned(),
+        }
     }
 }
 fn cached(request: &Request) -> Option<DevelopedPreview> {
@@ -373,7 +361,7 @@ fn cached(request: &Request) -> Option<DevelopedPreview> {
     let mut result: DevelopedPreview =
         serde_json::from_slice(&std::fs::read(&request.metadata).ok()?).ok()?;
     result.path = request.image.to_string_lossy().into_owned();
-    result.source_version = request.source_version();
+    result.source_version = request.source_version(&result.base);
     if result.image_bytes == 0
         || std::fs::metadata(&request.image).ok()?.len() != result.image_bytes
         || image::image_dimensions(&request.image).ok()? != (result.info.width, result.info.height)
@@ -418,7 +406,8 @@ fn cached_base(
         let mut cached = resident.lock().unwrap();
         if let Some(hit) = cached
             .as_mut()
-            .filter(|entry| entry.source_key == request.source_key)
+            .filter(|entry| entry.source_key == request.source_key
+                && engine::raw_profile_is_current(&entry.image.info))
         {
             if hit.key == request.base && hit.bound == bound {
                 return Ok(Some(hit.image.clone()));
@@ -506,15 +495,8 @@ fn load_base_into(
     if let Some(image) = cached_base(request, bound, resident, retain, cancelled)? {
         return Ok(image);
     }
-    #[cfg(desktop_rtengine)]
-    if engine::is_native_raw(&request.source) {
-        let matched = request.camera_match();
-        let image = crate::rtengine_worker::prepare(
-            &request.source, bound, matched.as_ref().and_then(|m| m.gain), cancelled,
-        )?;
-        if let Some(matched) = matched {
-            matched.remember(&request.db, request.id, &request.source, image.info.camera_saturation);
-        }
+    if openroom_media::is_raw(&request.source) {
+        let image = crate::develop_worker::prepare(&request.source, bound, None, cancelled)?;
         return remember_base(image, request, bound, resident, retain, cancelled);
     }
     let temp = output.with_extension(format!("{}.tmp", nonce()?));
@@ -538,30 +520,20 @@ fn load_base_into(
     }
     remember_base(result?, request, bound, resident, retain, cancelled)
 }
-#[cfg(desktop_rtengine)]
 fn uses_raw_worker(source: &Path) -> bool {
-    engine::is_native_raw(source)
+    openroom_media::is_raw(source)
         && (!cfg!(test) || std::env::var_os("AE_TEST_EXECUTABLE").is_some())
 }
 
-#[cfg(desktop_rtengine)]
 fn raw_frame(
     request: &Request,
     settings: &Settings,
     bound: u32,
     region: Option<[u32; 4]>,
     interactive: bool,
-    cancelled: &(dyn Fn() -> bool + Sync),
-    interrupt: &(dyn Fn() -> bool + Sync),
+    signals: PreviewSignals<'_>,
 ) -> Result<(engine::RenderedImage, BaseInfo)> {
-    let matched = request.camera_match();
-    let (frame, base) = crate::rtengine_worker::raw_view(
-        &request.source, bound, matched.as_ref().and_then(|m| m.gain), settings, region, interactive, cancelled, interrupt,
-    )?;
-    if let Some(matched) = matched {
-        matched.remember(&request.db, request.id, &request.source, base.camera_saturation);
-    }
-    Ok((frame, base))
+    crate::develop_worker::raw_view(&request.source, bound, None, settings, region, interactive, signals)
 }
 
 fn ready_frame(
@@ -571,20 +543,18 @@ fn ready_frame(
     region: Option<[u32; 4]>,
     interactive: bool,
     resident: &Mutex<Option<Resident>>,
-    cancelled: &(dyn Fn() -> bool + Sync),
-    _interrupt: &(dyn Fn() -> bool + Sync),
+    signals: PreviewSignals<'_>,
 ) -> Result<Option<(engine::RenderedImage, BaseInfo)>> {
-    #[cfg(desktop_rtengine)]
     if region.is_some() || uses_raw_worker(&request.source) {
-        if bound == 1600 && !crate::rtengine_worker::display_ready(&request.source, cancelled)? {
+        if bound == 1600 && !crate::develop_worker::display_ready(&request.source, signals.cancelled)? {
             return Ok(None);
         }
-        return raw_frame(request, settings, bound, region, interactive, cancelled, _interrupt).map(Some);
+        return raw_frame(request, settings, bound, region, interactive, signals).map(Some);
     }
-    let Some(base) = cached_base(request, bound, resident, true, cancelled)? else {
+    let Some(base) = cached_base(request, bound, resident, true, signals.cancelled)? else {
         return Ok(None);
     };
-    Ok(Some((render_frame(&base, settings, bound, cancelled)?, base.info.clone())))
+    Ok(Some((render_frame(&base, settings, bound, signals.cancelled)?, base.info.clone())))
 }
 
 enum PreviewTarget {
@@ -696,7 +666,7 @@ async fn render_preview(
             let request = request.clone();
             let display = entry.clone();
             if let Ok(mut frame) = work(move || display.preview()).await {
-                frame.source_version = request.source_version();
+                frame.source_version = request.source_version(&frame.base);
                 if entry.has_editable_tiff()
                     && let Ok(owner) = develop.prefetch.base_job.clone().try_lock_owned() {
                     tauri::async_runtime::spawn_blocking(move || {
@@ -717,17 +687,14 @@ async fn render_preview(
         if let Ok(permit) = develop.jobs.clone().try_acquire_owned() {
             let resident = develop.resident.clone();
             let pool = develop.pool.clone();
-            #[cfg(desktop_rtengine)]
             let selection = develop.prefetch.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let _permit = permit;
                 let cancelled = || generation.load(Ordering::SeqCst) != version;
-                #[cfg(desktop_rtengine)]
                 if uses_raw_worker(&request.source) {
                     let obsolete = || !selection.selected(id);
-                    if bound == 1600 && !obsolete() && !crate::rtengine_worker::display_loaded(&request.source) {
-                        let gain = request.camera_match().and_then(|m| m.gain);
-                        let _ = crate::rtengine_worker::try_prefetch_selected(&request.source, gain, &settings, &obsolete);
+                    if bound == 1600 && !obsolete() && !crate::develop_worker::display_loaded(&request.source) {
+                        let _ = crate::develop_worker::try_prefetch_selected(&request.source, None, &settings, &obsolete);
                     }
                     return;
                 }
@@ -736,10 +703,9 @@ async fn render_preview(
         }
         return Ok(hit);
     }
-    #[cfg(desktop_rtengine)]
     let region = match target {
         PreviewTarget::WarmViewport(rect) if uses_raw_worker(&request.source)
-            && crate::rtengine_worker::display_loaded(&request.source) => Some(rect),
+            && crate::develop_worker::display_loaded(&request.source) => Some(rect),
         PreviewTarget::Viewport(0, rect) | PreviewTarget::LibraryOriginal(_, Some(rect))
             if (uses_raw_worker(&request.source) && settings.can_render_region())
                 || (!openroom_media::is_raw(&request.source) && settings.can_render_raster_region()
@@ -747,8 +713,6 @@ async fn render_preview(
         PreviewTarget::Viewport(384, rect) if uses_raw_worker(&request.source) && settings.can_render_draft_region() => Some(rect),
         _ => None,
     };
-    #[cfg(not(desktop_rtengine))]
-    let region = None;
     if (library_original && viewport_request || matches!(target, PreviewTarget::WarmViewport(_))) && region.is_none() {
         return Err("Viewport unavailable".into());
     }
@@ -762,13 +726,10 @@ async fn render_preview(
     };
     // Only transient Fit frames can skip the working cache. The WebKit bitmap
     // path also avoids writing and decoding a PNG at higher display scales.
-    #[cfg(desktop_rtengine)]
     let inline_fit = binary
         && matches!(target, PreviewTarget::Display(1601..=4096))
         && (bound <= 2048 || encoding == PreviewEncoding::Bitmap)
         && uses_raw_worker(&request.source);
-    #[cfg(not(desktop_rtengine))]
-    let inline_fit = false;
     if matches!(bound, 384 | 1600) || region.is_some() || inline_fit {
         let resident = develop.resident.clone();
         let pool = develop.pool.clone();
@@ -782,7 +743,8 @@ async fn render_preview(
                 let cancelled = || generation.load(Ordering::SeqCst) != version;
                 let interrupt = || interrupt_generation.load(Ordering::SeqCst) != interrupt_version;
                 let Some((rendered, mut info)) = ready_frame(&request, &settings, bound, region,
-                    matches!(target, PreviewTarget::Display(384) | PreviewTarget::Viewport(384, _)), &resident, &cancelled, &interrupt)? else {
+                    matches!(target, PreviewTarget::Display(384) | PreviewTarget::Viewport(384, _)), &resident,
+                    PreviewSignals { cancelled: &cancelled, interrupt: &interrupt })? else {
                     return Ok(None);
                 };
                 ensure!(!cancelled(), "現像対象が変更されました。");
@@ -813,7 +775,7 @@ async fn render_preview(
                 };
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 engine::refresh_raw_profile(&mut info);
-                let source_version = request.source_version();
+                let source_version = request.source_version(&info);
                 if let Some(image) = handoff {
                     *library.last_develop.lock().unwrap() = Some(DisplayHandoff {
                         id, key: request.image, image, base: info.clone(),
@@ -879,31 +841,24 @@ async fn render_preview(
                     }
                     Ok((rendered.info, info))
                 };
-                #[cfg(desktop_rtengine)]
                 let (frame_info, mut info) = if matches!(bound, 0 | 1600..=4096) && uses_raw_worker(&request.source) {
                     let interrupt = || interrupt_generation.load(Ordering::SeqCst) != interrupt_version;
                     if binary && matches!(bound, 0 | 1601..=4096) {
-                        let matched = request.camera_match();
-                        let result = crate::rtengine_worker::write_raw_display(&request.source, bound,
-                            matched.as_ref().and_then(|m| m.gain), &settings, png.clone(), &cancelled, &interrupt)?;
-                        if let Some(matched) = matched {
-                            matched.remember(&request.db, request.id, &request.source, result.1.camera_saturation);
-                        }
-                        result
+                        crate::develop_worker::write_raw_display(&request.source, bound,
+                            None, &settings, png.clone(), &cancelled, &interrupt)?
                     } else {
-                        write_frame(raw_frame(&request, &settings, bound, None, false, &cancelled, &interrupt)?)?
+                        write_frame(raw_frame(&request, &settings, bound, None, false,
+                            PreviewSignals { cancelled: &cancelled, interrupt: &interrupt })?)?
                     }
                 } else {
                     write_frame(from_base()?)?
                 };
-                #[cfg(not(desktop_rtengine))]
-                let (frame_info, mut info) = write_frame(from_base()?)?;
                 engine::refresh_raw_profile(&mut info);
                 let frame = DevelopedPreview {
                     region: None,
                     crop_size: None,
                     path: request.image.to_string_lossy().into_owned(),
-                    source_version: request.source_version(),
+                    source_version: request.source_version(&info),
                     encoded: Vec::new(),
                     image_bytes: std::fs::metadata(&png)?.len(),
                     info: frame_info,
@@ -1019,16 +974,14 @@ async fn warm_draft(state: &AppState, develop: &DevelopState, id: i64, settings:
             || state.library.updates.active.load(Ordering::SeqCst) != id;
         if cancelled() { return Ok(()); }
         let request = request(&state, id, &settings, 384)?;
-        #[cfg(desktop_rtengine)]
         if uses_raw_worker(&request.source) {
-            return crate::rtengine_worker::warm_interactive(&request.source, &settings, None,
-                || request.camera_match().and_then(|m| m.gain), &cancelled);
+            return crate::develop_worker::warm_interactive(&request.source, &settings, None,
+                || None, &cancelled);
         }
         // Only prime an available base. A speculative warmup must not decode the original again.
         let base = pool.install(|| cached_base(&request, 384, &resident, true, &cancelled))?;
-        #[cfg(desktop_rtengine)]
         if let Some(base) = base && let Some(source) = &base.info.native_source {
-            crate::rtengine_worker::warm_interactive(source, &settings, Some(&base),
+            crate::develop_worker::warm_interactive(source, &settings, Some(&base),
                 || base.info.camera_saturation, &cancelled)?;
         }
         Ok(())
@@ -1043,6 +996,7 @@ pub async fn warm_develop_preview(
 }
 
 #[tauri::command]
+#[expect(clippy::too_many_arguments, reason = "Named Tauri arguments are part of the desktop IPC contract")]
 pub async fn develop_preview(
     state: State<'_, AppState>,
     develop: State<'_, DevelopState>,
@@ -1089,16 +1043,18 @@ pub(super) struct DisplayHandoff {
     base: BaseInfo,
 }
 
-fn library_image(rgb: image::RgbImage, base: &BaseInfo) -> (image::RgbImage, Preview, Option<f32>) {
+pub(super) type LibraryPixels = (image::RgbImage, Preview, Option<engine::CameraProfileKey>);
+
+fn library_image(rgb: image::RgbImage, base: &BaseInfo) -> LibraryPixels {
     let preview = Preview {
         path: String::new(), width: base.source_width as usize, height: base.source_height as usize,
         render_width: rgb.width() as usize, render_height: rgb.height() as usize,
     };
-    (rgb, preview, base.camera_saturation)
+    (rgb, preview, base.camera_profile())
 }
 
 // Only lossless Develop output for this exact source, recipe and render version qualifies.
-fn cached_library_pixels(request: &Request) -> Option<(image::RgbImage, Preview, Option<f32>)> {
+fn cached_library_pixels(request: &Request) -> Option<LibraryPixels> {
     let hit = cached(request)?;
     // Volumes without stable file IDs cannot prove this disposable frame belongs to the original.
     crate::library_previews::file_id(&request.source)?;
@@ -1117,7 +1073,7 @@ pub(super) fn library_pixels(
     request: &Request,
     settings: &Settings,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<(image::RgbImage, Preview, Option<f32>)> {
+) -> Result<LibraryPixels> {
     let id = request.id;
     ensure!(!cancelled(), "Library preview cancelled");
     let handoff = {
@@ -1126,7 +1082,10 @@ pub(super) fn library_pixels(
             last.take()
         } else { None }
     };
-    if let Some(frame) = handoff && crate::library_previews::file_id(&request.source).is_some() {
+    if let Some(frame) = handoff
+        && engine::raw_profile_is_current(&frame.base)
+        && crate::library_previews::file_id(&request.source).is_some()
+    {
         let rgb = openroom_media::into_preview_rgb(frame.image)?;
         return Ok(library_image(rgb, &frame.base));
     }
@@ -1134,9 +1093,7 @@ pub(super) fn library_pixels(
         ensure!(!cancelled(), "Library preview cancelled");
         return Ok(result);
     }
-    let gain = request.camera_match().and_then(|matched| matched.gain);
-    #[cfg(desktop_rtengine)]
-    if let Some(result) = crate::rtengine_worker::library(&request.source, settings, gain, cancelled,
+    if let Some(result) = crate::develop_worker::library(&request.source, settings, None, cancelled,
         &|| state.library.updates.editor.load(Ordering::SeqCst) == id) {
         return result;
     }
@@ -1149,7 +1106,7 @@ pub(super) fn library_pixels(
     // A cancellable short-lived worker cannot evict or block the editor's resident RAW session.
     let worker = engine::timing::start("worker-round-trip");
     let result =
-        agent_preview_with_source(&request.source, &output, &recipe, 1600, true, gain, cancelled)?;
+        agent_preview_with_source(&request.source, &output, &recipe, 1600, true, cancelled)?;
     drop(worker);
     let _read = engine::timing::start("pixel-read");
     let info = result.info;
@@ -1170,7 +1127,7 @@ pub(super) fn library_pixels(
             render_width: info.width as usize,
             render_height: info.height as usize,
         },
-        result.camera_saturation,
+        result.camera_profile,
     ))
 }
 #[tauri::command]
@@ -1220,7 +1177,7 @@ pub async fn export_develop(
             "既存ファイルは上書きしません。別の名前を指定してください。"
         );
         crate::batch_export::export_to(
-            (&db, id), &source,
+            &source,
             &settings,
             &format,
             &options,
@@ -1239,12 +1196,14 @@ pub fn agent_preview(
     bound: u32,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<RenderInfo> {
-    Ok(agent_preview_with_source(source, output, recipe, bound, false, None, cancelled)?.info)
+    Ok(agent_preview_with_source(source, output, recipe, bound, false, cancelled)?.info)
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AgentPreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     camera_saturation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera_profile: Option<engine::CameraProfileKey>,
     #[serde(flatten)]
     info: RenderInfo,
     source_width: u32,
@@ -1256,7 +1215,6 @@ fn agent_preview_with_source(
     recipe: &Path,
     bound: u32,
     library: bool,
-    gain: Option<f32>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<AgentPreview> {
     ensure!(!cancelled(), "Preview cancelled");
@@ -1272,14 +1230,14 @@ fn agent_preview_with_source(
             .arg(output)
             .arg(recipe)
             .arg(bound.to_string());
-        if let Some(gain) = gain { command.arg(gain.to_string()); }
         media::run_worker(command, Some(output), cancelled)
     } else {
         let settings: Settings = serde_json::from_slice(&std::fs::read(recipe)?)?;
-        let (rendered, base) = render_source_preview(source, bound, &settings, gain, cancelled)?;
+        let (rendered, base) = render_source_preview(source, bound, &settings, None, cancelled)?;
         write_worker_pixels(output, rendered.image, library)?;
         Ok(AgentPreview {
             camera_saturation: base.camera_saturation,
+            camera_profile: base.camera_profile(),
             info: rendered.info,
             source_width: base.source_width,
             source_height: base.source_height,
@@ -1291,8 +1249,7 @@ pub(super) fn render_source_preview(
     source: &Path, bound: u32, settings: &Settings, gain: Option<f32>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(engine::RenderedImage, BaseInfo)> {
-    #[cfg(desktop_rtengine)]
-    if bound == 1600 && engine::is_native_raw(source) {
+    if bound == 1600 && openroom_media::is_raw(source) {
         ensure!(!cancelled(), "Preview cancelled");
         let result = engine::render_raw_display(source, settings, gain)?;
         ensure!(!cancelled(), "Preview cancelled");
@@ -1320,9 +1277,9 @@ pub fn run_worker() -> bool {
     let Some(flag) = args.first().and_then(|value| value.to_str()) else {
         return false;
     };
-    #[cfg(desktop_rtengine)]
-    if matches!(flag, "--rtengine-resident" | "--rtengine-import") {
-        if let Err(error) = crate::rtengine_worker::run(flag == "--rtengine-import") {
+    // Preserve the original process protocol for existing tools.
+    if matches!(flag, "--develop-resident" | "--develop-import" | "--rtengine-resident" | "--rtengine-import") {
+        if let Err(error) = crate::develop_worker::run(flag.ends_with("-import")) {
             eprintln!("{error:#}");
             std::process::exit(1);
         }
@@ -1354,9 +1311,7 @@ pub fn run_worker() -> bool {
         return false;
     }
     let result = (|| -> Result<()> {
-        let threads = if cfg!(desktop_rtengine)
-            && flag == "--develop-export"
-        {
+        let threads = if flag == "--develop-export" {
             std::thread::available_parallelism().map_or(4, |n| n.get().min(8))
         } else {
             4
@@ -1408,6 +1363,7 @@ pub fn run_worker() -> bool {
                         "{}",
                         serde_json::to_string(&AgentPreview {
                             camera_saturation: base.camera_saturation,
+                            camera_profile: base.camera_profile(),
                             info: rendered.info,
                             source_width: base.source_width,
                             source_height: base.source_height
@@ -1926,10 +1882,14 @@ mod tests {
         let (catalog, source, id) = import_preview_photo(&state);
         let settings = Settings::default();
         let request = catalog_request(&state, &catalog, id, &settings, 1600).unwrap();
-        let (library, _, gain) = library_pixels(&state, &request, &settings, &|| false).unwrap();
+        let (library, _, profile) = library_pixels(&state, &request, &settings, &|| false).unwrap();
         state.library.generate_explicit(&state, id).unwrap();
-        let matched = crate::library_previews::CameraMatch::lookup(&state.db, id, &source).unwrap();
-        assert_eq!(matched.gain, gain);
+        let metadata: serde_json::Value = serde_json::from_str(
+            &catalog.library_preview(id).unwrap().unwrap().data.unwrap(),
+        ).unwrap();
+        assert_eq!(metadata["camera_profile"], serde_json::to_value(&profile).unwrap());
+        assert!(metadata.get("camera_saturation").is_none());
+        let gain = None;
         let editor = tauri::async_runtime::block_on(preview_inner(
             &state,
             &DevelopState::new().unwrap(),
@@ -1938,6 +1898,10 @@ mod tests {
             1600,
         ))
         .unwrap();
+        assert_eq!(editor.source_version, request.source_version(&editor.base));
+        let mut replaced = editor.base.clone();
+        replaced.raw.as_mut().unwrap().profile_signature.push_str("-new");
+        assert_ne!(editor.source_version, request.source_version(&replaced));
         let editor = image::load_from_memory(&preview_bytes(&editor))
             .unwrap()
             .into_rgb8();
@@ -1952,7 +1916,6 @@ mod tests {
             error, 0,
             "Library and editor must use identical developed pixels before AVIF encoding"
         );
-        #[cfg(desktop_rtengine)]
         {
             let settings = Settings { exposure: 0.5, ..Default::default() };
             let develop = DevelopState::new().unwrap();
@@ -1989,7 +1952,7 @@ mod tests {
             }
         }
         assert_eq!(catalog.develop_recipe(id).unwrap(), (None, 0));
-        if gain.is_some() {
+        if profile.is_some() {
             let dest = state.db.with_extension("export.png");
             let started = AtomicBool::new(false);
             let changed = || {
@@ -1999,7 +1962,7 @@ mod tests {
                 false
             };
             let error = crate::batch_export::export_to(
-                (&state.db, id), &source, &Settings::default(), "png",
+                &source, &Settings::default(), "png",
                 &engine::ExportOptions { long_edge: 100, ..Default::default() }, &dest, &changed,
             ).unwrap_err();
             assert!(error.to_string().contains("原本が変更"));
