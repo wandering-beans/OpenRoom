@@ -26,7 +26,7 @@ pub struct TrashReport {
     pub errors: Vec<String>,
 }
 
-fn remember_preview(tx: &Transaction<'_>, id: i64) -> Result<()> {
+pub(super) fn remember_preview(tx: &Transaction<'_>, id: i64) -> Result<()> {
     tx.prepare_cached("INSERT INTO removed_previews(item_id,data)
         SELECT i.id,p.data FROM items i LEFT JOIN library_previews p ON p.item_id=i.id WHERE i.id=?")?.execute([id])?;
     Ok(())

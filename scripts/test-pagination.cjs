@@ -9,6 +9,19 @@ module.exports = async function testPagination(page, url) {
     await page.locator('#filmstrip').evaluate(node => { node.scrollLeft = 200 * 83; });
   }
   await start();
+  await page.evaluate(() => { window.holdSearchPage = true; });
+  await nextPage();
+  await page.waitForFunction(() => window.releaseSearchPage);
+  await page.locator('.film-tile').last().click();
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('ArrowLeft');
+  await page.waitForFunction(() => document.querySelector('.film-tile.active-photo .film-number')?.textContent === '199');
+  await page.evaluate(() => window.releaseSearchPage());
+  await page.waitForFunction(() => document.querySelector('#filmstrip-track').offsetWidth > 200 * 83);
+  assert.equal(await page.textContent('.film-tile.active-photo .film-number'), '199',
+    'a delayed move past the last loaded photo must not override a newer keypress');
+
+  await start();
   await page.click('#grid-view');
   await page.locator('#viewport').evaluate(view => { view.scrollTop = view.scrollHeight / 2; });
   await page.waitForFunction(() => !document.querySelector('#grid .active-photo'));
@@ -54,6 +67,20 @@ module.exports = async function testPagination(page, url) {
   assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'search').length), afterSwitch,
     'changing the query must stop the previous retry loop');
   assert.equal(await page.locator('#error').isVisible(), false);
+
+  await start();
+  await page.evaluate(() => {
+    const search = document.querySelector('#search');
+    search.value = 'photo-0001';
+    search.dispatchEvent(new Event('input'));
+    document.querySelector('#descending').click();
+  });
+  await page.waitForFunction(() => document.querySelector('#result-count').textContent === '1枚の写真');
+  await page.waitForTimeout(180); // Allow a stale 120 ms debounce timer to fire.
+  assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'search' && c.args.query.text === 'photo-0001').length), 1,
+    'changing sort order must consume the pending search');
+  assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'count' && c.args.query.text === 'photo-0001').length), 0,
+    'a complete page is its own count');
 
   await start();
   const errorStart = await page.evaluate(() => { window.failSearchPage = true; return calls.length; });

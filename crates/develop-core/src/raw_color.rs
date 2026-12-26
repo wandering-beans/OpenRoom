@@ -18,11 +18,47 @@ const BRADFORD: Matrix = [
     [0.0389, -0.0685, 1.0296],
 ];
 
+// Sensor frames are opaque. The fourth component carries the lens gain (1 without
+// vignetting). A gain above unity must never turn measured colors into clipped ones.
+#[inline]
+pub(crate) fn recover_sensor([r, g, b, gain]: [f32; 4], neutral: [f32; 3]) -> [f32; 3] {
+    highlights([r, g, b], neutral).map(|v| v * gain)
+}
+
+// Reconstruct clipped sensor channels using the still-measured channels and the
+// as-shot illuminant. A later WB edit must not change the clipping threshold.
+#[inline]
+fn highlights(mut rgb: [f32; 3], neutral: [f32; 3]) -> [f32; 3] {
+    if rgb[0].max(rgb[1]).max(rgb[2]) < 0.96 {
+        return rgb;
+    }
+    let weights = rgb.map(|v| ((1. - v) * 25.).clamp(0., 1.));
+    let mut sum = 0.;
+    let mut peak = 0f32;
+    for c in 0..3 {
+        let v = rgb[c] / neutral[c];
+        peak = peak.max(v);
+        sum += weights[c] * v;
+    }
+    // Let the fully clipped estimate supply only the missing fraction of one reliable channel.
+    let total = weights[0] + weights[1] + weights[2];
+    let estimate = if total < 1. {
+        sum + (1. - total) * peak
+    } else {
+        sum / total
+    };
+    for c in 0..3 {
+        rgb[c] += (1. - weights[c]) * (estimate * neutral[c] - rgb[c]).max(0.);
+    }
+    rgb
+}
+
 pub struct RawTransform {
-    matrix: Matrix,
-    to_srgb: Matrix,
+    pub(crate) matrix: Matrix,
+    pub(crate) balance: [f32; 3],
+    pub(crate) to_srgb: Matrix,
     to_wide: Matrix,
-    hue_sat: Option<HsvTable>,
+    pub(crate) hue_sat: Option<HsvTable>,
     look: Option<HsvTable>,
     curve: Vec<f32>,
     contrast: Option<crate::raster_tone::RasterTone>,
@@ -30,15 +66,26 @@ pub struct RawTransform {
 impl RawTransform {
     pub fn new(raw: &RawColor, settings: &Settings) -> Self {
         let profile = camera_profile::installed(&raw.camera);
-        let matrices = profile
-            .as_ref()
-            .map(|p| p.color)
-            .unwrap_or([raw.xyz_to_camera; 2]);
-        let temperatures = profile
-            .as_ref()
-            .map(|p| p.temperatures)
-            .unwrap_or([2856., 6504.]);
-        let calibration = matching_calibration(raw, profile.as_ref());
+        Self::build(raw, settings, profile.dcp(), true)
+    }
+
+    pub(crate) fn for_sensor(
+        raw: &RawColor,
+        settings: &Settings,
+        profile: Option<&camera_profile::CameraProfile>,
+    ) -> Self {
+        Self::build(raw, settings, profile, false)
+    }
+
+    fn build(
+        raw: &RawColor,
+        settings: &Settings,
+        profile: Option<&camera_profile::CameraProfile>,
+        display: bool,
+    ) -> Self {
+        let matrices = profile.map(|p| p.color).unwrap_or([raw.xyz_to_camera; 2]);
+        let temperatures = profile.map(|p| p.temperatures).unwrap_or([2856., 6504.]);
+        let calibration = matching_calibration(raw, profile);
         let (as_shot_temperature, as_shot_tint) =
             as_shot(raw.neutral, matrices, calibration, temperatures);
         let kelvin = settings.raw_temperature.unwrap_or(as_shot_temperature);
@@ -58,7 +105,7 @@ impl RawTransform {
         };
         let maximum = neutral.into_iter().fold(0., f32::max).max(1e-6);
         neutral = neutral.map(|v| (v / maximum).max(1e-6));
-        let camera_to_xyz = if let Some(forward) = profile.as_ref().and_then(|p| p.forward) {
+        let camera_to_xyz = if let Some(forward) = profile.and_then(|p| p.forward) {
             let forward = blend(forward, weight);
             let inverse_calibration =
                 inverse(calibration).unwrap_or([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
@@ -75,8 +122,9 @@ impl RawTransform {
         let exposure = 2f32.powf(
             settings.exposure
                 + raw.baseline_exposure
-                + profile.as_ref().map(|p| p.exposure_offset).unwrap_or(0.),
+                + profile.map(|p| p.exposure_offset).unwrap_or(0.),
         );
+        let mut balance = neutral.map(|v| exposure / v);
         let mut matrix = product(XYZ_TO_WIDE, camera_to_xyz).map(|row| row.map(|v| v * exposure));
         // Catalogs written before Kelvin controls retain their relative WB adjustments.
         if settings.raw_temperature.is_none() {
@@ -85,41 +133,46 @@ impl RawTransform {
                 2f32.powf(-settings.tint * 0.004),
                 2f32.powf(-settings.temperature * 0.004),
             ];
+            for i in 0..3 {
+                balance[i] *= gains[i];
+            }
             for row in &mut matrix {
                 for i in 0..3 {
                     row[i] *= gains[i];
                 }
             }
         }
-        let hue_sat = profile
-            .as_ref()
-            .and_then(|p| match (&p.hue_sat[0], &p.hue_sat[1]) {
-                (Some(a), Some(b))
-                    if a.dimensions == b.dimensions && a.srgb_encoding == b.srgb_encoding =>
-                {
-                    let mut table = a.clone();
-                    for (x, y) in table.values.iter_mut().zip(&b.values) {
-                        for i in 0..3 {
-                            x[i] = x[i] * weight + y[i] * (1. - weight);
-                        }
+        let hue_sat = profile.and_then(|p| match (&p.hue_sat[0], &p.hue_sat[1]) {
+            (Some(a), Some(b))
+                if a.dimensions == b.dimensions && a.srgb_encoding == b.srgb_encoding =>
+            {
+                let mut table = a.clone();
+                for (x, y) in table.values.iter_mut().zip(&b.values) {
+                    for i in 0..3 {
+                        x[i] = x[i] * weight + y[i] * (1. - weight);
                     }
-                    Some(table)
                 }
-                (Some(a), _) => Some(a.clone()),
-                (_, Some(b)) => Some(b.clone()),
-                _ => None,
-            });
-        let curve = (0..=4096)
-            .map(|i| {
-                let x = i as f32 / 4096.;
-                if let Some(p) = &profile
-                    && p.curve.len() >= 2
-                {
-                    return crate::curve::sample(x, &p.curve);
-                }
-                default_tone(x)
-            })
-            .collect();
+                Some(table)
+            }
+            (Some(a), _) => Some(a.clone()),
+            (_, Some(b)) => Some(b.clone()),
+            _ => None,
+        });
+        let curve = if display {
+            (0..=4096)
+                .map(|i| {
+                    let x = i as f32 / 4096.;
+                    if let Some(p) = &profile
+                        && p.curve.len() >= 2
+                    {
+                        return crate::curve::sample(x, &p.curve);
+                    }
+                    default_tone(x)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let to_srgb = moxcms::ColorProfile::new_pro_photo_rgb()
             .transform_matrix(&moxcms::ColorProfile::new_srgb())
             .v
@@ -131,13 +184,26 @@ impl RawTransform {
         let to_wide = inverse(to_srgb).unwrap();
         Self {
             matrix,
+            balance,
             to_srgb,
             to_wide,
             hue_sat,
-            look: profile.and_then(|p| p.look),
+            look: profile.filter(|_| display).and_then(|p| p.look.clone()),
             curve,
             contrast,
         }
+    }
+    pub(crate) fn sensor_matrix(&self) -> Option<Matrix> {
+        self.hue_sat
+            .is_none()
+            .then(|| product(self.to_srgb, self.matrix))
+    }
+    pub(crate) fn sensor_pixel(&self, camera: [f32; 3]) -> [f32; 3] {
+        let mut wide = mul(self.matrix, camera);
+        if let Some(table) = &self.hue_sat {
+            wide = table.apply(wide);
+        }
+        mul(self.to_srgb, wide)
     }
     pub fn input(&self, camera: [f32; 3]) -> [f32; 3] {
         mul(self.to_srgb, mul(self.matrix, camera))
@@ -188,10 +254,13 @@ impl HsvTable {
             return rgb;
         }
         let delta = max - min;
+        // A recovered neutral can differ by a few ULPs across devices. Hue is
+        // undefined here, so never choose a profile sector from roundoff.
+        if delta <= max * 1e-6 {
+            return rgb;
+        }
         let saturation = delta / max;
-        let hue = if delta <= 1e-10 {
-            0.
-        } else if max == rgb[0] {
+        let hue = if max == rgb[0] {
             ((rgb[1] - rgb[2]) / delta).rem_euclid(6.)
         } else if max == rgb[1] {
             (rgb[2] - rgb[0]) / delta + 2.
@@ -200,43 +269,34 @@ impl HsvTable {
         };
         let value = if self.srgb_encoding { srgb(max) } else { max };
         let [h, s, v] = self.dimensions;
-        let pos = [
-            hue * h as f32 / 6.,
-            saturation * (s - 1) as f32,
-            value.min(1.) * (v - 1) as f32,
-        ];
-        let index = [
-            pos[0] as usize % h,
-            (pos[1] as usize).min(s - 2),
-            (pos[2] as usize).min(v.saturating_sub(2)),
-        ];
-        let fraction = std::array::from_fn::<_, 3, _>(|i| pos[i] - index[i] as f32);
-        let mut correction = [0.; 3];
-        for dh in 0..2 {
-            for ds in 0..2 {
-                for dv in 0..2 {
-                    let weight = (if dh == 0 {
-                        1. - fraction[0]
-                    } else {
-                        fraction[0]
-                    }) * (if ds == 0 {
-                        1. - fraction[1]
-                    } else {
-                        fraction[1]
-                    }) * (if dv == 0 {
-                        1. - fraction[2]
-                    } else {
-                        fraction[2]
-                    });
-                    let entry = self.values[((index[2] + dv).min(v - 1) * h + (index[0] + dh) % h)
-                        * s
-                        + index[1]
-                        + ds];
-                    for i in 0..3 {
-                        correction[i] += entry[i] * weight;
-                    }
+        let hue_cell = hue * h as f32 / 6.;
+        let hue_cell = if hue_cell >= h as f32 { 0. } else { hue_cell };
+        let sat_cell = saturation.min(1.) * (s - 1) as f32;
+        let value_cell = value.min(1.) * (v - 1) as f32;
+        let hi = hue_cell as usize;
+        let si = (sat_cell as usize).min(s - 2);
+        let vi = value_cell as usize;
+        let mix =
+            |a: [f32; 3], b: [f32; 3], t: f32| std::array::from_fn(|i| a[i] * (1. - t) + b[i] * t);
+        let plane = |layer: usize| {
+            let sample = |row: usize| {
+                let i = (layer * h + row) * s + si;
+                let mut first = self.values[i];
+                // DCP requires unit value scale in the zero-saturation column.
+                if si == 0 {
+                    first[2] = 1.;
                 }
-            }
+                mix(first, self.values[i + 1], sat_cell - si as f32)
+            };
+            mix(
+                sample(hi),
+                sample(if hi + 1 == h { 0 } else { hi + 1 }),
+                hue_cell - hi as f32,
+            )
+        };
+        let mut correction = plane(vi);
+        if vi + 1 < v {
+            correction = mix(correction, plane(vi + 1), value_cell - vi as f32);
         }
         let hue = (hue + correction[0] / 60.).rem_euclid(6.);
         let sat = (saturation * correction[1]).clamp(0., 1.);
@@ -273,7 +333,8 @@ fn weight(k: f32, t: [f32; 2]) -> f32 {
 fn blend(m: [Matrix; 2], w: f32) -> Matrix {
     std::array::from_fn(|i| std::array::from_fn(|j| m[0][i][j] * w + m[1][i][j] * (1. - w)))
 }
-fn mul(m: Matrix, v: [f32; 3]) -> [f32; 3] {
+#[inline]
+pub(crate) fn mul(m: Matrix, v: [f32; 3]) -> [f32; 3] {
     m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
 }
 fn product(a: Matrix, b: Matrix) -> Matrix {
@@ -429,7 +490,13 @@ fn as_shot(
 }
 
 pub fn describe(raw: &mut RawColor) -> String {
+    raw.profile_signature = camera_profile::signature(&raw.camera);
     let profile = camera_profile::installed(&raw.camera);
+    describe_with(raw, &profile)
+}
+
+pub(crate) fn describe_with(raw: &mut RawColor, input: &camera_profile::InputProfile) -> String {
+    let profile = input.dcp();
     let matrices = profile
         .as_ref()
         .map(|p| p.color)
@@ -438,17 +505,15 @@ pub fn describe(raw: &mut RawColor) -> String {
         .as_ref()
         .map(|p| p.temperatures)
         .unwrap_or([2856., 6504.]);
-    let calibration = matching_calibration(raw, profile.as_ref());
+    let calibration = matching_calibration(raw, profile);
     let (kelvin, tint) = as_shot(raw.neutral, matrices, calibration, temperatures);
     raw.as_shot = [kelvin, tint];
-    raw.profile_signature = camera_profile::signature(&raw.camera);
-    format!(
-        "{} / {}",
-        raw.camera,
-        profile
-            .map(|p| p.name)
-            .unwrap_or_else(|| "カメラ行列（DCPなし）".into())
-    )
+    let name = match input {
+        camera_profile::InputProfile::Matrix => "カメラ行列",
+        camera_profile::InputProfile::Icc(_) => "ICC",
+        camera_profile::InputProfile::Dcp(profile) => &profile.name,
+    };
+    format!("{} / {name}", raw.camera)
 }
 
 fn matching_calibration(
@@ -481,6 +546,106 @@ mod tests {
             profile_signature: String::new(),
         }
     }
+
+    fn highlight_ramp(code: u32, mask: u32) -> [f32; 3] {
+        let value = code as f32 / 4095.;
+        std::array::from_fn(|c| if mask & (1 << c) != 0 { value } else { 1. })
+    }
+
+    #[test]
+    fn vignetting_gain_does_not_move_the_sensor_clipping_threshold() {
+        let neutral = [0.5, 1., 0.65];
+        assert_eq!(recover_sensor([0.4, 0.6, 0.35, 2.], neutral), [0.8, 1.2, 0.7]);
+        for gain in [0.5, 1., 2., 4.] {
+            let recovered = recover_sensor([1., 1., 1., gain], neutral);
+            assert_eq!(recovered, [gain, 2. * gain, 1.3 * gain]);
+        }
+    }
+
+    #[test]
+    fn highlights_fade_to_neutral_as_the_last_channels_clip() {
+        let neutral = [0.5, 1., 0.65];
+        for mask in 1..=7 {
+            let mut previous = highlights(highlight_ramp(3900, mask), neutral);
+            for code in 3901..=4095 {
+                let next = highlights(highlight_ramp(code, mask), neutral);
+                for c in 0..3 {
+                    assert!(
+                        (0.0..0.02).contains(&(next[c] - previous[c])),
+                        "mask {mask}, code {code}: {previous:?} -> {next:?}"
+                    );
+                }
+                previous = next;
+            }
+        }
+        for level in [1.25, 1.75, 2.] {
+            let expected = neutral.map(|v| v * level);
+            assert_eq!(highlights(expected.map(|v| v.min(1.)), neutral), expected);
+        }
+        for rgb in [[1., 0.05, 0.1], [1., 0.95, 1.]] {
+            assert_eq!(highlights(rgb, neutral), rgb);
+        }
+    }
+
+    #[cfg(any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "direct3d"),
+        all(target_os = "linux", feature = "vulkan")
+    ))]
+    #[test]
+    #[ignore = "requires an available GPU"]
+    fn camera_calibration_gpu_matches_cpu_with_clipping_and_out_of_gamut_colors() {
+        use image::{Rgba, Rgba32FImage};
+        let raw = synthetic_camera();
+        let mut transform = RawTransform::for_sensor(&raw, &Settings::default(), None);
+        let pixels = Rgba32FImage::from_fn(513, 517, |x, y| {
+            if (1..=7).contains(&y) {
+                let [r, g, b] = highlight_ramp(4095 - 512 + x, y);
+                return Rgba([r, g, b, 1.]);
+            }
+            Rgba([
+                x as f32 / 418. - 0.03,
+                y as f32 / 451. - 0.04,
+                ((17 * x + 23 * y) % 512) as f32 / 430.,
+                if x % 4 == 0 { 2. } else { 1. },
+            ])
+        });
+        for dimensions in [[90, 30, 1], [6, 6, 3]] {
+            transform.hue_sat = Some(HsvTable {
+                dimensions,
+                srgb_encoding: false,
+                values: (0..dimensions.iter().product::<usize>())
+                    .map(|i| {
+                        let a = (i as f32 * 0.56).sin();
+                        [a * 5., 1. + a * 0.1, 1. - a * 0.03]
+                    })
+                    .collect(),
+            });
+            let mut gpu = pixels.clone();
+            assert!(crate::color::gpu::apply_camera(
+                &mut gpu,
+                &transform,
+                raw.neutral
+            ));
+            let mut worst = 0f32;
+            let mut sample = None;
+            for (src, dst) in pixels.pixels().zip(gpu.pixels()) {
+                let cpu = transform.sensor_pixel(recover_sensor(src.0, raw.neutral));
+                for c in 0..3 {
+                    assert!(dst[c].is_finite());
+                    let diff = (dst[c] - cpu[c]).abs();
+                    if diff > worst {
+                        worst = diff;
+                        sample = Some((src.0, cpu, dst.0));
+                    }
+                }
+                assert_eq!(dst[3], 1.);
+            }
+            eprintln!("DCP {dimensions:?} worst error {worst}");
+            assert!(worst < 0.0001, "{sample:?}");
+        }
+    }
+
     #[test]
     fn kelvin_and_tint_match_d50_and_roundtrip() {
         let (kelvin, tint) = temperature_tint(D50);

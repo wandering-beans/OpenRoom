@@ -1,20 +1,19 @@
 pub mod develop_input;
+pub use openroom_photo_files::{FileVersion, RAW_EXTENSIONS};
 pub mod metadata;
 mod photoshop_input;
 pub mod preview;
 // Shared bounded media rendering; no desktop or OS UI dependencies.
 use anyhow::{Context, Result, ensure};
-use image::{DynamicImage, ImageEncoder, metadata::Orientation};
+use image::{
+    DynamicImage, ImageDecoder, ImageEncoder,
+    metadata::{Cicp, Orientation},
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 // Allows 102 MP sensors with optical margins. A full RGBA32F buffer stays below 2 GiB.
 pub const MAX_DEVELOP_PIXELS: u64 = 120_000_000;
-
-pub const RAW_EXTENSIONS: &[&str] = &[
-    "dng", "cr2", "cr3", "crw", "arw", "sr2", "srf", "raf", "nef", "nrw", "rw2", "orf", "pef",
-    "rwl", "srw", "3fr", "fff", "iiq",
-];
 
 pub fn is_raw(source: &Path) -> bool {
     source
@@ -63,32 +62,123 @@ pub struct RenderInfo {
 }
 
 pub fn render(source: &Path, destination: &Path, bound: u32) -> Result<RenderInfo> {
+    let (thumb, info) = preview_pixels(source, &source_format(source)?, bound, |_, _| None)?;
+    write_preview(destination, &thumb.into_rgba8())?;
+    Ok(info)
+}
+
+/// The library can keep pixels in memory and accelerate the resize. Both routes
+/// decode profiles and handle alpha before handing the image to the resizer.
+pub fn preview_pixels(
+    source: &Path,
+    format: &str,
+    bound: u32,
+    accelerate: impl FnOnce(&DynamicImage, u32) -> Option<image::RgbaImage>,
+) -> Result<(DynamicImage, RenderInfo)> {
     ensure!((1..=4096).contains(&bound), "Invalid render size");
     ensure!(
         std::fs::metadata(source)?.len() <= 1024 * 1024 * 1024,
         "Media exceeds 1 GiB decoding limit"
     );
-    let ext = source_format(source)?;
-    let (image, kind) = match ext.as_str() {
-        ext if RAW_EXTENSIONS.contains(&ext) => raw(source, bound, true)?,
+    let raw_source = RAW_EXTENSIONS.contains(&format);
+    let (image, kind) = match format {
+        _ if raw_source => raw(source, bound, true)?,
         "heic" | "heif" | "hif" | "avif" => {
             (heif(source, bound, None)?, "heif-avif-primary-or-thumbnail")
         }
-        "jpg" | "jpeg" | "png" | "tif" | "tiff" => (raster(source)?, "raster-first-image"),
-        "psd" | "psb" => (photoshop(source)?, "photoshop-saved-composite"),
-        _ => anyhow::bail!("Unsupported media format: {ext}"),
+        "jpg" | "jpeg" | "png" | "tif" | "tiff" => (raster(source, format)?, "raster-first-image"),
+        "psd" | "psb" => (raster(source, format)?, "photoshop-saved-composite"),
+        _ => anyhow::bail!("Unsupported media format: {format}"),
     };
     let (width, height) = (image.width(), image.height());
-    let limit = bound.min(image.width().max(image.height()));
-    let thumb = image.thumbnail(limit, limit).to_rgba8();
-    write_preview(destination, &thumb)?;
-    Ok(RenderInfo {
+    let thumb = if raw_source {
+        let limit = bound.min(width.max(height));
+        image.thumbnail(limit, limit)
+    } else {
+        raster_preview(image, bound, accelerate)?
+    };
+    let info = RenderInfo {
         width: width as usize,
         height: height as usize,
         render_width: thumb.width() as usize,
         render_height: thumb.height() as usize,
         source_kind: kind.into(),
-    })
+    };
+    Ok((thumb, info))
+}
+
+fn float_raster(color: image::ColorType) -> bool {
+    matches!(color, image::ColorType::Rgb32F | image::ColorType::Rgba32F)
+}
+
+fn scale_rgb_by_alpha(image: &mut DynamicImage, premultiply: bool) {
+    fn integer<T: image::Primitive + Into<u32> + TryFrom<u32>, const N: usize>(
+        pixels: &mut [T],
+        premultiply: bool,
+    ) {
+        let max = T::DEFAULT_MAX_VALUE.into();
+        for pixel in pixels.as_chunks_mut::<N>().0 {
+            let a = pixel[N - 1].into();
+            if a == max {
+                continue;
+            }
+            if a == 0 {
+                pixel.fill(T::DEFAULT_MIN_VALUE);
+                continue;
+            }
+            let (mul, div) = if premultiply { (a, max) } else { (max, a) };
+            for value in &mut pixel[..N - 1] {
+                let scaled = ((*value).into() * mul + div / 2) / div;
+                *value = T::try_from(scaled).unwrap_or(T::DEFAULT_MAX_VALUE);
+            }
+        }
+    }
+    let pixels = match image {
+        DynamicImage::ImageRgba8(p) => return integer::<_, 4>(p, premultiply),
+        DynamicImage::ImageRgba16(p) => return integer::<_, 4>(p, premultiply),
+        DynamicImage::ImageLumaA8(p) => return integer::<_, 2>(p, premultiply),
+        DynamicImage::ImageLumaA16(p) => return integer::<_, 2>(p, premultiply),
+        DynamicImage::ImageRgba32F(p) => p,
+        _ => return,
+    };
+    for pixel in pixels.pixels_mut() {
+        let a = pixel[3];
+        if !a.is_finite() || a <= 0. {
+            pixel.0 = [0.; 4];
+        } else if a >= 1. {
+            pixel[3] = 1.;
+        } else {
+            for value in &mut pixel.0[..3] {
+                *value = if premultiply { *value * a } else { *value / a };
+            }
+        }
+    }
+}
+
+fn raster_preview(
+    mut image: DynamicImage,
+    bound: u32,
+    accelerate: impl FnOnce(&DynamicImage, u32) -> Option<image::RgbaImage>,
+) -> Result<DynamicImage> {
+    let edge = image.width().max(image.height());
+    if edge > bound {
+        // Both filters average channels independently, so weight colors by coverage.
+        scale_rgb_by_alpha(&mut image, true);
+        // thumbnail adds 0.5 to floats. Its u32 sums can also overflow above 256²
+        // 16-bit pixels per box, so leave room for rounding the shorter edge.
+        image = if let Some(resized) = accelerate(&image, bound) {
+            DynamicImage::ImageRgba8(resized)
+        } else if float_raster(image.color()) || edge > 128 * bound {
+            image.resize(bound, bound, image::imageops::FilterType::Triangle)
+        } else {
+            image.thumbnail(bound, bound)
+        };
+        scale_rgb_by_alpha(&mut image, false);
+    }
+    if image.color_space() == Cicp::SRGB_LINEAR {
+        image.convert_color_space(Cicp::SRGB, Default::default(), image::ColorType::Rgba8)?;
+    }
+    Ok(image)
 }
 
 /// Lossless preview encoding favors interaction latency over compression ratio.
@@ -193,12 +283,39 @@ fn check_dimensions(width: u32, height: u32) -> Result<()> {
     Ok(())
 }
 
-fn raster(path: &Path) -> Result<DynamicImage> {
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-    pool.install(|| raster_decode(path))
+// Library renders can share a process. Bound the total decoder fan-out there,
+// and avoid creating a pair of Rayon threads for every JPEG and PNG.
+fn decoder_pool() -> Result<&'static rayon::ThreadPool> {
+    static POOL: std::sync::LazyLock<Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>> =
+        std::sync::LazyLock::new(|| rayon::ThreadPoolBuilder::new().num_threads(2).build());
+    POOL.as_ref().map_err(|error| anyhow::anyhow!("Decoder threads: {error}"))
 }
 
-fn set_raster_limits(decoder: &mut impl image::ImageDecoder) -> Result<()> {
+fn raster(path: &Path, format: &str) -> Result<DynamicImage> {
+    decoder_pool()?.install(|| {
+        let mut photo = develop_input::raster(path, format, check_dimensions)?;
+        if let Some(icc) = &photo.icc {
+            apply_icc(&mut photo.image, icc)?;
+        }
+        if photo.linear {
+            photo.image.set_color_space(Cicp::SRGB_LINEAR)?;
+        }
+        Ok(photo.image)
+    })
+}
+
+fn raster_decoder(path: &Path, format: &str) -> Result<Box<dyn ImageDecoder>> {
+    use image::codecs::{jpeg::JpegDecoder, png::PngDecoder, tiff::TiffDecoder};
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    Ok(match format {
+        "tif" | "tiff" => Box::new(TiffDecoder::new(file)?),
+        "png" => Box::new(PngDecoder::with_limits(file, image::Limits::default())?),
+        "jpg" | "jpeg" => Box::new(JpegDecoder::new(file)?),
+        _ => anyhow::bail!("Unsupported raster format: {format}"),
+    })
+}
+
+fn set_raster_limits(decoder: &mut impl ImageDecoder) -> Result<()> {
     let mut limits = image::Limits::default();
     // TIFF charges the output buffer against its budget before decoding any strips.
     let bytes = decoder.total_bytes();
@@ -208,110 +325,261 @@ fn set_raster_limits(decoder: &mut impl image::ImageDecoder) -> Result<()> {
     Ok(())
 }
 
-fn raster_decode(path: &Path) -> Result<DynamicImage> {
-    use image::ImageDecoder;
-    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
-    reader.limits(image::Limits::default());
-    let mut decoder = reader.into_decoder()?;
-    let (width, height) = decoder.dimensions();
-    check_dimensions(width, height)?;
-    let orientation = decoder.orientation()?;
-    set_raster_limits(&mut decoder)?;
-    let mut image = DynamicImage::from_decoder(decoder)?;
-    image.apply_orientation(orientation);
-    Ok(image)
-}
+const MAX_ICC_BYTES: usize = 16 * 1024 * 1024;
 
-fn photoshop(path: &Path) -> Result<DynamicImage> {
-    use std::io::Read;
-    let mut header = [0u8; 26];
-    std::fs::File::open(path)?.read_exact(&mut header)?;
-    ensure!(&header[..4] == b"8BPS", "Invalid Photoshop header");
-    let height = u32::from_be_bytes(header[14..18].try_into()?);
-    let width = u32::from_be_bytes(header[18..22].try_into()?);
-    check_dimensions(width, height)?;
-    let bytes = std::fs::read(path)?;
-    validate_photoshop_composite(&bytes)?;
-    let psd = ag_psd::read_psd(
-        &bytes,
-        &ag_psd::psd::ReadOptions {
-            skip_layer_image_data: Some(true),
-            skip_linked_files_data: Some(true),
-            skip_thumbnail: Some(true),
-            use_image_data: Some(true),
-            total_memory_limit: Some(512 * 1024 * 1024),
-            ..Default::default()
-        },
-    )
-    .context("Cannot decode saved PSD/PSB composite")?;
-    let pixels = psd
-        .image_data
-        .or(psd.canvas)
-        .context("PSD/PSB has no saved composite; save with Maximize Compatibility")?;
-    Ok(DynamicImage::ImageRgba8(
-        image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.data)
-            .context("Invalid PSD/PSB composite dimensions")?,
-    ))
-}
-
-// ag-psd's permissive metadata parser accepts unknown Photoshop records, but it
-// zero-pads truncated raw pixel reads. Check composite boundaries before decoding.
-fn validate_photoshop_composite(bytes: &[u8]) -> Result<()> {
-    use std::io::{Cursor, Read, Seek, SeekFrom};
-    fn integer(input: &mut Cursor<&[u8]>, size: usize) -> Result<u64> {
-        let mut value = [0u8; 8];
-        input.read_exact(&mut value[8 - size..])?;
-        Ok(u64::from_be_bytes(value))
-    }
-    ensure!(
-        bytes.len() >= 26 && &bytes[..4] == b"8BPS",
-        "Truncated Photoshop header"
-    );
-    let version = u16::from_be_bytes(bytes[4..6].try_into()?);
-    ensure!(matches!(version, 1 | 2), "Invalid Photoshop version");
-    let channels = u16::from_be_bytes(bytes[12..14].try_into()?) as u64;
-    let height = u32::from_be_bytes(bytes[14..18].try_into()?) as u64;
-    let width = u32::from_be_bytes(bytes[18..22].try_into()?) as u64;
-    let depth = u16::from_be_bytes(bytes[22..24].try_into()?) as u64;
-    check_dimensions(width as u32, height as u32)?;
-    ensure!(
-        (1..=16).contains(&channels) && matches!(depth, 1 | 8 | 16 | 32),
-        "Unsupported Photoshop channels/depth"
-    );
-    let mut cursor = Cursor::new(bytes);
-    cursor.set_position(26);
-    for length_size in [4, 4, if version == 2 { 8 } else { 4 }] {
-        let length = integer(&mut cursor, length_size)?;
-        ensure!(
-            length <= bytes.len() as u64 - cursor.position(),
-            "Truncated Photoshop section"
-        );
-        cursor.seek(SeekFrom::Current(length as i64))?;
-    }
-    let compression = integer(&mut cursor, 2)?;
-    let required = match compression {
-        0 => (width * depth).div_ceil(8) * height * channels,
-        1 => {
-            let mut sum = 0u64;
-            for _ in 0..height * channels {
-                sum += integer(&mut cursor, if version == 2 { 4 } else { 2 })?;
-            }
-            sum
-        }
-        // ZIP decoder itself verifies exact expanded size and stream termination.
-        2 | 3 => 1,
-        _ => anyhow::bail!("Unsupported Photoshop compression"),
+// image hides ExtraSamples and treats unreadable ICC tags as absent. Inspect only
+// the first directory's fixed-size entries, without loading other tag payloads.
+fn tiff_tags(path: &Path) -> Result<(bool, Option<Vec<u8>>)> {
+    use rawler::{
+        bits::Endian,
+        formats::tiff::reader::{EndianReader, ReadByteOrder},
+        tags::ExifTag,
     };
-    ensure!(
-        required <= bytes.len() as u64 - cursor.position(),
-        "Truncated Photoshop composite"
-    );
-    Ok(())
+    use std::io::Read;
+    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut marker = [0; 2];
+    file.read_exact(&mut marker)?;
+    let order = match &marker {
+        b"II" => Endian::Little,
+        b"MM" => Endian::Big,
+        _ => anyhow::bail!("Invalid TIFF byte order"),
+    };
+    let mut reader = EndianReader::new(&mut file, order);
+    let big = match reader.read_u16()? {
+        42 => false,
+        43 => true,
+        _ => anyhow::bail!("Invalid TIFF header"),
+    };
+    let word = |reader: &mut dyn ReadByteOrder| {
+        if big {
+            reader.read_u64()
+        } else {
+            reader.read_u32().map(u64::from)
+        }
+    };
+    if big {
+        reader.read_u32()?;
+    }
+    let offset = word(&mut reader)?;
+    reader.goto(offset.try_into()?)?;
+    let count = if big {
+        reader.read_u64()?
+    } else {
+        u64::from(reader.read_u16()?)
+    };
+    let mut associated = false;
+    let mut profile = None;
+    for _ in 0..count {
+        let tag = reader.read_u16()?;
+        let kind = reader.read_u16()?;
+        let len = word(&mut reader)?;
+        if tag == ExifTag::ExtraSamples as u16 {
+            // An RGBA TIFF stores one inline SHORT, 1 for associated or 2 for straight.
+            let mut inline = [0; 8];
+            reader.read_u8_into(&mut inline[..if big { 8 } else { 4 }])?;
+            associated = kind == 3 && len == 1 && order.read_u16(&inline, 0) == 1;
+            continue;
+        }
+        let offset = word(&mut reader)?;
+        if tag == ExifTag::IccProfile as u16 {
+            ensure!(profile.is_none(), "Duplicate TIFF ICC profile");
+            // Both BYTE and UNDEFINED carry the raw 128-byte header and profile data.
+            ensure!(matches!(kind, 1 | 7) && len >= 128, "Invalid TIFF ICC tag");
+            ensure!(len <= MAX_ICC_BYTES as u64, "ICC exceeds 16 MiB");
+            profile = Some((offset, len));
+        }
+    }
+    let Some((offset, len)) = profile else {
+        return Ok((associated, None));
+    };
+    reader.goto(offset.try_into().context("Invalid ICC offset")?)?;
+    let mut icc = vec![0; len as usize];
+    reader
+        .read_u8_into(&mut icc)
+        .context("Cannot read embedded ICC profile")?;
+    Ok((associated, Some(icc)))
+}
+
+/// HP's widely embedded sRGB IEC61966-2.1 uses rounded matrix coefficients.
+/// Recognize the complete profile, not an editable description or device tag.
+/// A needless round trip can lose a code value in dark 8-bit channels.
+pub fn standard_srgb(icc: &[u8]) -> bool {
+    if icc.len() != 3144 || &icc[48..56] != b"IEC sRGB" {
+        return false;
+    }
+    let mut crc = flate2::Crc::new();
+    crc.update(icc);
+    crc.sum() == 0xf29e_526d
+}
+
+/// Transform in place to display sRGB for integer samples, or extended linear sRGB
+/// for floating-point previews and the development working image.
+pub fn apply_icc(image: &mut DynamicImage, icc: &[u8]) -> Result<()> {
+    use moxcms::{CicpProfile, ColorProfile, Layout, TransformOptions};
+    ensure!(icc.len() <= MAX_ICC_BYTES, "ICC exceeds 16 MiB");
+    if !float_raster(image.color()) && image.color().has_color() && standard_srgb(icc) {
+        return Ok(());
+    }
+    let profile = ColorProfile::new_from_slice(icc).context("Cannot parse embedded ICC profile")?;
+    let layout = match image.color().channel_count() {
+        1 => Layout::Gray,
+        2 => Layout::GrayAlpha,
+        3 => Layout::Rgb,
+        _ => Layout::Rgba,
+    };
+    let mut destination = if float_raster(image.color()) {
+        ColorProfile::new_from_cicp(CicpProfile {
+            color_primaries: moxcms::CicpColorPrimaries::Bt709,
+            transfer_characteristics: moxcms::TransferCharacteristics::Linear,
+            matrix_coefficients: moxcms::MatrixCoefficients::Identity,
+            full_range: true,
+        })
+    } else {
+        ColorProfile::new_srgb()
+    };
+    if matches!(layout, Layout::Gray | Layout::GrayAlpha) {
+        destination.color_space = moxcms::DataColorSpace::Gray;
+        destination.gray_trc = destination.red_trc.take();
+    }
+    let options = TransformOptions {
+        allow_extended_range_rgb_xyz: true,
+        prefer_fixed_point: false,
+        ..Default::default()
+    };
+    // Retain the decoder's native depth and stage only one block per worker.
+    fn convert<T: Copy + Default + Send>(
+        pixels: &mut [T],
+        input: Layout,
+        layout: Layout,
+        transform: &(dyn moxcms::TransformExecutor<T> + Sync),
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        let block = (layout.channels() * 16_384).min(pixels.len()).max(1);
+        pixels.par_chunks_mut(block).try_for_each_init(
+            || vec![T::default(); block],
+            |buffer, chunk| -> Result<()> {
+                let output = &mut buffer[..chunk.len()];
+                // Floating-point grayscale images have already expanded to RGB(A).
+                let source = if input == layout {
+                    &chunk[..]
+                } else {
+                    let channels = layout.channels();
+                    let n = chunk.len() / channels;
+                    for i in 0..n {
+                        chunk[i * input.channels()] = chunk[i * channels];
+                        if input == Layout::GrayAlpha {
+                            chunk[i * 2 + 1] = chunk[i * channels + 3];
+                        }
+                    }
+                    &chunk[..n * input.channels()]
+                };
+                transform
+                    .transform(source, output)
+                    .context("ICC transform failed")?;
+                chunk.copy_from_slice(output);
+                Ok(())
+            },
+        )
+    }
+    let eight = |pixels: &mut [u8]| {
+        let t = profile.create_transform_8bit(layout, &destination, layout, options)?;
+        convert(pixels, layout, layout, t.as_ref())
+    };
+    let sixteen = |pixels: &mut [u16]| {
+        let t = profile.create_transform_16bit(layout, &destination, layout, options)?;
+        convert(pixels, layout, layout, t.as_ref())
+    };
+    let float = |pixels: &mut [f32]| {
+        let input = if profile.color_space == moxcms::DataColorSpace::Gray {
+            if layout == Layout::Rgba { Layout::GrayAlpha } else { Layout::Gray }
+        } else {
+            layout
+        };
+        let t = profile.create_transform_f32(input, &destination, layout, options)?;
+        convert(pixels, input, layout, t.as_ref())
+    };
+    match image {
+        DynamicImage::ImageRgb8(p) => eight(p),
+        DynamicImage::ImageRgba8(p) => eight(p),
+        DynamicImage::ImageLuma8(p) => eight(p),
+        DynamicImage::ImageLumaA8(p) => eight(p),
+        DynamicImage::ImageRgb16(p) => sixteen(p),
+        DynamicImage::ImageRgba16(p) => sixteen(p),
+        DynamicImage::ImageLuma16(p) => sixteen(p),
+        DynamicImage::ImageLumaA16(p) => sixteen(p),
+        DynamicImage::ImageRgb32F(p) => float(p),
+        DynamicImage::ImageRgba32F(p) => float(p),
+        _ => anyhow::bail!("Unsupported ICC pixel format"),
+    }
+    .context("Unsupported ICC input profile")
 }
 
 /// Camera-rendered reference only; never substitute a sensor decode for a missing JPEG.
 pub fn embedded_raw_preview(path: &Path) -> Result<DynamicImage> {
-    Ok(raw(path, 1600, false)?.0.thumbnail(256, 256))
+    let (image, _, orientation) = decode_raw(path, 1600, false)?;
+    Ok(camera_reference(image, orientation))
+}
+
+fn camera_reference(mut image: DynamicImage, orientation: Orientation) -> DynamicImage {
+    use image::GenericImageView;
+
+    // Match image::thumbnail's box boundaries. Flipping after rounding would shift the samples.
+    fn spans(size: u32, scale: f64, flip: bool) -> Vec<std::ops::Range<usize>> {
+        let count = (f64::from(size) * scale).round().max(1.) as usize;
+        let ratio = size as f32 / count as f32;
+        let size = size as usize;
+        (0..count)
+            .map(|i| {
+                let start = i as f32 * ratio;
+                let first = (start.ceil() as usize).min(size - 1);
+                let end = ((start + ratio).ceil() as usize).min(size);
+                if flip {
+                    size - end..size - first
+                } else {
+                    first..end
+                }
+            })
+            .collect()
+    }
+
+    // JPEG's 16-bit dimension limit keeps each RGB8 box sum within u32.
+    let (w, h) = image.dimensions();
+    let edge = w.max(h);
+    let Some(rgb) = image
+        .as_rgb8()
+        .filter(|_| w.min(h) > 0 && (256..=u16::MAX.into()).contains(&edge))
+    else {
+        image.apply_orientation(orientation);
+        return image.thumbnail(256, 256);
+    };
+    let (swap, flip_x, flip_y) =
+        rawler::decoders::Orientation::from_u16(orientation.to_exif().into()).to_flips();
+    let scale = 256. / f64::from(edge);
+    let cols = spans(w, scale, flip_x);
+    let rows = spans(h, scale, flip_y);
+    let mut small = rgb.buffer_with_dimensions(cols.len() as u32, rows.len() as u32);
+    let pixels = rgb.as_raw().as_chunks::<3>().0;
+    for (row, ys) in small.rows_mut().zip(rows) {
+        for (pixel, xs) in row.zip(&cols) {
+            let n = (xs.len() * ys.len()) as u32;
+            let mut sum = [n / 2; 3];
+            for y in ys.clone() {
+                let offset = y * w as usize;
+                for p in &pixels[offset + xs.start..offset + xs.end] {
+                    for c in 0..3 {
+                        sum[c] += u32::from(p[c]);
+                    }
+                }
+            }
+            pixel.0 = sum.map(|s| (s / n) as u8);
+        }
+    }
+    let mut result = DynamicImage::ImageRgb8(small);
+    if swap {
+        // The spans already handled both flips. Only the small image needs transposing.
+        result.apply_orientation(Orientation::Rotate90FlipH);
+    }
+    result
 }
 
 /// A temporary grid image. A missing camera image must never trigger a second sensor decode.
@@ -323,6 +591,16 @@ pub fn camera_thumbnail(path: &Path) -> Result<image::RgbaImage> {
 }
 
 fn raw(path: &Path, bound: u32, allow_develop: bool) -> Result<(DynamicImage, &'static str)> {
+    let (mut image, kind, orientation) = decode_raw(path, bound, allow_develop)?;
+    image.apply_orientation(orientation);
+    Ok((image, kind))
+}
+
+fn decode_raw(
+    path: &Path,
+    bound: u32,
+    allow_develop: bool,
+) -> Result<(DynamicImage, &'static str, Orientation)> {
     use rawler::{decoders::RawDecodeParams, imgop::develop::RawDevelop, rawsource::RawSource};
     let source = if bound <= 1600 { RawSource::new_preview(path)? } else { RawSource::new(path)? };
     let decoder = rawler::get_decoder(&source).context("RAW camera/encoding is not supported")?;
@@ -359,15 +637,13 @@ fn raw(path: &Path, bound: u32, allow_develop: bool) -> Result<(DynamicImage, &'
         image = None;
     }
     let kind;
-    let mut image = if let Some(image) = image {
+    let image = if let Some(image) = image {
         kind = "raw-embedded";
         image
     } else {
         ensure!(allow_develop, "RAW has no embedded camera preview");
         kind = "raw-developed";
-        // Keep each worker bounded instead of giving every thumbnail all CPU cores.
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-        pool.install(move || -> Result<DynamicImage> {
+        decoder_pool()?.install(move || -> Result<DynamicImage> {
             let dimensions = decoder.raw_image(&source, &params, true)?;
             ensure!(
                 dimensions.width.saturating_mul(dimensions.height) <= 150_000_000,
@@ -384,57 +660,68 @@ fn raw(path: &Path, bound: u32, allow_develop: bool) -> Result<(DynamicImage, &'
                 .context("RAW development failed")
         })?
     };
-    image.apply_orientation(orientation);
-    Ok((image, kind))
+    Ok((image, kind, orientation))
 }
 
-fn heif(path: &Path, bound: u32, max_edge: Option<u32>) -> Result<DynamicImage> {
-    use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
-    let lib = LibHeif::new();
+fn heif_context(path: &Path) -> Result<libheif_rs::HeifContext<'static>> {
     // File-backed reader supports Unicode paths on Windows without narrow C filename APIs.
-    let reader =
-        libheif_rs::StreamReader::new(std::fs::File::open(path)?, std::fs::metadata(path)?.len());
-    let mut ctx = HeifContext::read_from_reader(Box::new(reader))?;
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let reader = libheif_rs::StreamReader::new(file, len);
+    let mut ctx = libheif_rs::HeifContext::read_from_reader(Box::new(reader))?;
     ctx.set_max_decoding_threads(2);
+    Ok(ctx)
+}
+
+fn heif(path: &Path, bound: u32, cached_max_edge: Option<u32>) -> Result<DynamicImage> {
+    use libheif_rs::{ColorPrimaries, ImageHandle, LibHeif, TransferCharacteristics};
+    let lib = LibHeif::new();
+    let ctx = heif_context(path)?;
     let primary = ctx.primary_image_handle()?;
-    ensure!(
-        (primary.width() as u64) * (primary.height() as u64) <= 150_000_000,
-        "HEIF exceeds 150 megapixels"
-    );
-    if let Some(limit) = max_edge {
+    check_dimensions(primary.width(), primary.height())?;
+    if let Some(limit) = cached_max_edge {
         ensure!(
             primary.width().max(primary.height()) <= limit,
             "Oversized cached thumbnail"
         );
     }
-    let color = ColorSpace::Rgb(RgbChroma::Rgba);
-    let thumbnail = if bound <= 384 {
+    let decode = |handle: &ImageHandle| -> Result<DynamicImage> {
+        // Quantizing faint colors before dividing by alpha amplifies rounding errors.
+        let high_depth = handle.has_alpha_channel() && handle.luma_bits_per_pixel() > 8;
+        let mut image = develop_input::heif_pixels(&lib, handle, high_depth)
+            .context("HEIF/AVIF decoding failed")?;
+        // preview::encode already stores cached thumbnails in sRGB.
+        if cached_max_edge.is_some() {
+            return Ok(image);
+        }
+        if let Some(icc) = handle.color_profile_raw() {
+            apply_icc(&mut image, &icc.data)?;
+        } else if let Some(profile) = handle.color_profile_nclx() {
+            let primaries = profile.color_primaries();
+            let transfer = profile.transfer_characteristics();
+            let srgb = primaries == ColorPrimaries::ITU_R_BT_709_5
+                && transfer == TransferCharacteristics::IEC_61966_2_1;
+            // Keep libheif's preview for HDR and other unsupported transfer functions.
+            if !srgb && let Ok(Some(icc)) = develop_input::nclx_profile(primaries, transfer) {
+                apply_icc(&mut image, &icc)?;
+            }
+        }
+        Ok(image)
+    };
+    if bound <= 384 {
         let mut ids = vec![0; primary.number_of_thumbnails()];
         primary.thumbnail_ids(&mut ids);
-        ids.into_iter().find_map(|id| primary.thumbnail(id).ok())
-    } else {
-        None
-    };
-    let decoded = thumbnail
-        .filter(|image| check_dimensions(image.width(), image.height()).is_ok()
-            && max_edge.is_none_or(|limit| image.width().max(image.height()) <= limit))
-        .and_then(|image| lib.decode(&image, color, None).ok());
-    // A missing or unreadable embedded thumbnail need not affect the primary image.
-    let decoded = match decoded {
-        Some(image) => image,
-        None => lib.decode(&primary, color, None).context("HEIF/AVIF decoding failed")?,
-    };
-    let planes = decoded.planes();
-    let plane = planes.interleaved.context("HEIF RGBA plane missing")?;
-    let row = decoded.width() as usize * 4;
-    let mut pixels = Vec::with_capacity(row * decoded.height() as usize);
-    for y in 0..decoded.height() as usize {
-        pixels.extend_from_slice(&plane.data[y * plane.stride..y * plane.stride + row]);
+        // A missing or unreadable embedded thumbnail need not affect the primary image.
+        if let Some(thumb) = ids.into_iter().find_map(|id| primary.thumbnail(id).ok())
+            && check_dimensions(thumb.width(), thumb.height()).is_ok()
+            && cached_max_edge.is_none_or(|limit| thumb.width().max(thumb.height()) <= limit)
+            && (!primary.has_alpha_channel() || thumb.has_alpha_channel())
+            && let Ok(image) = decode(&thumb)
+        {
+            return Ok(image);
+        }
     }
-    Ok(DynamicImage::ImageRgba8(
-        image::RgbaImage::from_raw(decoded.width(), decoded.height(), pixels)
-            .context("Invalid HEIF dimensions")?,
-    ))
+    decode(&primary)
 }
 
 #[cfg(test)]
@@ -464,6 +751,45 @@ mod tests {
     }
 
     #[test]
+    fn cr3_and_nef_camera_modes_keep_their_sensor_calibration() {
+        use rawler::imgop::xyz::Illuminant;
+        let cameras = rawler::global_loader().get_cameras();
+        for (make, model, modes, pattern) in [
+            ("Canon", "Canon EOS R1", &["raw", "craw"][..], "RGGB"),
+            ("Canon", "Canon EOS Ra", &["raw", "craw"], "RGGB"),
+            ("NIKON CORPORATION", "NIKON D1H", &["12bit"], "BGGR"),
+            ("NIKON CORPORATION", "NIKON D810A", &["12bit", "14bit"], "RGGB"),
+        ] {
+            for &mode in modes {
+                let key = (make.into(), model.into(), mode.into());
+                let camera = cameras.get(&key).unwrap_or_else(|| panic!("Missing {key:?}"));
+                assert_eq!(camera.cfa.name, pattern, "{key:?}");
+                let matrix = &camera.color_matrix[&Illuminant::D65];
+                assert_eq!(matrix.len(), 9, "{key:?}");
+                assert!(matrix.iter().all(|x| x.is_finite()), "{key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn camera_reference_matches_orient_then_thumbnail() {
+        let mut rgb = image::RgbImage::from_fn(731, 503, |x, y| {
+            image::Rgb([x as u8, (x ^ y) as u8, (x * 19 + y * 31) as u8])
+        });
+        rgb.set_color_space(image::metadata::Cicp::DISPLAY_P3)
+            .unwrap();
+        let image = DynamicImage::ImageRgb8(rgb);
+        for exif in 1..=8 {
+            let orientation = Orientation::from_exif(exif).unwrap();
+            let mut expected = image.clone();
+            expected.apply_orientation(orientation);
+            let actual = camera_reference(image.clone(), orientation);
+            assert_eq!(actual.color_space(), expected.color_space());
+            assert!(actual == expected.thumbnail(256, 256), "EXIF {exif}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires AE_RAW_ASSETS containing the public camera fixtures"]
     fn camera_references_use_embedded_images_across_manufacturers() {
         let directory = std::path::PathBuf::from(std::env::var_os("AE_RAW_ASSETS").unwrap());
@@ -487,7 +813,10 @@ mod tests {
                 dimensions,
                 "{name}"
             );
-            assert!(embedded_raw_preview(&path).unwrap().width() <= 256);
+            assert!(
+                embedded_raw_preview(&path).unwrap() == reference.thumbnail(256, 256),
+                "{name}"
+            );
         }
     }
 
@@ -511,7 +840,7 @@ mod tests {
         let dir = std::env::var("AE_RAW_ASSETS").unwrap();
         let out = tempfile::tempdir().unwrap();
         let mut formats = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(dir).unwrap() {
+        for (index, entry) in std::fs::read_dir(dir).unwrap().enumerate() {
             let path = entry.unwrap().path();
             if !path.is_file() {
                 continue;
@@ -530,7 +859,8 @@ mod tests {
             let before = std::fs::read(&path).unwrap();
             for size in [384, 4096] {
                 let start = std::time::Instant::now();
-                let result = render(&path, &out.path().join(format!("{ext}-{size}.png")), size)
+                let output = out.path().join(format!("{index}-{size}.png"));
+                let result = render(&path, &output, size)
                     .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
                 assert!(
                     result.render_width <= size as usize && result.render_height <= size as usize
@@ -539,6 +869,21 @@ mod tests {
                 assert!(
                     result.render_width <= result.width && result.render_height <= result.height
                 );
+                // The public F828 capture omits white balance. Unity gains give
+                // the high-resolution RGBE render a strong green cast.
+                if size == 4096 && path.ends_with("Sony - DSC-F828 - 4_3.SRF") {
+                    let camera = embedded_raw_preview(&path).unwrap().into_rgb8();
+                    let frame = image::open(&output)
+                        .unwrap()
+                        .thumbnail_exact(camera.width(), camera.height())
+                        .into_rgb8();
+                    let error: u64 = frame
+                        .iter()
+                        .zip(camera.iter())
+                        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                        .sum();
+                    assert!(error < 18 * camera.len() as u64, "RGBE white balance");
+                }
                 println!(
                     "{} size={} elapsed_ms={:.1} {:?}",
                     path.file_name().unwrap().to_string_lossy(),

@@ -1,13 +1,11 @@
-//! Non-destructive photo development with optional native processing and Metal acceleration.
+//! Non-destructive development from sensor samples to color-managed output.
 mod camera_profile;
-#[cfg(any(
-    test,
-    all(desktop_rtengine, feature = "rtengine")
-))]
 mod camera_saturation;
 mod color;
 mod curve;
 pub mod film;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+mod gaussian;
 pub mod masks;
 pub mod repair;
 mod raster_tone;
@@ -15,15 +13,14 @@ mod raw_color;
 #[cfg(any(test, target_arch = "aarch64"))]
 mod raw_resize;
 pub use raw_color::raster_gray_point;
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-mod rtengine;
+mod engine;
 mod settings;
 pub mod timing;
 #[cfg(all(target_os = "windows", feature = "direct3d"))]
 mod thumbnail;
 #[cfg(all(target_os = "windows", feature = "direct3d"))]
 pub use thumbnail::library_thumbnail;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use image::{
     DynamicImage, ImageDecoder, ImageEncoder, Rgba, Rgba32FImage, RgbaImage, imageops,
 };
@@ -38,15 +35,8 @@ use mask_space::CanvasMap;
 
 use std::{borrow::Cow, io::Write, path::Path, time::Instant};
 
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub const RENDER_VERSION: &str = "develop-rtengine-5.13-19241791-v14";
-#[cfg(not(all(desktop_rtengine, feature = "rtengine")))]
-pub const RENDER_VERSION: &str = "develop-v11";
-
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub const RAW_RENDER_VERSION: &str = concat!("develop-rtengine-5.13-19241791-v19-", env!("OPENROOM_LENS_DB_VERSION"));
-#[cfg(not(all(desktop_rtengine, feature = "rtengine")))]
-pub const RAW_RENDER_VERSION: &str = RENDER_VERSION;
+pub const RENDER_VERSION: &str = "develop-fast-v2";
+pub const RAW_RENDER_VERSION: &str = concat!("develop-fast-raw-v2-", env!("OPENROOM_LENS_DB_VERSION"));
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BaseInfo {
@@ -77,16 +67,21 @@ pub struct WorkingImage {
     pub info: BaseInfo,
 }
 
-/// Owns one immutable source and reuses its native stage while Rust-only sliders change.
+fn split_working(working: Cow<'_, WorkingImage>) -> (Cow<'_, Rgba32FImage>, BaseInfo) {
+    match working {
+        Cow::Borrowed(image) => (Cow::Borrowed(&image.pixels), image.info.clone()),
+        Cow::Owned(image) => (Cow::Owned(image.pixels), image.info),
+    }
+}
+
+/// Owns one immutable source and reuses its spatial corrections during tone edits.
 pub struct PreviewRenderer {
     working: WorkingImage,
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
     native_preview: Option<NativePreview>,
 }
 
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
 struct NativePreview {
-    adjustments: openroom_rtengine::Adjustments,
+    adjustments: Settings,
     source_size: u64,
     source_modified: std::time::SystemTime,
     working: Option<WorkingImage>,
@@ -96,7 +91,6 @@ impl PreviewRenderer {
     pub fn new(working: WorkingImage) -> Self {
         Self {
             working,
-            #[cfg(all(desktop_rtengine, feature = "rtengine"))]
             native_preview: None,
         }
     }
@@ -110,25 +104,25 @@ impl PreviewRenderer {
         settings: &Settings,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<RenderedImage> {
-        #[cfg(all(desktop_rtengine, feature = "rtengine"))]
         if self
             .working
             .pixels
             .width()
             .max(self.working.pixels.height())
             <= 1600
-            && rtengine::required(&self.working, settings)
+            && engine::required(&self.working, settings)
         {
             let start = Instant::now();
             settings.validate()?;
             ensure!(!cancelled(), "現像対象が変更されました。");
-            let adjustments = rtengine::projection_key(rtengine::preview_adjustments(&self.working, settings));
+            let adjustments = engine::projection_key(settings, self.working.info.raw.is_some());
             let metadata = std::fs::metadata(self.working.info.native_source.as_ref().unwrap())?;
             let source_modified = metadata.modified()?;
             if self.native_preview.as_ref().is_none_or(|previous| {
                 previous.adjustments != adjustments
                     || previous.source_size != metadata.len()
                     || previous.source_modified != source_modified
+                    || !raw_profile_is_current(&self.working.info)
             }) {
                 self.native_preview = Some(NativePreview {
                     adjustments,
@@ -141,12 +135,12 @@ impl PreviewRenderer {
             }
             let cached = self.native_preview.as_mut().unwrap();
             if cached.working.is_none() {
-                let prepared = rtengine::render(&self.working, settings)?;
+                let prepared = engine::render(Cow::Borrowed(&self.working), settings)?;
                 ensure!(!cancelled(), "現像対象が変更されました。");
                 // Retain one 1600px RGBA32F frame (41 MB); larger images stay uncached.
                 cached.working = Some(prepared);
             }
-            let remaining = rtengine::remaining(settings, self.working.info.raw.is_some());
+            let remaining = engine::remaining(settings, self.working.info.raw.is_some());
             let mut frame = render(cached.working.as_ref().unwrap(), &remaining, cancelled)?;
             frame.info.elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
             return Ok(frame);
@@ -171,15 +165,7 @@ pub struct RenderedImage {
     pub info: RenderInfo,
 }
 
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub fn is_native_raw(source: &Path) -> bool {
-    rtengine::is_raw(source)
-}
-
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub use rtengine::{RawPreviewStage, release_raw_source, render_raster_region, render_raw_display};
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
-pub use openroom_rtengine::set_preview_limits;
+pub use engine::{RawPreviewStage, denoise_areas, release_raw_source, render_raster_region, render_raw_display};
 
 /// Decode only once per source/preview size. RAW always uses sensor data.
 pub fn prepare(source: &Path, bound: u32) -> Result<WorkingImage> {
@@ -216,63 +202,36 @@ fn integer_srgb(image: &DynamicImage) -> Option<Rgba32FImage> {
 pub fn prepare_with_camera_saturation(
     source: &Path,
     bound: u32,
-    _camera_saturation: Option<f32>,
+    camera_saturation: Option<f32>,
 ) -> Result<WorkingImage> {
     ensure!(bound == 0 || bound <= 4096, "Invalid working image bound");
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-    if rtengine::is_raw(source) {
-        return rtengine::prepare_raw(source, bound, _camera_saturation);
+    if openroom_media::is_raw(source) {
+        return engine::prepare_raw(source, bound, camera_saturation);
     }
-    let mut photo = openroom_media::develop_input::decode(source)?;
-    let is_raw = openroom_media::is_raw(source);
+    let photo = openroom_media::develop_input::decode(source)?;
     let (source_width, source_height) = (photo.image.width(), photo.image.height());
-    let opaque = matches!(photo.image, DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgb16(_));
-    let linear = if !photo.linear && photo.icc.is_none() { integer_srgb(&photo.image) } else { None };
+    let opaque = !photo.image.color().has_alpha();
+    let standard = !photo.linear && photo.icc.as_deref().is_none_or(openroom_media::standard_srgb);
+    let linear = if standard { integer_srgb(&photo.image) } else { None };
     let already_linear = linear.is_some();
     let mut pixels = linear.unwrap_or_else(|| photo.image.into_rgba32f());
-    let needs_linearization = photo.icc.is_some() || !photo.linear;
-    let color_note;
-    if let Some(icc) = photo.icc {
-        let source_profile = moxcms::ColorProfile::new_from_slice(&icc)
-            .context("Cannot parse embedded ICC profile")?;
-        let transform = source_profile
-            .create_transform_f32(
-                moxcms::Layout::Rgba,
-                &moxcms::ColorProfile::new_srgb(),
-                moxcms::Layout::Rgba,
-                moxcms::TransformOptions {
-                    allow_extended_range_rgb_xyz: true,
-                    prefer_fixed_point: false,
-                    ..Default::default()
-                },
-            )
-            .context("Unsupported ICC input profile")?;
-        // A second 102 MP RGBA32F frame would cost another 1.5 GiB.
-        const BLOCK: usize = 4 * 16384;
-        pixels.as_mut().par_chunks_mut(BLOCK).try_for_each_init(
-            || vec![0.; BLOCK],
-            |buffer, chunk| -> Result<()> {
-                let output = &mut buffer[..chunk.len()];
-                transform.transform(chunk, output).context("ICC transform failed")?;
-                chunk.copy_from_slice(output);
-                Ok(())
-            },
-        )?;
-        color_note = "ICCプロファイルから拡張線形sRGBへ変換".into();
-    } else if let Some(raw) = &mut photo.raw {
-        color_note = raw_color::describe(raw);
-    } else if photo.linear && is_raw {
-        color_note = "RAWカメラ行列・撮影時WBから線形sRGBへ変換".into();
+    let color_note = if let Some(icc) = photo.icc {
+        if !standard {
+            let mut image = DynamicImage::ImageRgba32F(pixels);
+            openroom_media::apply_icc(&mut image, &icc)?;
+            pixels = image.into_rgba32f();
+        }
+        "ICCプロファイルから拡張線形sRGBへ変換".into()
     } else if photo.linear {
-        color_note = "ICCなし・線形sRGBとして処理".into();
+        "ICCなし・線形sRGBとして処理".into()
     } else {
-        color_note = "ICCなし・sRGBとして処理".into();
-    }
+        "ICCなし・sRGBとして処理".into()
+    };
     if !already_linear {
         pixels.as_mut().par_chunks_mut(4).for_each(|pixel| {
             for value in &mut pixel[..3] {
                 let finite = if value.is_finite() { *value } else { 0. };
-                *value = if !needs_linearization {
+                *value = if !standard {
                     finite
                 } else {
                     color::linear(finite)
@@ -285,14 +244,7 @@ pub fn prepare_with_camera_saturation(
             };
         });
     }
-    let has_raw_color = photo.raw.is_some();
-    let raster_wb_temperature = None;
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-    let raster_wb_temperature = if !is_raw {
-        openroom_rtengine::raster_temperature(source).unwrap_or(None)
-    } else {
-        raster_wb_temperature
-    };
+    let raster_wb_temperature = openroom_media::metadata::raster_temperature(source).unwrap_or(None);
     let mut image = WorkingImage {
         pixels,
         info: BaseInfo {
@@ -300,25 +252,14 @@ pub fn prepare_with_camera_saturation(
             lens_profiles: Vec::new(),
             auto_ca_supported: None,
             camera_saturation: None,
-            native_source: if cfg!(all(
-                desktop_rtengine,
-                feature = "rtengine"
-            )) {
-                Some(source.canonicalize()?)
-            } else {
-                None
-            },
+            native_source: Some(source.canonicalize()?),
             raw: photo.raw,
             raster_wb_temperature,
             source_width,
             source_height,
             width: source_width,
             height: source_height,
-            source_kind: if has_raw_color {
-                "raw-camera-linear".into()
-            } else if photo.linear && is_raw {
-                "raw-sensor-linear".into()
-            } else if !photo.linear {
+            source_kind: if !photo.linear {
                 "raster-display-linear".into()
             } else {
                 "raster-linear".into()
@@ -334,16 +275,38 @@ pub fn prepare_with_camera_saturation(
     Ok(image)
 }
 
+/// A rendered library image only needs the camera and its profile revision.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CameraProfileKey {
+    camera: String,
+    signature: String,
+}
+
+impl CameraProfileKey {
+    pub fn is_current(&self) -> bool {
+        self.signature == camera_profile::signature(&self.camera)
+    }
+}
+
+impl BaseInfo {
+    pub fn camera_profile(&self) -> Option<CameraProfileKey> {
+        self.raw.as_ref().map(|raw| CameraProfileKey {
+            camera: raw.camera.clone(),
+            signature: raw.profile_signature.clone(),
+        })
+    }
+}
+
 pub fn raw_profile_is_current(info: &BaseInfo) -> bool {
-    if info.source_kind == "raw-rtengine-linear" {
-        return info.auto_ca_supported.is_some();
+    if info.source_kind == "raw-fast-linear" && (info.auto_ca_supported.is_none() || info.raw.is_none()) {
+        return false;
     }
     info.raw
         .as_ref()
         .is_none_or(|raw| raw.profile_signature == camera_profile::signature(&raw.camera))
 }
 pub fn refresh_raw_profile(info: &mut BaseInfo) {
-    if info.source_kind == "raw-rtengine-linear" {
+    if info.source_kind == "raw-fast-linear" {
         return;
     }
     if let Some(raw) = &mut info.raw {
@@ -435,7 +398,7 @@ pub fn read_base(path: &Path, info: BaseInfo) -> Result<WorkingImage> {
         "Invalid raster white balance metadata"
     );
     ensure!(
-        info.source_kind != "raw-rtengine-linear" || info.native_source.is_some(),
+        info.source_kind != "raw-fast-linear" || info.native_source.is_some(),
         "Native working cache is missing its source identity"
     );
     if let Some(raw) = &info.raw {
@@ -536,6 +499,11 @@ fn blur(
     if u64::from(width) * u64::from(height) < 256 * 256 {
         return Ok(image.blur(sigma).into_rgba32f());
     }
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    if let Some(result) = gaussian::blur(pixels, sigma, cancelled) {
+        return result;
+    }
+    ensure!(!cancelled(), "現像対象が変更されました。");
     const STRIPE_ROWS: usize = 256;
     let row_len = width as usize * 4;
     // Overlap covers image 0.25's finite Gaussian support (less than 4*sigma+2).
@@ -582,17 +550,8 @@ fn detail(
     detail_with_cache(pixels, settings, scale, cancelled, None)
 }
 
-fn detail_with_cache(
-    pixels: Rgba32FImage,
-    settings: &Settings,
-    scale: f32,
-    cancelled: &(dyn Fn() -> bool + Sync),
-    mut first_blur: Option<&mut Option<(f32, Rgba32FImage)>>,
-) -> Result<Rgba32FImage> {
-    let mut image = DynamicImage::ImageRgba32F(pixels);
-    // The typed DynamicImage path avoids two full float copies per Gaussian filter.
-    // Library Gaussian filters are shared by texture, edge-aware detail and noise reduction.
-    for (amount, sigma, masking, preservation) in [
+fn detail_filters(settings: &Settings, scale: f32) -> [(f32, f32, f32, f32); 3] {
+    [
         (
             settings.texture / 100. * 0.7,
             // Texture targets medium detail; subpixel kernels disappear in fit previews.
@@ -612,7 +571,32 @@ fn detail_with_cache(
             settings.sharpen_masking / 100.,
             0.4 + settings.sharpen_detail / 100. * 0.6,
         ),
-    ] {
+    ]
+}
+
+fn noise_sigma(settings: &Settings, scale: f32) -> Option<f32> {
+    (settings.noise_luma > 0. || settings.noise_color > 0.).then(|| (1.2 * scale).max(0.5))
+}
+
+// Each filter reads the previous one's result, so their required margins add up.
+fn detail_halo(settings: &Settings, scale: f32) -> u32 {
+    detail_filters(settings, scale).into_iter()
+        .filter_map(|(amount, sigma, _, _)| (amount != 0.).then_some(sigma))
+        .chain(noise_sigma(settings, scale))
+        .map(blur_halo)
+        .sum()
+}
+
+fn detail_with_cache(
+    pixels: Rgba32FImage,
+    settings: &Settings,
+    scale: f32,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    mut first_blur: Option<&mut Option<(f32, Rgba32FImage)>>,
+) -> Result<Rgba32FImage> {
+    // The typed DynamicImage path avoids two full float copies per Gaussian filter.
+    let mut image = DynamicImage::ImageRgba32F(pixels);
+    for (amount, sigma, masking, preservation) in detail_filters(settings, scale) {
         if amount == 0. {
             continue;
         }
@@ -652,9 +636,9 @@ fn detail_with_cache(
                 }
             });
     }
-    if settings.noise_luma > 0. || settings.noise_color > 0. {
+    if let Some(sigma) = noise_sigma(settings, scale) {
         ensure!(!cancelled(), "現像対象が変更されました。");
-        let blurred = blur(&image, (1.2 * scale).max(0.5), cancelled)?;
+        let blurred = blur(&image, sigma, cancelled)?;
         ensure!(!cancelled(), "現像対象が変更されました。");
         image
             .as_mut_rgba32f()
@@ -678,65 +662,14 @@ fn detail_with_cache(
     Ok(image.into_rgba32f())
 }
 
-fn needs_detail(settings: &Settings) -> bool {
-    [
-        settings.texture,
-        settings.clarity,
-        settings.sharpen,
-        settings.noise_luma,
-        settings.noise_color,
-    ]
-    .iter()
-    .any(|value| *value != 0.)
-}
-
-fn spatial<'a>(
-    pixels: Cow<'a, Rgba32FImage>,
-    info: &BaseInfo,
-    settings: &Settings,
-    viewport: bool,
-    cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<Cow<'a, Rgba32FImage>> {
-    settings.validate()?;
-    ensure!(!cancelled(), "現像対象が変更されました。");
-    ensure!(
-        pixels.width() > 0
-            && pixels.height() > 0
-            && info.source_width > 0
-            && info.source_height > 0,
-        "Empty working image"
-    );
-    // RAW tiles have already been oriented, cropped and filtered with their neighbors.
-    if viewport {
-        ensure!(settings.can_render_region() && !needs_detail(settings), "Invalid viewport settings");
-        return Ok(pixels);
-    }
-    let scale = pixels.width().max(pixels.height()) as f32
-        / info.source_width.max(info.source_height) as f32;
-    let mut pixels = pixels;
-    for spot in settings.repairs.iter().filter(|spot| spot.opacity > 0.) {
-        spot.apply(pixels.to_mut(), cancelled)?;
-    }
-    let pixels = geometry(pixels, settings);
-    if !needs_detail(settings) {
-        return Ok(pixels);
-    }
-    Ok(Cow::Owned(detail(
-        pixels.into_owned(),
-        settings,
-        scale,
-        cancelled,
-    )?))
-}
-
 fn process(
     use_gpu: bool,
     working: Cow<'_, WorkingImage>,
     settings: &Settings,
-    cancelled: &(dyn Fn() -> bool + Sync),
+    tile: Option<PreviewTile>,
 ) -> Result<Rgba32FImage> {
-    process_with(use_gpu, working, settings, None, None, cancelled, |pixels, transform, settings, info| {
-        finish_color(pixels.into_owned(), transform, settings, info, use_gpu, cancelled).map(|(image, _)| image)
+    process_with(use_gpu, working, settings, tile, None, &|| false, |pixels, transform, settings, info| {
+        finish_color(pixels.into_owned(), transform, settings, info, use_gpu, &|| false).map(|(image, _)| image)
     })
 }
 
@@ -750,14 +683,17 @@ struct PreviewTile {
 }
 
 fn local_pixels<'a>(
-    use_gpu: bool,
-    pixels: Cow<'a, Rgba32FImage>,
+    _use_gpu: bool,
+    mut pixels: Cow<'a, Rgba32FImage>,
     info: &BaseInfo,
     settings: &Settings,
     tile: Option<PreviewTile>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Cow<'a, Rgba32FImage>> {
+    settings.validate()?;
+    ensure!(!cancelled(), "現像対象が変更されました。");
     let (width, height) = pixels.dimensions();
+    ensure!(width > 0 && height > 0 && info.source_width > 0 && info.source_height > 0, "Empty working image");
     let viewport = tile.map(|t| t.view);
     let scale = tile.map_or_else(|| width.max(height) as f32 / info.source_width.max(info.source_height) as f32, |t| t.scale);
     let canvas = if viewport.is_some() {
@@ -766,13 +702,28 @@ fn local_pixels<'a>(
         settings.canvas_size(width, height)
     };
     let aspect = canvas.0 as f32 / canvas.1 as f32;
-    let mut pixels = spatial(pixels, info, settings, viewport.is_some(), cancelled)?;
+    let has_detail = detail_halo(settings, scale) != 0;
+    if let Some(view) = viewport {
+        // Projected pixels already contain repairs and geometry. Only a whole
+        // crop can still need detail filters without a surrounding halo.
+        ensure!(settings.can_render_region() && (view == [0, 0, width, height] || !has_detail),
+            "Invalid viewport settings");
+    } else {
+        for spot in settings.repairs.iter().filter(|spot| spot.opacity > 0.) {
+            spot.apply(pixels.to_mut(), cancelled)?;
+        }
+        pixels = geometry(pixels, settings);
+    }
+    if has_detail {
+        pixels = Cow::Owned(detail(pixels.into_owned(), settings, scale, cancelled)?);
+    }
     for mask in settings.masks.iter().filter(|mask| mask.affects_pixels()) {
         ensure!(!cancelled(), "現像対象が変更されました。");
         let oriented = mask.oriented(settings.into(), aspect);
         let mask = oriented.as_ref();
         let pixels = pixels.to_mut();
         let local = mask.settings()?;
+        let halo = detail_halo(&local, scale);
         let mut local_transform = masks::transform(&local);
         local_transform.preview_view = viewport;
         #[cfg(any(
@@ -780,35 +731,46 @@ fn local_pixels<'a>(
             all(target_os = "windows", feature = "direct3d"),
             all(target_os = "linux", feature = "vulkan")
         ))]
-        if use_gpu && !needs_detail(&local) && !mask.needs_projection(settings.into())
+        if _use_gpu && halo == 0 && !mask.needs_projection(settings.into())
             && local_transform.apply_gpu_mask(pixels, &local, mask, settings.crop, aspect)
         {
             continue;
         }
-        let detailed = if needs_detail(&local) {
-            Some(detail(pixels.clone(), &local, scale, cancelled)?)
-        } else {
-            None
-        };
-        let weights = mask.canvas_weights(pixels, settings.crop, settings.into(), canvas, viewport);
+        let mut previous = Vec::new();
         let (width, height) = pixels.dimensions();
         let [left, top, crop_width, crop_height] = viewport.unwrap_or([0, 0, width, height]);
-        pixels
-            .as_mut()
-            .par_chunks_mut(width as usize * 4)
-            .enumerate()
-            .try_for_each(|(y, row)| -> Result<()> {
+        // Start at 4 MiB per weight plane. For wide filters, aim for 8 halo
+        // widths so the two overlaps cost about 25%. Allow 12 MiB or one halo.
+        const BAND_PIXELS: u32 = 1024 * 1024;
+        let target = (8 * halo).min(3 * BAND_PIXELS / width);
+        let band_rows = (BAND_PIXELS / width).max(1).max(halo).max(target);
+        let stride = width as usize * 4;
+        for first in (0..height).step_by(band_rows as usize) {
+            ensure!(!cancelled(), "現像対象が変更されました。");
+            let end = first.saturating_add(band_rows).min(height);
+            let weights = mask.canvas_weights(
+                pixels, settings.crop, settings.into(), canvas, viewport, first..end,
+            );
+            let detailed = if halo > 0 {
+                let Some((x, y, input)) = masks::detail_input(pixels, &weights, first..end, halo, &mut previous)
+                    else { continue };
+                Some((x, y, detail(input, &local, scale, cancelled)?))
+            } else {
+                None
+            };
+            let band = &mut pixels.as_mut()[first as usize * stride..end as usize * stride];
+            band.par_chunks_mut(stride).enumerate().try_for_each(|(dy, row)| -> Result<()> {
                 ensure!(!cancelled(), "現像対象が変更されました。");
+                let y = first as usize + dy;
                 for (x, pixel) in row.chunks_mut(4).enumerate() {
                     let nx = settings.crop[0] + ((left + x as u32) as f32 + 0.5) / crop_width as f32 * settings.crop[2];
                     let ny = settings.crop[1] + ((top + y as u32) as f32 + 0.5) / crop_height as f32 * settings.crop[3];
-                    let weight = weights[y * width as usize + x];
+                    let weight = weights[dy * width as usize + x];
                     if weight == 0. {
                         continue;
                     }
-                    let detail_pixel = detailed.as_ref().map_or(&pixel[..], |image| {
-                        let offset = (y * width as usize + x) * 4;
-                        &image.as_raw()[offset..offset + 4]
+                    let detail_pixel = detailed.as_ref().map_or(&pixel[..], |(left, top, image)| {
+                        &image.get_pixel(x as u32 - left, y as u32 - top).0
                     });
                     let adjusted = local_transform
                         .apply(
@@ -824,6 +786,7 @@ fn local_pixels<'a>(
                 }
                 Ok(())
             })?;
+        }
     }
     Ok(pixels)
 }
@@ -837,16 +800,16 @@ fn process_with<T>(
     cancelled: &(dyn Fn() -> bool + Sync),
     finish: impl FnOnce(Cow<'_, Rgba32FImage>, &mut color::ColorTransform, &Settings, &BaseInfo) -> Result<T>,
 ) -> Result<T> {
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-    if rtengine::required(&working, settings) {
+    if engine::required(&working, settings) {
         settings.validate()?;
         ensure!(!cancelled(), "現像対象が変更されました。");
-        let base = rtengine::render(&working, settings)?;
+        let is_raw = working.info.raw.is_some();
+        let base = engine::render(working, settings)?;
         ensure!(!cancelled(), "現像対象が変更されました。");
         return process_with(
             use_gpu,
             Cow::Owned(base),
-            &rtengine::remaining(settings, working.info.raw.is_some()),
+            &engine::remaining(settings, is_raw),
             tile,
             None,
             cancelled,
@@ -870,11 +833,7 @@ fn process_with<T>(
                 pixel[..3].copy_from_slice(&rgb);
             });
     }
-    let info = working.info.clone();
-    let pixels = match working {
-        Cow::Borrowed(working) => Cow::Borrowed(&working.pixels),
-        Cow::Owned(working) => Cow::Owned(working.pixels),
-    };
+    let (pixels, info) = split_working(working);
     // A resident RAW stage owns the cache key, lifetime and memory budget.
     // The uncached path (including export) never retains an intermediate frame.
     let prepare = || -> Result<_> {
@@ -898,7 +857,7 @@ fn process_with<T>(
     };
     let mut transform = if let Some(raw) = raw_transform {
         color::ColorTransform::for_raw(settings, raw)
-    } else if info.source_kind == "rtengine-raw-linear" {
+    } else if info.source_kind == "raw-linear-srgb" {
         color::ColorTransform::for_native_raw(settings)
     } else if info.source_kind == "raster-display-linear" {
         color::ColorTransform::for_raster(settings)
@@ -1031,27 +990,27 @@ pub fn render(
 
 /// One-shot, full-size DNG comparison. Apply the recipe in the first native
 /// projection and free the sensor before allocating the display image.
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
 pub fn render_dng_comparison(
     source: &Path,
     saved: &Path,
     settings: &Settings,
-) -> Result<RenderedImage> {
+) -> Result<(RenderedImage, Option<CameraProfileKey>)> {
     settings.validate()?;
-    let mut working = rtengine::prepare_export(source, settings, None)?;
+    let mut prepared = engine::prepare_export(source, settings, None)?;
     if source != saved && settings.film_look.is_some() {
         // The uncompressed working copy has different bytes, but the film
         // pattern must match the file that will be reopened after saving.
-        working.info.grain_seed = film::source_seed(saved)?;
+        prepared.image.info.grain_seed = film::source_seed(saved)?;
     }
-    render_working(
-        Cow::Owned(working),
-        &rtengine::remaining(settings, true),
+    let frame = render_working(
+        Cow::Owned(prepared.image),
+        &engine::remaining(settings, true),
         &|| false,
-        None,
+        prepared.tile,
         0,
         None,
-    )
+    )?;
+    Ok((frame, prepared.profile))
 }
 
 fn render_working(
@@ -1092,19 +1051,14 @@ fn finish_preview(
     info: &BaseInfo,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<FinishedPreview> {
-    #[cfg(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal")))]
+    #[cfg(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal"), all(target_os = "linux", feature = "vulkan")))]
     if settings.film_look.is_none() && !settings.constrain_crop && let Some((image, bins)) = transform.gpu_preview(&pixels, settings) {
         ensure!(!cancelled(), "現像対象が変更されました。");
         return Ok((image, bins, None));
     }
-    // If the packed Direct3D/Metal pass failed, do one CPU pass directly into RGBA8.
-    // Retain the explicit float benchmark and Vulkan's float-only GPU path.
-    #[cfg(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal")))]
-    let use_cpu = std::env::var_os("AE_BENCH_FLOAT_PREVIEW").is_none() || !transform.gpu_supported(&pixels);
-    #[cfg(all(target_os = "linux", feature = "vulkan"))]
-    let use_cpu = !transform.gpu_supported(&pixels);
-    #[cfg(not(any(all(target_os = "windows", feature = "direct3d"), all(target_os = "macos", feature = "metal"), all(target_os = "linux", feature = "vulkan"))))]
-    let use_cpu = true;
+    // A missing driver or failed dispatch can go straight from the borrowed
+    // input to RGBA8. Keep the float path selectable for explicit benchmarks.
+    let use_cpu = std::env::var_os("AE_BENCH_FLOAT_PREVIEW").is_none();
     if use_cpu && settings.film_look.is_none() && !settings.constrain_crop {
         // Write display bytes directly. The editable float source can stay borrowed.
         let (width, height) = pixels.dimensions();
@@ -1134,9 +1088,12 @@ fn finish_preview(
     Ok((image, bins, mask_crop))
 }
 // Match image's float conversion, including its treatment of NaN and rounding.
-fn preview_byte(value: f32) -> u8 {
+fn display_sample(value: f32, max: f32) -> f32 {
     let value = if value < 1. { value.max(0.) } else { 1. };
-    (value * 255.).round() as u8
+    (value * max).round()
+}
+fn preview_byte(value: f32) -> u8 {
+    display_sample(value, 255.) as u8
 }
 #[cfg(test)]
 fn preview_pixels(processed: &Rgba32FImage) -> RgbaImage {
@@ -1258,24 +1215,24 @@ pub fn export_source_with_calibration(
     destination: &Path,
     format: &str,
     options: &ExportOptions,
-    _camera_saturation: Option<f32>,
+    camera_saturation: Option<f32>,
 ) -> Result<()> {
     settings.validate()?;
     options.validate()?;
     ensure!(!destination.exists(), "Destination already exists");
-    #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-    if rtengine::is_raw(source) {
-        let working = rtengine::prepare_export(source, settings, _camera_saturation)?;
+    if openroom_media::is_raw(source) {
+        let prepared = engine::prepare_export(source, settings, camera_saturation)?;
         return export_working(
-            Cow::Owned(working),
-            &rtengine::remaining(settings, true),
+            Cow::Owned(prepared.image),
+            prepared.tile,
+            &engine::remaining(settings, true),
             destination,
             format,
             options,
         );
     }
     let working = prepare(source, 0)?;
-    export_working(Cow::Owned(working), settings, destination, format, options)
+    export_working(Cow::Owned(working), None, settings, destination, format, options)
 }
 
 /// Always creates a new destination; never truncates an existing file or original.
@@ -1302,6 +1259,7 @@ pub fn export_with_options(
 ) -> Result<()> {
     export_working(
         Cow::Borrowed(working),
+        None,
         settings,
         destination,
         format,
@@ -1309,8 +1267,39 @@ pub fn export_with_options(
     )
 }
 
+// Convert scanline blocks in parallel, dropping the float allocation before
+// the encoder starts. JPEG discards alpha. PNG and TIFF keep all four channels.
+fn export_rgb8(source: DynamicImage) -> image::RgbImage {
+    let _time = timing::start("export-rgb8");
+    let source = source.into_rgba32f();
+    let mut out = image::RgbImage::new(source.width(), source.height());
+    out.as_mut().par_chunks_mut(4096 * 3)
+        .zip(source.as_raw().par_chunks(4096 * 4))
+        .for_each(|(output, input)| {
+            for (rgb, &[r, g, b, _]) in output.as_chunks_mut::<3>().0.iter_mut().zip(input.as_chunks::<4>().0) {
+                *rgb = [r, g, b].map(preview_byte);
+            }
+        });
+    out
+}
+
+fn export_rgba16(source: DynamicImage) -> DynamicImage {
+    let _time = timing::start("export-rgba16");
+    let source = source.into_rgba32f();
+    let mut out = image::ImageBuffer::<Rgba<u16>, _>::new(source.width(), source.height());
+    out.as_mut().par_chunks_mut(16384)
+        .zip(source.as_raw().par_chunks(16384))
+        .for_each(|(output, input)| {
+            for (sample, &value) in output.iter_mut().zip(input) {
+                *sample = display_sample(value, 65535.) as u16;
+            }
+        });
+    DynamicImage::ImageRgba16(out)
+}
+
 fn export_working(
     working: Cow<'_, WorkingImage>,
+    tile: Option<PreviewTile>,
     settings: &Settings,
     destination: &Path,
     format: &str,
@@ -1323,19 +1312,17 @@ fn export_working(
     );
     ensure!(!destination.exists(), "Destination already exists");
     // Keep the high-precision CPU path for 16-bit PNG and TIFF.
-    let pixels = process(format == "jpeg", working, settings, &|| false)?;
-    let image = DynamicImage::ImageRgba32F(pixels);
-    let image = if let Some(border) = &options.border {
-        add_export_border(image, border, options.long_edge)?
+    let pixels = process(format == "jpeg", working, settings, tile)?;
+    let mut image = DynamicImage::ImageRgba32F(pixels);
+    if let Some(border) = &options.border {
+        image = add_export_border(image, border, options.long_edge)?;
     } else if options.long_edge > 0 && image.width().max(image.height()) > options.long_edge {
-        image.resize(
+        image = image.resize(
             options.long_edge,
             options.long_edge,
             imageops::FilterType::Lanczos3,
-        )
-    } else {
-        image
-    };
+        );
+    }
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1345,10 +1332,10 @@ fn export_working(
         let profile = moxcms::ColorProfile::new_srgb().encode()?;
         match format {
             "jpeg" if options.max_bytes == 0 => {
-                write_jpeg(&mut writer, &image.into_rgb8(), options.quality, profile)?;
+                write_jpeg(&mut writer, &export_rgb8(image), options.quality, profile)?;
             }
             "jpeg" => {
-                let pixels = image.into_rgb8();
+                let pixels = export_rgb8(image);
                 let encode = |quality| -> Result<Vec<u8>> {
                     let mut bytes = Vec::new();
                     write_jpeg(&mut bytes, &pixels, quality, profile.clone())?;
@@ -1380,12 +1367,12 @@ fn export_working(
             "png" => {
                 let mut encoder = image::codecs::png::PngEncoder::new(&mut writer);
                 encoder.set_icc_profile(profile)?;
-                DynamicImage::ImageRgba16(image.into_rgba16()).write_with_encoder(encoder)?;
+                export_rgba16(image).write_with_encoder(encoder)?;
             }
             "tiff" => {
                 let mut encoder = image::codecs::tiff::TiffEncoder::new(&mut writer);
                 encoder.set_icc_profile(profile)?;
-                DynamicImage::ImageRgba16(image.into_rgba16()).write_with_encoder(encoder)?;
+                export_rgba16(image).write_with_encoder(encoder)?;
             }
             _ => unreachable!(),
         }
@@ -1415,7 +1402,7 @@ fn write_jpeg(
 }
 
 fn add_export_border(
-    image: DynamicImage,
+    mut image: DynamicImage,
     border: &ExportBorder,
     long_edge: u32,
 ) -> Result<DynamicImage> {
@@ -1446,26 +1433,24 @@ fn add_export_border(
         "枠を追加できない画像サイズです。長辺を3〜65535pxの範囲で調整してください。"
     );
     // Resize the photo before allocating its background, keeping full-resolution export memory bounded.
-    let photo = if scale < 1. {
-        image.resize(
+    if scale < 1. {
+        image = image.resize(
             ((width * scale).round() as u32).clamp(1, canvas_width - 2),
             ((height * scale).round() as u32).clamp(1, canvas_height - 2),
             imageops::FilterType::Lanczos3,
-        )
-    } else {
-        image
-    };
+        );
+    }
     let value = match border.color {
         BorderColor::White => 1.,
         BorderColor::Black => 0.,
     };
     let mut canvas =
         Rgba32FImage::from_pixel(canvas_width, canvas_height, Rgba([value, value, value, 1.]));
-    let left = (canvas_width - photo.width()) / 2;
-    let top = (canvas_height - photo.height()) / 2;
+    let left = (canvas_width - image.width()) / 2;
+    let top = (canvas_height - image.height()) / 2;
     imageops::overlay(
         &mut canvas,
-        &photo.into_rgba32f(),
+        &image.into_rgba32f(),
         i64::from(left),
         i64::from(top),
     );
@@ -1565,6 +1550,19 @@ mod regressions {
     }
 
     #[test]
+    fn export_samples_match_image_at_every_sixteen_bit_rounding_boundary() {
+        let mut values = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1., 0., 1., 2., -0.];
+        for value in 0..65535 {
+            let midpoint = (value as f32 + 0.5) / 65535.;
+            values.extend([midpoint.next_down(), midpoint, midpoint.next_up(), value as f32 / 65535.]);
+        }
+        let pixels = Rgba32FImage::from_raw((values.len() / 4) as u32, 1, values).unwrap();
+        let image = DynamicImage::ImageRgba32F(pixels);
+        assert!(export_rgb8(image.clone()) == image.to_rgb8());
+        assert!(export_rgba16(image.clone()).as_rgba16().unwrap() == &image.to_rgba16());
+    }
+
+    #[test]
     fn parallel_preview_conversion_matches_image_for_extended_values_and_rounding() {
         let mut values = vec![
             f32::NAN,
@@ -1628,8 +1626,7 @@ mod regressions {
             let full = render(&source, &settings, &|| false).unwrap();
             let (cw, ch) = settings.canvas_size(931, 647);
             let [cx, cy, w, h] = crop_rect(&settings, cw, ch);
-            #[cfg(all(desktop_rtengine, feature = "rtengine"))]
-            {
+                        {
                 let tile = render_raster_region(&source, &settings, [cx+97,cy+51,307,201]).unwrap();
                 assert!(tile.image == imageops::crop_imm(&full.image, 97,51,307,201).to_image(), "{kind}");
             }
@@ -1683,8 +1680,8 @@ mod regressions {
                 ..Default::default()
             },
         ] {
-            let borrowed = process(false, Cow::Borrowed(&working), &settings, &|| false).unwrap();
-            let owned = process(false, Cow::Owned(working.clone()), &settings, &|| false).unwrap();
+            let borrowed = process(false, Cow::Borrowed(&working), &settings, None).unwrap();
+            let owned = process(false, Cow::Owned(working.clone()), &settings, None).unwrap();
             assert_eq!(owned, borrowed);
             let reference = preview_pixels(&owned);
             let frame = render(&working, &settings, &|| false).unwrap();

@@ -155,8 +155,10 @@ fn photo(source: &LinearRgb, filter: VirtualFilter) -> LinearRgb {
         );
     // Extract tiny specular points before reducing the size of the emitter map.
     let nearby = source
-        .map(|p| p.map(|v| v * white(peak(p))))
-        .resize(gw, gh)
+        .map_resize(gw, gh, |p| {
+            let weight = white(peak(p));
+            p.map(|v| v * weight)
+        })
         .blur(0.009, false);
     let fraction = nearby.map(|p| [0.84 * unit(luma(p) / 0.13)]);
     let (veil, direct_lift, base_softness) = match filter {

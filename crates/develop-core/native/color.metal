@@ -87,10 +87,16 @@ float grain_noise(float x, float y) {
     float bottom = hash_noise(ix, iy+1) * (1.f-fx) + hash_noise(ix+1, iy+1) * fx;
     return top * (1.f-fy) + bottom * fy;
 }
+float4 calibrated(float4 pixel, constant Parameters& p, device const float* curves) {
+    float3 wide = multiply(p.to_wide, recover_channels(pixel.rgb, p.gains.xyz) * pixel.a);
+    wide = dcp_color(wide, uint3(p.saturation.xyz), curves);
+    return float4(multiply(p.from_wide, wide), 1.f);
+}
 float4 corrected(float4 pixel, uint index, constant Parameters& p, device const float* tone,
                  device const float* curves, device const float* transfer) {
     uint width = p.dimensions_flags.x, height = p.dimensions_flags.y, flags = p.dimensions_flags.z;
     float3 rgb = pixel.rgb;
+    if (flags & (1u << 18)) return calibrated(pixel, p, curves);
     uint mask_kind = (flags >> 12) & 7u;
     float weight = 1.f;
     if (mask_kind != 0u) {
@@ -214,6 +220,13 @@ kernel void correct_color(device float4* pixels [[buffer(0)]],
     uint index [[thread_position_in_grid]]) {
     if (index < p.dimensions_flags.x * p.dimensions_flags.y)
         pixels[index] = corrected(pixels[index], index, p, tone, curves, transfer);
+}
+
+kernel void correct_camera(device const float4* pixels [[buffer(0)]],
+    constant Parameters& p [[buffer(1)]], device const float* curves [[buffer(3)]],
+    device float4* output [[buffer(5)]], uint index [[thread_position_in_grid]]) {
+    if (index < p.dimensions_flags.x * p.dimensions_flags.y)
+        output[index] = calibrated(pixels[index], p, curves);
 }
 
 kernel void pack_preview(device const float4* pixels [[buffer(0)]],

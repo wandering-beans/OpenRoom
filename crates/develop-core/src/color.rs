@@ -5,8 +5,8 @@ use crate::Settings;
     all(target_os = "linux", feature = "vulkan")
 ))]
 #[path = "gpu.rs"]
-mod gpu;
-#[cfg(all(target_os = "windows", feature = "direct3d", feature = "rtengine"))]
+pub(crate) mod gpu;
+#[cfg(all(target_os = "windows", feature = "direct3d"))]
 pub(crate) use gpu::release_input;
 
 pub struct ColorTransform {

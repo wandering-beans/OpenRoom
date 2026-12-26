@@ -51,6 +51,7 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
   });
   const [result, setResult] = useState('');
   const [cancelling, setCancelling] = useState(false);
+  const batch = useRef(0);
 
   const raw = format === 'raw';
   const targets = useMemo(() => raw ? photos.filter(p => rawExtensions.has(p.extension.toLowerCase())) : photos, [photos, raw]);
@@ -140,6 +141,12 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
     } catch (failure) { error(failure); }
     finally { opening.current = false; }
   }
+  function close() {
+    if (phaseRef.current !== 'idle') return;
+    dialog.current?.close();
+    setPhotos([]);
+    focusPhoto();
+  }
   async function chooseFolder() {
     if (phaseRef.current !== 'idle') return;
     // Finish WebView focus changes before the native sheet takes focus.
@@ -156,11 +163,14 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
     finally { changePhase('idle'); }
   }
   async function cancel() {
+    const currentBatch = batch.current;
     setCancelling(true);
-    try {
-      await command('cancel_batch_export');
-      if (phaseRef.current === 'running') setResult(t('書き出しを中止しています…'));
-    } catch (failure) { setResult(errorText(failure)); setCancelling(false); }
+    try { await command('cancel_batch_export'); }
+    catch (failure) {
+      if (currentBatch !== batch.current) return;
+      setResult(errorText(failure));
+      setCancelling(false);
+    }
   }
   async function submit(form: HTMLFormElement) {
     if (phaseRef.current !== 'idle') return;
@@ -172,7 +182,6 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
     }
     const values = new FormData(form);
     changePhase('running');
-    setCancelling(false);
     setResult(t('0/{0}枚を書き出し中…', targets.length));
     try {
       const report = await command('export_develop_batch', { request: {
@@ -187,7 +196,7 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
       setResult(t('{0}/{1}枚を書き出しました{2}。\n{3}', report.completed, report.total,
         report.cancelled ? t('（中止）') : '', report.errors.join('\n')));
     } catch (failure) { setResult(errorText(failure)); }
-    finally { changePhase('idle'); }
+    finally { batch.current++; setCancelling(false); changePhase('idle'); }
   }
 
   return <>
@@ -215,8 +224,8 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
       <button id="catalog-remove" role="menuitem" onClick={() => removeSelection('catalog')}>{t('カタログから削除')}</button>
       <button id="disk-remove" role="menuitem" onClick={() => removeSelection('disk')}>{t('ディスクから削除')}</button>
     </div>
-    <dialog id="export-dialog" ref={dialog} aria-labelledby="export-title" onClose={() => { setPhotos([]); focusPhoto(); }}
-      onCancel={event => { if (phaseRef.current !== 'idle') event.preventDefault(); }}>
+    <dialog id="export-dialog" ref={dialog} aria-labelledby="export-title"
+      onCancel={event => { event.preventDefault(); close(); }}>
       <form id="export-form" onSubmit={event => { event.preventDefault(); void submit(event.currentTarget); }}>
         <div className="export-split">
           <ExportPreview photos={targets} index={index} select={setIndex} load={loadPreview} filename={filename}
@@ -283,10 +292,10 @@ function PhotoExport({ prepare, error, remove, relink, selectedItems, loadPrevie
             </fieldset>
           </div>
         </div>
-        <p id="export-result" role="status" aria-live="polite">{result}</p>
+        <p id="export-result" role="status" aria-live="polite">{cancelling ? t('書き出しを中止しています…') : result}</p>
         <div className="export-actions">
           {!folder && targets.length > 0 && <span id="export-hint">{t('保存先を指定すると書き出せます')}</span>}
-          <button id="export-close" type="button" disabled={phase !== 'idle'} onClick={() => dialog.current?.close()}>{t('閉じる')}</button>
+          <button id="export-close" type="button" disabled={phase !== 'idle'} onClick={close}>{t('閉じる')}</button>
           <button id="export-cancel" type="button" hidden={phase !== 'running'} disabled={cancelling} onClick={cancel}>{t('書き出しを中止')}</button>
           <button id="export-start" type="submit" disabled={phase !== 'idle' || !targets.length || !folder}>{action}</button>
         </div>

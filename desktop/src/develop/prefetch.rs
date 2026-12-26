@@ -50,9 +50,7 @@ impl Prefetch {
         self.replace(Vec::new());
         let _job = self.job.lock().await;
         let _base = self.base_job.lock().await;
-        let mut selection = self.selection.lock().unwrap();
-        selection.ids.clear();
-        selection.ready.clear();
+        self.replace(Vec::new());
     }
 
     fn replace(&self, ids: Vec<i64>) -> Option<usize> {
@@ -61,7 +59,8 @@ impl Prefetch {
             return None;
         }
         let version = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        selection.ready.retain(|id, _| ids.contains(id));
+        // Entry cleanup takes a workspace lock. A render holding it can be checking selected().
+        let discarded: Vec<_> = selection.ready.extract_if(|id, _| !ids.contains(id)).collect();
         selection.flights.retain(|(id, _), flight| {
             let Some(flight) = flight.upgrade() else {
                 return false;
@@ -73,6 +72,8 @@ impl Prefetch {
             false
         });
         selection.ids = ids;
+        drop(selection);
+        drop(discarded);
         Some(version)
     }
 
@@ -96,9 +97,12 @@ impl Prefetch {
         if selection
             .ready
             .get(&id)
-            .is_some_and(|entry| entry.key != request.image)
+            .is_some_and(|entry| entry.key != request.image || !engine::raw_profile_is_current(&entry.frame.base))
         {
-            selection.ready.remove(&id);
+            let discarded = selection.ready.remove(&id);
+            drop(selection);
+            drop(discarded);
+            return None;
         }
         selection.ready.get(&id).cloned()
     }
@@ -106,7 +110,9 @@ impl Prefetch {
     fn publish(&self, id: i64, flight: &Flight, entry: Entry) {
         let mut selection = self.selection.lock().unwrap();
         if !flight.removed.load(Ordering::SeqCst) && selection.ids.contains(&id) {
-            selection.ready.insert(id, Arc::new(entry));
+            let previous = selection.ready.insert(id, Arc::new(entry));
+            drop(selection);
+            drop(previous);
         }
         // Dropping an obsolete entry also removes its complete temporary directory.
     }
@@ -114,7 +120,7 @@ impl Prefetch {
 
 impl Entry {
     pub(super) fn has_editable_tiff(&self) -> bool {
-        self.frame.base.source_kind != "raw-rtengine-linear"
+        self.frame.base.source_kind != "raw-fast-linear"
     }
 
     pub(super) fn load_base(
@@ -210,7 +216,8 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                         Ok((settings, request))
                     })?;
                     let flight = cache.flight(id, &request);
-                    let owner = flight.lock.blocking_lock();
+                    // Don't pin the background queue behind a foreground render during navigation.
+                    let Ok(_owner) = flight.lock.try_lock() else { return Ok(()) };
                     if cache.generation.load(Ordering::SeqCst) != version {
                         return Ok(());
                     }
@@ -229,7 +236,6 @@ fn start(state: AppState, prefetch: Arc<Prefetch>, ids: Vec<i64>) -> Reply<()> {
                             Err(_) => (),
                         }
                     }
-                    drop(owner);
                     Ok(())
                 })
                 .await;
@@ -259,18 +265,13 @@ fn prepare(
         let directory = tempfile::Builder::new()
             .prefix("develop-prefetch-")
             .tempdir_in(&state.cache)?;
-        let matched = request.camera_match();
-        let gain = matched.as_ref().and_then(|m| m.gain);
-        #[cfg(desktop_rtengine)]
         let editable = if selected && uses_raw_worker(&request.source) {
-            crate::rtengine_worker::try_prefetch_selected(&request.source, gain, settings, cancelled)?
+            crate::develop_worker::try_prefetch_selected(&request.source, None, settings, cancelled)?
         } else { None };
-        #[cfg(not(desktop_rtengine))]
-        let editable = { let _ = selected; None };
         let frame = if let Some((rendered, info)) = editable {
             write_frame(directory.path(), rendered, info)?
         } else if cfg!(test) && std::env::var_os("AE_TEST_EXECUTABLE").is_none() {
-            render_worker(&request.source, directory.path(), settings, gain)?
+            render_worker(&request.source, directory.path(), settings, None)?
         } else {
             let recipe = directory.path().join("recipe.json");
             std::fs::write(&recipe, serde_json::to_vec(settings)?)?;
@@ -282,15 +283,11 @@ fn prepare(
                 .arg(recipe)
                 .env("OMP_NUM_THREADS", "2")
                 .env("OMP_MAX_ACTIVE_LEVELS", "1");
-            if let Some(gain) = gain {
-                command.arg(gain.to_string());
-            }
             media::run_worker(command, None, cancelled)?
         };
         ensure!(!cancelled(), "Prefetch cancelled");
-        if let Some(matched) = matched {
-            matched.remember(&request.db, request.id, &request.source, frame.base.camera_saturation);
-        }
+        let current = state.with_catalog(|catalog| state.original(catalog, request.id))?;
+        ensure!(current.image == request.source_key, "生成中に原本が変更されました。");
         Ok((directory, frame))
     })?;
     Ok(Entry {
@@ -314,14 +311,11 @@ pub(super) fn render_worker(
         engine::write_base(&directory.join("base.tif"), &base)?;
         Ok((rendered, base.info))
     };
-    #[cfg(desktop_rtengine)]
-    let (rendered, info) = if engine::is_native_raw(source) {
-        engine::render_raw_display(source, settings, gain)?
+    let (rendered, info) = if openroom_media::is_raw(source) {
+        engine::render_raw_display(source, 1600, settings, gain, &|| false)?
     } else {
         with_tiff()?
     };
-    #[cfg(not(desktop_rtengine))]
-    let (rendered, info) = with_tiff()?;
     write_frame(directory, rendered, info)
 }
 
@@ -402,11 +396,10 @@ mod tests {
         assert!(cancelled_at.elapsed() < Duration::from_secs(5));
         develop.prefetch.replace(vec![id]).unwrap();
         let entry = prepare(&state, &request, &settings, true, &|| false).unwrap();
-        #[cfg(desktop_rtengine)]
         {
             assert!(!entry.directory.path().join("base.tif").exists());
             assert!(!entry.directory.path().join("recipe.json").exists());
-            assert!(crate::rtengine_worker::display_loaded(&request.source));
+            assert!(crate::develop_worker::display_loaded(&request.source));
         }
         develop
             .prefetch
@@ -487,6 +480,40 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("develop-prefetch-")
         }));
+    }
+
+    #[test]
+    fn background_queue_skips_a_busy_foreground_flight() {
+        let (_directory, state, id) = super::super::tests::fixture();
+        let cache = Arc::new(Prefetch::default());
+        let request = request(&state, id, &Settings::default(), 1600).unwrap();
+        let flight = cache.flight(id, &request);
+        let _owner = flight.lock.blocking_lock();
+        let foreground = state.library.updates.foreground();
+        start((*state).clone(), cache.clone(), vec![id]).unwrap();
+        tauri::async_runtime::block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while cache.job.try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+                drop(foreground);
+                let _done = cache.job.lock().await;
+            }).await.expect("prefetch waited for a foreground flight");
+        });
+        assert!(cache.get(id, &request).is_none());
+    }
+
+    #[test]
+    fn prefetch_rejects_a_source_replaced_after_the_request() {
+        let (_directory, state, id) = super::super::tests::fixture();
+        let settings = Settings::default();
+        let request = request(&state, id, &settings, 1600).unwrap();
+        let replacement = request.source.with_file_name("replacement.png");
+        image::RgbaImage::from_pixel(67, 37, image::Rgba([10, 20, 30, 255]))
+            .save(&replacement)
+            .unwrap();
+        std::fs::rename(replacement, &request.source).unwrap();
+        assert!(prepare(&state, &request, &settings, true, &|| false).is_err());
     }
 
     #[test]

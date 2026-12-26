@@ -22,8 +22,7 @@ def main():
     output = root / 'dist/macos-dependency-audit'
     output.mkdir(parents=True, exist_ok=True)
     for package in manifest['packages']:
-        # The engine is built from source.
-        if not package.get('libraries') or package['name'] == 'RawTherapee':
+        if not package.get('libraries'):
             continue
         name = package['name']
         prefix = Path(subprocess.check_output(['brew', '--prefix', name], text=True).strip()).resolve()

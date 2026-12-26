@@ -38,7 +38,7 @@ npm --prefix desktop run tauri -- dev
 | 現像の表示と保存 | [desktop/ui/develop.tsx](../desktop/ui/develop.tsx)、[desktop/src/develop.rs](../desktop/src/develop.rs) |
 | 画像の読み込み | [crates/media-core/](../crates/media-core/) |
 | 現像処理 | [crates/develop-core/](../crates/develop-core/) |
-| RAWエンジン境界（macOS・Windows x64） | [crates/rtengine/](../crates/rtengine/)、[native/rtengine/](../native/rtengine/) |
+| RAWの読み込み・現像・カメラデータ | [センサーの読み込み](../crates/media-core/src/develop_input.rs)、[現像処理](../crates/develop-core/src/engine/)、[カメラデータの作成](../scripts/camera_data.py) |
 | 書き出し処理 | [desktop/src/batch_export.rs](../desktop/src/batch_export.rs) |
 
 写真原本と、カタログに保存する情報やカタログに隣接するプレビューの保存先は分けて扱います。MCPの接続設定と `openroomctl` の使い方は[AI連携の設定](../MCP.md)を参照してください。

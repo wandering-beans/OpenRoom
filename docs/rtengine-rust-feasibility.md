@@ -1,12 +1,14 @@
 # OpenRoomのRAW現像をRustに移す場合の実現性
 
+> この資料には移行前の調査結果を残している。現在の実装は[Rustの現像処理](../crates/develop-core/src/engine/)、ビルドと検証の手順は[開発ガイド](../DEVELOPMENT.md)を参照。
+
 2026年12月8日、OpenRoomのローカル版 `edc1667` と、同版が固定するRawTherapee 5.13を対象に調べた。
 
 **OpenRoomが使う現像機能に限れば、独自エンジンへの段階移行は現実的である。** まずBayer RAWのプレビューを試作する価値がある。全対応機種で既存の編集結果を保つこと、現行版より高速にすること、アプリ全体の配布条件を変えることは、それぞれ別に検証する必要がある。
 
 ## 置き換える機能
 
-上流のrtengineには複数のデモザイク方式、ピクセルシフト合成、ダークフレーム・フラットフィールド補正などがある。OpenRoomが公開する操作はその一部で、RGBになった後のトーンカーブ、マスク、フィルム表現などはすでにOpenRoom側が担当する。[RawTherapeeの機能](https://www.rawtherapee.com/)・[OpenRoomの処理の分担](../crates/develop-core/src/rtengine.rs)・[現像パイプライン](../crates/develop-core/src/lib.rs)
+上流のrtengineには複数のデモザイク方式、ピクセルシフト合成、ダークフレーム・フラットフィールド補正などがある。OpenRoomが公開する操作はその一部で、RGBになった後のトーンカーブ、マスク、フィルム表現などはすでにOpenRoom側が担当する。[RawTherapeeの機能](https://www.rawtherapee.com/)・[OpenRoomの処理の分担](https://github.com/wandering-beans/OpenRoom/blob/edc1667525cf1a95b39c0ba453645b785e2b1035/crates/develop-core/src/rtengine.rs)・[現像パイプライン](../crates/develop-core/src/lib.rs)
 
 | 現行rtengineの担当 | Rust移行で確かめる点 |
 | --- | --- |
@@ -16,7 +18,7 @@
 | シャープ、輝度・色ノイズ低減 | RAWに加えてJPEGやTIFFなど通常画像の編集にも影響する。通常画像のEXIFから撮影時の色温度を読み取る処理もネイティブ側にある。 |
 | 384・1600・4096pxのプレビュー、等倍の部分表示、フルサイズ書き出し | 同じ写真を編集中は展開済みデータを再利用する。設定を戻したときの再現性、部分表示と全体の切り出しの一致、一覧・編集・書き出しの一貫性を保つ。 |
 
-現行の境界は、RustからC ABIを通してRAWまたは線形RGBAを渡し、浮動小数点の画素と撮影情報を受け取る構成である。独自実装ではこの入出力と設定の意味を比較基準にできる。[C++ブリッジ](../native/rtengine/bridge.cc)・[Rust側の呼び出し](../crates/rtengine/src/lib.rs)
+現行の境界は、RustからC ABIを通してRAWまたは線形RGBAを渡し、浮動小数点の画素と撮影情報を受け取る構成である。独自実装ではこの入出力と設定の意味を比較基準にできる。[C++ブリッジ](https://github.com/wandering-beans/OpenRoom/blob/edc1667525cf1a95b39c0ba453645b785e2b1035/native/rtengine/bridge.cc)・[Rust側の呼び出し](https://github.com/wandering-beans/OpenRoom/blob/edc1667525cf1a95b39c0ba453645b785e2b1035/crates/rtengine/src/lib.rs)
 
 ## 再利用できる実装
 
@@ -31,9 +33,9 @@ Apple M1でローカルの既存ライブラリを呼び、実写2枚を測っ�
 | Canon EOS M50（CR3） | 939 ms | 9.3 ms |
 | Fujifilm X-T2（RAF） | 1,339 ms | 8.0 ms |
 
-この2枚では、写真を開いて最初のプレビューを得るまでの処理に改善の余地がある。どの工程が支配的かはまだ特定していない。最初の試作では展開・デモザイク・色変換・縮小・画素コピーを分けて測る。現行版にはすでに並列処理とセッションの再利用がある。Rust版の優位性は同じ入力と画質で測って判断する。[既存の計測箇所](../crates/develop-core/src/rtengine.rs)・[UIまで含めた過去のWindows測定](../reports/raw-workflow-2026-11-08.md)
+この2枚では、写真を開いて最初のプレビューを得るまでの処理に改善の余地がある。どの工程が支配的かはまだ特定していない。最初の試作では展開・デモザイク・色変換・縮小・画素コピーを分けて測る。現行版にはすでに並列処理とセッションの再利用がある。Rust版の優位性は同じ入力と画質で測って判断する。[既存の計測箇所](https://github.com/wandering-beans/OpenRoom/blob/edc1667525cf1a95b39c0ba453645b785e2b1035/crates/develop-core/src/rtengine.rs)・[UIまで含めた過去のWindows測定](../reports/raw-workflow-2026-11-08.md)
 
-現行ライブラリに対して既存のC ABIテストも実行した。合成DNGのDCP露光ゲインの誤差は0で、同一設定での再描画、色収差補正の解除、Canonレンズの世代識別も通った。これらは新旧比較に使える基準である。[テスト](../scripts/test-rtengine-contract.py)
+現行ライブラリに対して既存のC ABIテストも実行した。合成DNGのDCP露光ゲインの誤差は0で、同一設定での再描画、色収差補正の解除、Canonレンズの世代識別も通った。これらは新旧比較に使える基準である。[テスト](https://github.com/wandering-beans/OpenRoom/blob/edc1667525cf1a95b39c0ba453645b785e2b1035/scripts/test-rtengine-contract.py)
 
 ## ライセンスと配布物
 
@@ -46,7 +48,7 @@ RawTherapeeのrtengineはGPL-3.0-or-laterである。GNUの説明では、他言
 | カメラ・レンズデータ | 現行ビルドはRawTherapeeからカメラ定数とICC・DCPをコピーする。新エンジンに同梱できるものを個別に確認する。LensfunのレンズDBは別途CC BY-SA 3.0。 |
 | その他の同梱物 | 現行のネイティブ依存にはGPLのFFTW・Exiv2があり、AIノイズ低減のRawNINDモデルもGPL-3.0である。最終配布物に何が残るかをOS別に確認する。 |
 
-以上から、エンジンの独立は進められるが、OpenRoom全体を別ライセンスで配布できるとは今回の調査からは結論できない。[OpenRoomの著作権表示](../COPYRIGHT.md)・[第三者ライセンス](../THIRD_PARTY.md)・[レンズDBの通知](../licenses/native/lensfun-database/NOTICE.txt)・[現行のデータ配置](../scripts/build-rtengine.py)
+以上から、エンジンの独立は進められるが、OpenRoom全体を別ライセンスで配布できるとは今回の調査からは結論できない。[OpenRoomの著作権表示](../COPYRIGHT.md)・[第三者ライセンス](../THIRD_PARTY.md)・[レンズDBの通知](../licenses/native/lensfun-database/NOTICE.txt)・[現行のデータ配置](https://github.com/wandering-beans/OpenRoom/blob/edc1667525cf1a95b39c0ba453645b785e2b1035/scripts/build-rtengine.py)
 
 ## 最初の試作と継続の判断
 

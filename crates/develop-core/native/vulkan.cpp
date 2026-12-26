@@ -13,6 +13,9 @@
 namespace {
 constexpr size_t tilePixels = 1024 * 1024;
 constexpr size_t pixelStride = 4 * sizeof(float);
+constexpr size_t packedOffset = tilePixels * pixelStride;
+constexpr size_t binsOffset = packedOffset + tilePixels * 4;
+constexpr size_t binsBytes = 768 * sizeof(uint32_t);
 constexpr size_t parameterSize = 32 * 16;
 constexpr size_t transferSize = (4097 + 3 * 65537) * sizeof(float);
 constexpr size_t toneSize = 4097 * sizeof(float);
@@ -64,7 +67,7 @@ struct Compute {
         command = std::move(device.allocateCommandBuffers({*pool, vk::CommandBufferLevel::ePrimary, 1}).front());
         fence = device.createFence({});
 
-        const std::array<size_t, 5> lengths{tilePixels * pixelStride, parameterSize, toneSize, curvesSize, transferSize};
+        const std::array<size_t, 5> lengths{binsOffset + binsBytes, parameterSize, toneSize, curvesSize, transferSize};
         const size_t alignment = std::max(limits.minUniformBufferOffsetAlignment, limits.minStorageBufferOffsetAlignment);
         size_t size = 0;
         for (unsigned i = 0; i < lengths.size(); ++i) {
@@ -104,18 +107,18 @@ struct Compute {
         }
     }
 
-    void render(float* pixels, size_t count, const void* params, const float* tone, size_t toneBytes,
-                const float* curves, size_t curvesBytes) {
+    void render(const float* input, float* pixels, size_t count, const void* params, const float* tone,
+                size_t toneBytes, const float* curves, size_t curvesBytes, unsigned char* rgba, uint32_t* histogram) {
         std::memcpy(mapped + offset[1], params, parameterSize);
         std::memcpy(mapped + offset[2], tone, toneBytes);
         std::memcpy(mapped + offset[3], curves, curvesBytes);
         // A failed dispatch must leave the CPU fallback's input completely untouched.
         std::unique_ptr<float[]> output;
-        if (count > tilePixels) output.reset(new float[count * 4]);
+        if (!rgba && count > tilePixels) output.reset(new float[count * 4]);
         for (uint32_t base = 0; base < count; base += tilePixels) {
             const size_t n = std::min(tilePixels, count - base);
             std::memcpy(mapped + offset[1] + 12, &base, sizeof(base));
-            std::memcpy(mapped, pixels + base * 4, n * pixelStride);
+            std::memcpy(mapped, input + base * 4, n * pixelStride);
             command.reset();
             command.begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
             const vk::BufferCopy pixelsRegion(0, 0, n * pixelStride);
@@ -123,6 +126,7 @@ struct Compute {
             if (!base) end = transferUploaded ? offset[3] + curvesBytes : offset[4] + transferSize;
             const std::array<vk::BufferCopy, 2> upload{pixelsRegion, vk::BufferCopy(offset[1], offset[1], end - offset[1])};
             command.copyBuffer(*staging, *buffer, upload);
+            if (rgba) command.fillBuffer(*buffer, binsOffset, binsBytes, 0);
             vk::MemoryBarrier uploaded(vk::AccessFlagBits::eTransferWrite,
                 vk::AccessFlagBits::eUniformRead | vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
             command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader,
@@ -133,7 +137,14 @@ struct Compute {
             vk::MemoryBarrier computed(vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eTransferRead);
             command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer,
                                     {}, computed, {}, {});
-            command.copyBuffer(*buffer, *staging, pixelsRegion);
+            if (rgba) {
+                // Place the histogram immediately after the used rows, including a short final tile.
+                const std::array<vk::BufferCopy, 2> read{
+                    vk::BufferCopy(packedOffset, 0, n * 4), vk::BufferCopy(binsOffset, n * 4, binsBytes)};
+                command.copyBuffer(*buffer, *staging, read);
+            } else {
+                command.copyBuffer(*buffer, *staging, pixelsRegion);
+            }
             vk::MemoryBarrier readback(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eHostRead);
             command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
                                     {}, readback, {}, {});
@@ -143,7 +154,14 @@ struct Compute {
             if (device.waitForFences(*fence, true, UINT64_MAX) != vk::Result::eSuccess)
                 throw std::runtime_error("Vulkan command did not complete");
             transferUploaded = true;
-            std::memcpy(output ? output.get() + base * 4 : pixels, mapped, n * pixelStride);
+            if (rgba) {
+                std::memcpy(rgba + base * 4, mapped, n * 4);
+                std::array<uint32_t, 768> bins;
+                std::memcpy(bins.data(), mapped + n * 4, binsBytes);
+                for (size_t i = 0; i < bins.size(); ++i) histogram[i] += bins[i];
+            } else {
+                std::memcpy(output ? output.get() + base * 4 : pixels, mapped, n * pixelStride);
+            }
         }
         if (output) std::memcpy(pixels, output.get(), count * pixelStride);
     }
@@ -187,12 +205,16 @@ struct Vulkan {
 extern "C" bool openroom_gpu_color(float* pixels, size_t bytes, const uint32_t* params, size_t paramsBytes,
                                    const float* tone, size_t toneBytes, const float* curves, size_t curvesBytes,
                                    const float* transfer, size_t transferBytes, const unsigned char* shader,
-                                   size_t shaderBytes, bool testCpu) noexcept {
-    if (!pixels || !params || !tone || !curves || !transfer || !shader || !shaderBytes || shaderBytes % 4
+                                   size_t shaderBytes, const float* previewInput, unsigned char* rgba,
+                                   uint32_t* histogram, bool testCpu) noexcept {
+    const float* input = rgba ? previewInput : pixels;
+    if (!input || !params || !tone || !curves || !transfer || !shader || !shaderBytes || shaderBytes % 4
         || paramsBytes != parameterSize || !params[0] || !params[1] || bytes % pixelStride
+        || bool(params[2] & (1u << 19)) != bool(rgba) || (rgba && !histogram)
         || bytes / pixelStride != uint64_t(params[0]) * params[1] || bytes / pixelStride > 120000000
         || transferBytes != transferSize || toneBytes != ((params[2] & 1) ? toneSize : sizeof(float))
-        || curvesBytes != ((params[2] & 1024) ? curvesSize : (params[2] & 240) ? curvesSize / 2 : sizeof(float))) return false;
+        || ((params[2] & (1u << 18)) ? (curvesBytes < 12 || curvesBytes > curvesSize)
+            : curvesBytes != ((params[2] & 1024) ? curvesSize : (params[2] & 240) ? curvesSize / 2 : sizeof(float)))) return false;
 
     static std::mutex mutex;
     static std::unique_ptr<Vulkan> gpu;
@@ -204,7 +226,7 @@ extern "C" bool openroom_gpu_color(float* pixels, size_t bytes, const uint32_t* 
             gpu = std::make_unique<Vulkan>(shader, shaderBytes, transfer, testCpu);
         }
         if (!gpu || !gpu->compute) return false;
-        gpu->compute->render(pixels, bytes / pixelStride, params, tone, toneBytes, curves, curvesBytes);
+        gpu->compute->render(input, pixels, bytes / pixelStride, params, tone, toneBytes, curves, curvesBytes, rgba, histogram);
         return true;
     } catch (const std::bad_alloc&) {
         // A large export can run out of staging memory while later previews still fit.

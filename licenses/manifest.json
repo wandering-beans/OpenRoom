@@ -2,9 +2,9 @@
   "format": 1,
   "scope": "macOS arm64 desktop Cargo resolution, including build/dev dependencies; production npm packages; exact packaged native libraries. This is a notice inventory, not a complete corresponding-source archive or legal compatibility certification.",
   "inputs": {
-    "Cargo.lock": "a384fadda7ef52054bd8f07f36e121ec26710c575c83cb1f3025ada56ab2f83a",
+    "Cargo.lock": "c1b6e2470738165a5c4e6dfee23d49835d4ca5d8a688de9e02108efa33d819f4",
     "desktop/package-lock.json": "cb80868bdbebfa0c0952c1cb367d1bc834c3d61bdef2fd2642a1a853742fad48",
-    "native/rtengine/source.json": "8af41792cbf40a3099af47cfc625413dcac609320332b063f497ee350b1e0c07"
+    "native/camera/source.json": "8af41792cbf40a3099af47cfc625413dcac609320332b063f497ee350b1e0c07"
   },
   "packages": [
     {
@@ -42,17 +42,6 @@
         "rust/adler32-1.2.0/LICENSE"
       ],
       "revision": "2ff95ca1db58c9db85ddaf59e4755e4ae94ac49d"
-    },
-    {
-      "ecosystem": "cargo",
-      "name": "ag-psd",
-      "version": "0.3.0",
-      "license": "MIT",
-      "repository": "https://github.com/Vasyanator/ag-psd-rs",
-      "notices": [
-        "rust/ag-psd-0.3.0/LICENSE"
-      ],
-      "revision": "ff8754fb5dfb3b91f4e28dd37df98f6404f1dbcc"
     },
     {
       "ecosystem": "cargo",
@@ -5616,6 +5605,17 @@
     },
     {
       "ecosystem": "cargo",
+      "name": "zip",
+      "version": "4.6.1",
+      "license": "MIT",
+      "repository": "https://github.com/zip-rs/zip2.git",
+      "notices": [
+        "rust/zip-4.6.1/LICENSE"
+      ],
+      "revision": "56fa5f6e1f3e29d747e5875867e7a647aa612b8c"
+    },
+    {
+      "ecosystem": "cargo",
       "name": "zlib-rs",
       "version": "0.6.8",
       "license": "Zlib",
@@ -5740,243 +5740,6 @@
     },
     {
       "ecosystem": "native",
-      "name": "brotli",
-      "version": "1.2.1",
-      "license_declaration": "\"MIT\"",
-      "source_url": "https://github.com/google/brotli/archive/refs/tags/v1.2.1.tar.gz",
-      "source_pin": "sha256 \"98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f\"",
-      "notices": [
-        "native/brotli-1.2.1/LICENSE",
-        "native/brotli-1.2.1/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libbrotlicommon.1.dylib",
-          "uuid": "590F161A-25B0-328F-9688-D054320FA38B"
-        },
-        {
-          "name": "libbrotlidec.1.dylib",
-          "uuid": "E564C703-D2F2-3382-B8CF-D810955185E8"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "exiv2",
-      "version": "0.28.9",
-      "license_declaration": "\"GPL-2.0-or-later\"",
-      "source_url": "https://github.com/Exiv2/exiv2/archive/refs/tags/v0.28.9.tar.gz",
-      "source_pin": "sha256 \"700b76b97695b2fab4ef8c79619c68ae57d09e0c130724791cafbd39e0eb4aef\"",
-      "notices": [
-        "native/exiv2-0.28.9/COPYING",
-        "native/exiv2-0.28.9/LICENSE.txt",
-        "native/exiv2-0.28.9/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libexiv2.28.dylib",
-          "uuid": "C3299AC2-43D6-376F-96A1-5122FE922404"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "fftw",
-      "version": "3.3.11",
-      "license_declaration": "all_of: [\"GPL-2.0-or-later\", \"BSD-2-Clause\"]",
-      "source_url": "https://fftw.org/fftw-3.3.11.tar.gz",
-      "source_pin": "sha256 \"5630c24cdeb33b131612f7eb4b1a9934234754f9f388ff8617458d0be6f239a1\"",
-      "notices": [
-        "native/fftw-3.3.11/COPYING",
-        "native/fftw-3.3.11/COPYRIGHT",
-        "native/fftw-3.3.11/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libfftw3f.3.dylib",
-          "uuid": "AF4D1E44-9599-3242-BFD7-EDDD49247E47"
-        },
-        {
-          "name": "libfftw3f_omp.3.dylib",
-          "uuid": "607317A0-3B97-3815-95EB-35DF9A083A38"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "fmt",
-      "version": "12.2.0",
-      "license_declaration": "\"MIT\"",
-      "source_url": "https://github.com/fmtlib/fmt/releases/download/12.2.0/fmt-12.2.0.zip",
-      "source_pin": "sha256 \"a2f4a8d51178f954e4c339007f77edd76ba0cb2e36f87a48e5a5403d9be5878f\"",
-      "notices": [
-        "native/fmt-12.2.0/LICENSE",
-        "native/fmt-12.2.0/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libfmt.12.dylib",
-          "uuid": "25160F6B-91F4-3578-96EF-AED91455C499"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "gettext",
-      "version": "1.0",
-      "license_declaration": "all_of: [\n    \"GPL-3.0-or-later\",\n    \"LGPL-2.1-or-later\", # libintl, libasprintf",
-      "source_url": "https://ftpmirror.gnu.org/gettext/gettext-1.0.tar.gz",
-      "source_pin": "sha256 \"85d99b79c981a404874c02e0342176cf75c7698e2b51fe41031cf6526d974f1a\"",
-      "notices": [
-        "native/gettext-1.0/COPYING",
-        "native/gettext-1.0/build-formula.rb",
-        "native/gettext-1.0/COPYING.LIB"
-      ],
-      "libraries": [
-        {
-          "name": "libintl.8.dylib",
-          "uuid": "D989156F-E9D3-3B0B-A4CC-D5A2EC16A5FB"
-        }
-      ],
-      "bundled_library_license": "LGPL-2.1-or-later",
-      "notice_provenance": "COPYING.LIB extracted verbatim from the SHA-256 verified gettext-1.0 source, gettext-runtime/intl/COPYING.LIB; libintl is the bundled component."
-    },
-    {
-      "ecosystem": "native",
-      "name": "glib",
-      "version": "2.90.1",
-      "license_declaration": "\"LGPL-2.1-or-later\"",
-      "source_url": "https://download.gnome.org/sources/glib/2.90/glib-2.90.1.tar.xz",
-      "source_pin": "sha256 \"93c941aa17d5eb1d53fe838365f29a8b4e539c222a256d974ec8f30fc413e396\"",
-      "notices": [
-        "native/glib-2.90.1/build-formula.rb",
-        "native/glib-2.90.1/upstream/LICENSES/AFL-2.0.txt",
-        "native/glib-2.90.1/upstream/LICENSES/Apache-2.0.txt",
-        "native/glib-2.90.1/upstream/LICENSES/CC-BY-SA-3.0.txt",
-        "native/glib-2.90.1/upstream/LICENSES/CC0-1.0.txt",
-        "native/glib-2.90.1/upstream/LICENSES/GPL-2.0-or-later.txt",
-        "native/glib-2.90.1/upstream/LICENSES/LGPL-2.1-only.txt",
-        "native/glib-2.90.1/upstream/LICENSES/LGPL-2.1-or-later.txt",
-        "native/glib-2.90.1/upstream/LICENSES/LLVM-exception.txt",
-        "native/glib-2.90.1/upstream/LICENSES/LicenseRef-old-glib-tests.txt",
-        "native/glib-2.90.1/upstream/LICENSES/MIT.txt",
-        "native/glib-2.90.1/upstream/LICENSES/MPL-1.1.txt",
-        "native/glib-2.90.1/upstream/subprojects/gvdb/LICENSES/LGPL-2.1-or-later.txt"
-      ],
-      "libraries": [
-        {
-          "name": "libgio-2.0.0.dylib",
-          "uuid": "19B9DAEC-B0B6-3FC6-9D68-21CEA1FF59FD"
-        },
-        {
-          "name": "libglib-2.0.0.dylib",
-          "uuid": "5C6787DF-5C94-388F-A644-E0BE11246455"
-        },
-        {
-          "name": "libgmodule-2.0.0.dylib",
-          "uuid": "F9004F1C-CB4A-3B6C-9C37-ECE925854CCD"
-        },
-        {
-          "name": "libgobject-2.0.0.dylib",
-          "uuid": "F9F752B3-7014-30CE-A88C-F1F83BD6CF4B"
-        }
-      ],
-      "build_patches": [
-        {
-          "file": "native/glib-2.90.1/Patches/glib/hardcoded-paths.diff",
-          "sha256": "d846efd0bf62918350da94f850db33b0f8727fece9bfaf8164566e3094e80c97",
-          "source": "https://github.com/Homebrew/homebrew-core/blob/e9e970a6894f23a16eaea5b7132dfd0627c870c1/Patches/glib/hardcoded-paths.diff",
-          "verification": "Installed formula matches the pinned upstream formula after excluding only the bottle block. The patch last changed in commit 1cf441a09f572566b1b7c4695a4d169d1177248a (2025-10-15), before the installed GLib source timestamp (2026-10-06).",
-          "history_url": "https://github.com/Homebrew/homebrew-core/commit/1cf441a09f572566b1b7c4695a4d169d1177248a"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "glibmm@2.66",
-      "version": "2.66.10",
-      "license_declaration": "\"LGPL-2.1-or-later\"",
-      "source_url": "https://download.gnome.org/sources/glibmm/2.66/glibmm-2.66.10.tar.xz",
-      "source_pin": "sha256 \"2b61780203aed98e701d3ea57c8f353e7c8ada9706a79be782f6c5153dd035c0\"",
-      "notices": [
-        "native/glibmm@2.66-2.66.10/COPYING",
-        "native/glibmm@2.66-2.66.10/COPYING.tools",
-        "native/glibmm@2.66-2.66.10/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libgiomm-2.4.1.dylib",
-          "uuid": "9F8DC715-ABD4-3D0D-97B9-E9A769296C8A"
-        },
-        {
-          "name": "libglibmm-2.4.1.dylib",
-          "uuid": "85681F97-016D-3D8D-B4FC-82FB30663EC7"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "inih",
-      "version": "63",
-      "license_declaration": "\"BSD-3-Clause\"",
-      "source_url": "https://github.com/benhoyt/inih/archive/refs/tags/r63.tar.gz",
-      "source_pin": "sha256 \"5d7967de62c5bfdc4f9f5ab06ce44c9e498bae021c7dac5792c0696e76aa9963\"",
-      "notices": [
-        "native/inih-63/LICENSE.txt",
-        "native/inih-63/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libINIReader.0.dylib",
-          "uuid": "62A1DB02-879C-3F31-BD16-1B3E97D3D7DF"
-        },
-        {
-          "name": "libinih.0.dylib",
-          "uuid": "22B2CD79-C170-3A4C-9CEE-723CB75F406C"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "jpeg-turbo",
-      "version": "3.2.1",
-      "license_declaration": "all_of: [\n    \"IJG\", # libjpeg API library and programs\n    \"Zlib\", # libjpeg-turbo SIMD source code\n    \"BSD-3-Clause\", # TurboJPEG API library and programs",
-      "source_url": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz",
-      "source_pin": "sha256 \"c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f\"",
-      "notices": [
-        "native/jpeg-turbo-3.2.1/LICENSE.md",
-        "native/jpeg-turbo-3.2.1/share/doc/libjpeg-turbo/LICENSE.md",
-        "native/jpeg-turbo-3.2.1/build-formula.rb",
-        "native/jpeg-turbo-3.2.1/README.ijg"
-      ],
-      "libraries": [
-        {
-          "name": "libjpeg.8.dylib",
-          "uuid": "DEF4F136-56EF-370D-9E0B-D9B151464A3B"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "lensfun",
-      "version": "0.3.4",
-      "license_declaration": "all_of: [\n    \"LGPL-3.0-only\",\n    \"GPL-3.0-only\",\n    \"CC-BY-3.0\",\n    :public_domain,",
-      "source_url": "https://github.com/lensfun/lensfun/archive/refs/tags/v0.3.4.tar.gz",
-      "source_pin": "sha256 \"dafb39c08ef24a0e2abd00d05d7341b1bf1f0c38bfcd5a4c69cf5f0ecb6db112\"",
-      "notices": [
-        "native/lensfun-0.3.4/build-formula.rb",
-        "native/lensfun-0.3.4/upstream/docs/gpl-3.0.txt",
-        "native/lensfun-0.3.4/upstream/docs/lgpl-3.0.txt"
-      ],
-      "libraries": [
-        {
-          "name": "liblensfun.1.dylib",
-          "uuid": "576CB493-19FC-3BBB-8E78-443867EA4A45"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
       "name": "libde265",
       "version": "1.1.3",
       "license_declaration": "\"LGPL-3.0-or-later\"",
@@ -6013,110 +5776,6 @@
     },
     {
       "ecosystem": "native",
-      "name": "libomp",
-      "version": "23.1.4",
-      "license_declaration": "\"MIT\"",
-      "source_url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/llvm-project-23.1.4.src.tar.xz",
-      "source_pin": "sha256 \"819ecf7351f1a66f76b2d701d8942faaf5faeb324cb90c9d5b090de142434bb2\"",
-      "notices": [
-        "native/libomp-23.1.4/LICENSE.TXT",
-        "native/libomp-23.1.4/build-formula.rb",
-        "native/libomp-23.1.4/openmp-LICENSE.TXT"
-      ],
-      "libraries": [
-        {
-          "name": "libomp.dylib",
-          "uuid": "D0CAF578-FA67-33EB-81F6-0DF51F67F071"
-        }
-      ],
-      "license": "Apache-2.0 WITH LLVM-exception",
-      "license_declaration_source": "The recorded build-formula.rb declares MIT; that verbatim formula field is retained for provenance, not used as the library license.",
-      "notice_sources": [
-        "https://github.com/llvm/llvm-project/blob/llvmorg-23.1.4/openmp/LICENSE.TXT"
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "libpng",
-      "version": "1.6.59",
-      "license_declaration": "\"libpng-2.0\"",
-      "source_url": "https://downloads.sourceforge.net/project/libpng/libpng16/1.6.59/libpng-1.6.59.tar.xz",
-      "source_pin": "sha256 \"d80dd2a38a37f803cb9b6ac7b14bd6e74ddc3b654780a8380bdf93523fdb4389\"",
-      "notices": [
-        "native/libpng-1.6.59/LICENSE",
-        "native/libpng-1.6.59/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libpng16.16.dylib",
-          "uuid": "7477C063-3048-3006-B32F-6A0C0451FCE2"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "libraw",
-      "version": "0.22.3",
-      "license_declaration": "any_of: [\"LGPL-2.1-only\", \"CDDL-1.0\"]",
-      "source_url": "https://www.libraw.org/data/LibRaw-0.22.3.tar.gz",
-      "source_pin": "sha256 \"789f3c33466210a1a0907f747a97c715d21bbf4af712f257fcbbd90111b227e4\"",
-      "notices": [
-        "native/libraw-0.22.3/COPYRIGHT",
-        "native/libraw-0.22.3/LICENSE.CDDL",
-        "native/libraw-0.22.3/LICENSE.LGPL",
-        "native/libraw-0.22.3/share/doc/libraw/COPYRIGHT",
-        "native/libraw-0.22.3/share/doc/libraw/LICENSE.CDDL",
-        "native/libraw-0.22.3/share/doc/libraw/LICENSE.LGPL",
-        "native/libraw-0.22.3/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libraw_r.25.dylib",
-          "uuid": "7B439755-E3B6-3554-BABB-83A8AEFB5645"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "libsigc++@2",
-      "version": "2.12.2",
-      "license_declaration": "\"LGPL-2.1-or-later\"",
-      "source_url": "https://github.com/libsigcplusplus/libsigcplusplus/releases/download/2.12.2/libsigc++-2.12.2.tar.xz",
-      "source_pin": "sha256 \"7d4cdf1e4332ebfee8085ad960075045e7763cb291b3ccf4744d7cbf08a22b75\"",
-      "notices": [
-        "native/libsigc++@2-2.12.2/COPYING",
-        "native/libsigc++@2-2.12.2/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libsigc-2.0.0.dylib",
-          "uuid": "9208101B-942A-3B78-9FB1-28A323B7C6A7"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "libtiff",
-      "version": "4.7.2",
-      "license_declaration": "\"libtiff\"",
-      "source_url": "https://download.osgeo.org/libtiff/tiff-4.7.2.tar.gz",
-      "source_pin": "sha256 \"672bd7d10aee4606171afb864f3570b83340f6a33e2c186dc0512f7145ffdf6a\"",
-      "notices": [
-        "native/libtiff-4.7.2/LICENSE.md",
-        "native/libtiff-4.7.2/share/doc/tiff-4.7.2/LICENSE.md",
-        "native/libtiff-4.7.2/share/doc/tiff-4.7.2/manual/_sources/project/license.rst.txt",
-        "native/libtiff-4.7.2/share/doc/tiff-4.7.2/manual/project/license.html",
-        "native/libtiff-4.7.2/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libtiff.6.dylib",
-          "uuid": "BAD662AF-1DAB-3278-84D5-96DD88E3369A"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
       "name": "libvmaf",
       "version": "3.2.1",
       "license_declaration": "\"BSD-2-Clause-Patent\"",
@@ -6130,45 +5789,6 @@
         {
           "name": "libvmaf.3.dylib",
           "uuid": "A29F9509-5876-379A-AF9F-43BF2525D3BE"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "little-cms2",
-      "version": "2.19.1",
-      "license_declaration": "\"MIT\"",
-      "source_url": "https://downloads.sourceforge.net/project/lcms/lcms/2.19.1/lcms2-2.19.1.tar.gz",
-      "source_pin": "sha256 \"bfc54f7bab59fbc921012014a8032e4cba4abd46db47d46b76416a8c0b2815c8\"",
-      "notices": [
-        "native/little-cms2-2.19.1/LICENSE",
-        "native/little-cms2-2.19.1/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "liblcms2.2.dylib",
-          "uuid": "C82F20BF-AEC5-32FA-85DC-CA4EEFA06424"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "pcre2",
-      "version": "10.49",
-      "license_declaration": "\"BSD-3-Clause\"",
-      "source_url": "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2",
-      "source_pin": "sha256 \"53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384\"",
-      "notices": [
-        "native/pcre2-10.49/COPYING",
-        "native/pcre2-10.49/LICENCE.md",
-        "native/pcre2-10.49/share/doc/pcre2/COPYING",
-        "native/pcre2-10.49/share/doc/pcre2/LICENCE.md",
-        "native/pcre2-10.49/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libpcre2-8.0.dylib",
-          "uuid": "62682F15-FA68-3F00-94FE-37639B916371"
         }
       ]
     },
@@ -6188,10 +5808,6 @@
         {
           "name": "libsharpyuv.0.dylib",
           "uuid": "47376E2C-C544-37EF-BD5D-040A84A1D83F"
-        },
-        {
-          "name": "libwebp.7.dylib",
-          "uuid": "43D2CC31-59BF-35BA-AAD9-3516DBB13540"
         }
       ],
       "notice_sources": [
@@ -6218,50 +5834,6 @@
     },
     {
       "ecosystem": "native",
-      "name": "xz",
-      "version": "5.8.4",
-      "license_declaration": "all_of: [\n    \"0BSD\",\n    \"GPL-2.0-or-later\",",
-      "source_url": "https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.gz",
-      "source_pin": "sha256 \"0014c7886930454fe8bd4228665b51af55eeae560ea135c9c4cd33f55b2591d9\"",
-      "notices": [
-        "native/xz-5.8.4/COPYING",
-        "native/xz-5.8.4/COPYING.0BSD",
-        "native/xz-5.8.4/COPYING.GPLv2",
-        "native/xz-5.8.4/COPYING.GPLv3",
-        "native/xz-5.8.4/COPYING.LGPLv2.1",
-        "native/xz-5.8.4/share/doc/xz/COPYING",
-        "native/xz-5.8.4/share/doc/xz/COPYING.0BSD",
-        "native/xz-5.8.4/share/doc/xz/COPYING.GPLv2",
-        "native/xz-5.8.4/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "liblzma.5.dylib",
-          "uuid": "C724575B-978E-3C90-8AF9-1C3A98CF6D15"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
-      "name": "zstd",
-      "version": "1.5.7_1",
-      "license_declaration": "all_of: [\n    { any_of: [\"BSD-3-Clause\", \"GPL-2.0-only\"] },\n    \"BSD-2-Clause\", # programs/zstdgrep, lib/libzstd.pc.in\n    \"MIT\", # lib/dictBuilder/divsufsort.c",
-      "source_url": "https://github.com/facebook/zstd/archive/refs/tags/v1.5.7.tar.gz",
-      "source_pin": "sha256 \"37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3\"",
-      "notices": [
-        "native/zstd-1.5.7_1/COPYING",
-        "native/zstd-1.5.7_1/LICENSE",
-        "native/zstd-1.5.7_1/build-formula.rb"
-      ],
-      "libraries": [
-        {
-          "name": "libzstd.1.dylib",
-          "uuid": "1CE1197A-4A2B-3036-984E-95599210332B"
-        }
-      ]
-    },
-    {
-      "ecosystem": "native",
       "name": "RawTherapee",
       "version": "5.13",
       "license": "GPL-3.0-or-later",
@@ -6269,37 +5841,13 @@
       "repository": "https://github.com/RawTherapee/RawTherapee",
       "notices": [
         "native/RawTherapee-5.13/LICENSE",
-        "native/RawTherapee-5.13/upstream/DroidSansMonoDotted.txt",
-        "native/RawTherapee-5.13/upstream/Expat_LICENSE",
-        "native/RawTherapee-5.13/upstream/Lensfun_LICENSE",
-        "native/RawTherapee-5.13/upstream/LibRaw_LICENSE",
-        "native/RawTherapee-5.13/upstream/LunaSVG_LICENSE",
-        "native/RawTherapee-5.13/upstream/README",
-        "native/RawTherapee-5.13/upstream/cJSON_LICENSE",
-        "native/RawTherapee-5.13/upstream/gtkmm_LICENSE",
-        "native/RawTherapee-5.13/upstream/jpeg_ijg_LICENSE",
-        "native/RawTherapee-5.13/upstream/lcms2_LICENSE",
-        "native/RawTherapee-5.13/upstream/libcanberra_LICENSE",
-        "native/RawTherapee-5.13/upstream/libiptcdata_LICENSE",
-        "native/RawTherapee-5.13/upstream/libjxl_LICENSE",
-        "native/RawTherapee-5.13/upstream/librsvg_LICENSE",
-        "native/RawTherapee-5.13/upstream/libtiff_LICENSE",
-        "native/RawTherapee-5.13/upstream/osx_libiomp5_LICENSE.txt",
-        "native/RawTherapee-5.13/upstream/sleef_LICENSE.txt",
-        "native/RawTherapee-5.13/upstream/tcmalloc_LICENSE",
         "native/RawTherapee-5.13/AUTHORS.txt",
         "native/RawTherapee-5.13/profile-CC0-1.0.txt"
       ],
-      "modifications": "native/rtengine/float-preview.patch",
-      "libraries": [
-        {
-          "name": "libopenroom_rtengine.dylib",
-          "uuid": "AAE2C17C-EC91-33E7-ACD6-377C912B0449"
-        }
-      ],
       "notice_sources": [
         "https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt"
-      ]
+      ],
+      "data": "profile-notices.json"
     },
     {
       "ecosystem": "cargo",
@@ -6562,6 +6110,8 @@
   ],
   "unresolved": [],
   "supporting_notices": [
+    "native/libraw-0.22.3/COPYRIGHT",
+    "native/libraw-0.22.3/LICENSE.LGPL",
     "native/lensfun-database/NOTICE.txt",
     "native/lensfun-database/COPYING",
     "native/Homebrew-core/LICENSE.txt"

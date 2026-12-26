@@ -47,6 +47,12 @@
     "sha256": "7f8b363e4936c0666a25f64f3a92fda10bd8e5453be4592530b65a55dd98f3f2"
   },
   {
+    "name": "Nikon - D1H - 12bit 12bit uncompressed (3:2).NEF",
+    "url": "https://raw.pixls.us/getfile.php/5364/nice/Nikon%20-%20D1H%20-%2012bit%2012bit%20uncompressed%20%283%3A2%29.NEF",
+    "sha256": "d110b80a8b10a3a67b5cd1c15ef33f1a6397557b73d5d3f4e565739f0c072571",
+    "license": "CC0-1.0"
+  },
+  {
     "name": "Nikon - D2H - 12bit 12bit compressed (Lossy (type 1)) (3:2).NEF",
     "url": "https://raw.pixls.us/getfile.php/5227/nice/Nikon%20-%20D2H%20-%2012bit%2012bit%20compressed%20%28Lossy%20%28type%201%29%29%20%283:2%29.NEF",
     "sha256": "155edb938f884ea7372ce98d4ff5f965c3e413b43b95bc9923da6e92082cf914",

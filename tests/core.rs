@@ -122,7 +122,11 @@ fn rescan_retires_previously_imported_previews_without_erasing_edits() {
     let id = catalog.preview_items(Some(source.id), 0).unwrap()[0];
     let recipe = r#"{"version":1,"exposure":0.5}"#;
     catalog.save_develop_recipe(id, recipe, 0).unwrap();
-    catalog.backup(dir.path().join("copy.db")).unwrap();
+    // Simulate restoring a catalog next to its old previews. New backups
+    // deliberately refuse a destination with an existing preview directory.
+    let restored = dir.path().join("restored.db");
+    catalog.backup(&restored).unwrap();
+    std::fs::rename(restored, dir.path().join("copy.db")).unwrap();
 
     scan(&mut catalog);
     assert!(catalog.preview_items(None, 0).unwrap().is_empty());

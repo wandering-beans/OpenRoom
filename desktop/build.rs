@@ -8,10 +8,6 @@ fn main() {
     ) {
         println!("cargo:rustc-cfg=ai_denoise");
     }
-    println!("cargo:rustc-check-cfg=cfg(desktop_rtengine)");
-    if matches!(os.as_str(), "windows" | "macos" | "linux") {
-        println!("cargo:rustc-cfg=desktop_rtengine");
-    }
     println!("cargo:rerun-if-changed=native/Preview.swift");
     if os == "macos" {
         let arch = match arch.as_str() {

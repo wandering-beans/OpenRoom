@@ -290,6 +290,18 @@ impl<'a> Decoder for IiqDecoder<'a> {
     })
   }
 
+  fn preview_image(&self, file: &RawSource, params: &RawDecodeParams) -> Result<Option<image::DynamicImage>> {
+    use crate::tags::TiffCommonTag;
+    let ifd = self.tiff.root_ifd();
+    let value = |tag| ifd.get_entry(tag).map(|v| v.force_usize(0)).unwrap_or(0);
+    let count = value(TiffCommonTag::ImageWidth).saturating_mul(value(TiffCommonTag::ImageLength));
+    if params.image_index != 0 || !(1..=16_000_000).contains(&count) || value(TiffCommonTag::SamplesPerPixel) != 3
+      || value(TiffCommonTag::BitsPerSample) != 8 || value(TiffCommonTag::Compression) != 1 {
+      return Ok(None);
+    }
+    super::dynamic_image_from_ifd(ifd, file).map(Some)
+  }
+
   fn raw_metadata(&self, _file: &RawSource, _params: &RawDecodeParams) -> Result<RawMetadata> {
     let exif = Exif::new(self.tiff.root_ifd())?;
     let mdata = RawMetadata::new_with_lens(&self.camera, exif, self.get_lens_description()?.cloned());

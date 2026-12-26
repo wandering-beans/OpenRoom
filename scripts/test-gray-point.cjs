@@ -33,6 +33,10 @@ module.exports = async function testGrayPoint(page, url) {
   assert.equal(raster.raw_temperature, null);
   await page.click('#develop-undo');
   assert.equal(await page.locator('#develop-raw_temperature-value').inputValue(), '5200');
+  await page.click('#develop-before');
+  assert.equal(await picker.isDisabled(), true);
+  await page.locator('#develop-exposure').press('ArrowRight');
+  assert.equal(await picker.isEnabled(), true, 'editing leaves Before mode and restores the gray picker');
 
   await page.evaluate(() => { window.rawFixture = true; });
   await page.click('#film-next');

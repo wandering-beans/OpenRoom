@@ -6,7 +6,7 @@ import re
 import tarfile
 import xml.etree.ElementTree as ET
 
-DIRECTORY = Path(__file__).resolve().parents[1] / 'native/rtengine/lensfun'
+DIRECTORY = Path(__file__).resolve().parents[1] / 'native/camera/lensfun'
 ARCHIVE = DIRECTORY / 'version_1.tar.bz2'
 PIN = DIRECTORY / 'sha256.txt'
 
@@ -36,6 +36,10 @@ def profiles(blob=None):
 ALIASES = (
     # Rawler writes this LensModel to a linear DNG in place of the Nikon maker notes.
     ('nikon', 'AF-S Zoom-Nikkor 24-85mm f/3.5-4.5G IF-ED VR', 'Nikon', 'Nikon AF-S Nikkor 24-85 mm f/3.5-4.5G ED VR', 'Nikon F AF'),
+    ('nikon', 'AF-S NIKKOR 24-70mm f/2.8G ED', 'Nikon', 'Nikon AF-S Zoom-Nikkor 24-70mm f/2.8G ED', 'Nikon F AF'),
+    ('nikon', 'SP 35mm f/1.8 Di VC USD (F012)', 'Tamron', 'Tamron SP 35mm f/1.8 Di VC USD F012', 'Nikon F AF'),
+    ('omdigitalsolutions', 'OLYMPUS M.7-14mm F2.8', 'Olympus', 'Olympus M.Zuiko Digital ED 7-14mm f/2.8 Pro', 'Micro 4/3 System'),
+    ('olympus', 'OLYMPUS M.7-14mm F2.8', 'Olympus', 'Olympus M.Zuiko Digital ED 7-14mm f/2.8 Pro', 'Micro 4/3 System'),
     ('sony', 'E 60mm F2.8', 'Sigma', 'Sigma 60mm f/2.8 DN', 'Sony E'),
     ('samsung', 'NX 16-50mm F3.5-5.6 Power Zoom', 'Samsung', 'Samsung NX 16-50mm f/3.5-5.6 PZ ED OIS', 'Samsung NX'),
     ('samsung', 'Samsung NX 16-50mm F3.5-5.6 Power Zoom ED OIS', 'Samsung', 'Samsung NX 16-50mm f/3.5-5.6 PZ ED OIS', 'Samsung NX'),
@@ -84,3 +88,64 @@ def name_index(files):
         if spellings.get(('Canon EF', name_key(exif))) != {('Canon', model)}:
             raise ValueError(f'Review Lensfun generation match for {exif}')
     return ''.join('\t'.join(row) + '\n' for row in sorted(entries)).encode('utf-8')
+
+
+def compile_profiles():
+    """Store the reviewed optical models as small, ordered coefficient tables."""
+    files = profiles()
+    name_index(files)  # validate aliases and generation collisions
+    entries = [node for data in files.values() for node in ET.fromstring(data)]
+    mounts = {m.findtext('name'): [n.text for n in m.findall('compat')]
+              for m in entries if m.tag == 'mount'}
+    cameras, lenses = {}, []
+    for item in entries:
+        maker, model = item.findtext('maker'), item.findtext('model')
+        if item.tag == 'camera':
+            mount = item.findtext('mount')
+            key = name_key(model)
+            manufacturer = name_key(maker)
+            key = manufacturer + key.removeprefix(manufacturer)
+            cameras[key] = ([mount, *mounts.get(mount, [])], float(item.findtext('cropfactor')))
+        if item.tag != 'lens':
+            continue
+        distortion, tca, vignette = [], [], []
+        for p in item.findall('calibration/*'):
+            f = float(p.get('focal'))
+            kind = p.get('model')
+            def coef(name, default=0):
+                return float(p.get(name, default))
+            if p.tag == 'distortion':
+                if kind == 'ptlens':
+                    a, b, c = [coef(k) for k in 'abc']
+                    coeff = [1-a-b-c, c, b, a, 0]
+                elif kind == 'poly3':
+                    coeff = [1-coef('k1'), 0, coef('k1'), 0, 0]
+                elif kind == 'poly5':
+                    coeff = [1, 0, coef('k1'), 0, coef('k2')]
+                else:
+                    raise ValueError(f'Unsupported distortion model {kind}')
+                distortion.append((f, coeff))
+            elif p.tag == 'tca' and kind in ('linear', 'poly3'):
+                tca.append((f, [v for c in 'rb' for v in
+                                (coef('v'+c, coef('k'+c, 1)), coef('c'+c), coef('b'+c))]))
+            elif p.tag == 'vignetting' and kind == 'pa':
+                vignette.append([f, coef('aperture'), coef('distance'), coef('k1'), coef('k2'), coef('k3')])
+            elif p.tag != 'real-focal-length':
+                raise ValueError(f'Unsupported calibration {p.tag}/{kind}')
+        if not (distortion or tca or vignette):
+            continue
+        a, b = map(float, item.findtext('aspect-ratio', '3:2').split(':'))
+        lenses.append(dict(name=maker+' '+model, model=model, mounts=[n.text for n in item.findall('mount')],
+                           crop=float(item.findtext('cropfactor')), aspect=a/b,
+                           projection=item.findtext('type', 'rectilinear'),
+                           distortion=sorted(distortion), tca=sorted(tca), vignette=vignette))
+    aliases = {make+':'+name_key(name): maker+' '+model for make, name, maker, model, _ in ALIASES}
+    return dict(cameras=cameras, lenses=lenses, aliases=aliases)
+
+
+if __name__ == '__main__':
+    import json
+    import sys
+    import zlib
+    data = json.dumps(compile_profiles(), separators=(',', ':'), allow_nan=False).encode('utf-8')
+    Path(sys.argv[1]).write_bytes(zlib.compress(data))

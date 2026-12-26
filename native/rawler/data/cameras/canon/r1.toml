@@ -1,0 +1,15 @@
+make = "Canon"
+model = "Canon EOS R1"
+clean_make = "Canon"
+clean_model = "EOS R1"
+color_pattern = "RGGB"
+
+[cameras.color_matrix]
+# LibRaw 0.22.2, src/tables/colordata.cpp (Adobe DNG Converter)
+D65 = [0.9020, -0.2275, -0.1209, -0.4916, 1.2856, 0.2284, -0.0923, 0.1953, 0.5928]
+
+[[cameras.modes]]
+mode = "raw"
+
+[[cameras.modes]]
+mode = "craw"

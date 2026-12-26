@@ -202,7 +202,7 @@ extern "C" void openroom_d3d_release_input() {
     gpu.releaseInput();
 }
 
-extern "C" bool openroom_d3d_color(
+extern "C" bool openroom_gpu_color(
     float* pixels, size_t pixelBytes, const void* parameters, size_t parameterBytes,
     const float* tone, size_t toneBytes, const float* curves, size_t curveBytes,
     const float* transfer, size_t transferBytes, const char* source, size_t sourceBytes,
@@ -217,7 +217,8 @@ extern "C" bool openroom_d3d_color(
     if (dimensions[0] == 0 || dimensions[1] == 0
         || static_cast<unsigned long long>(dimensions[0]) * dimensions[1] != pixelBytes / 16
         || toneBytes != ((dimensions[2] & 1) ? 4097 * 4 : 4)
-        || curveBytes != ((dimensions[2] & 1024) ? 8 * 4097 * 4 : (dimensions[2] & 240) ? 4 * 4097 * 4 : 4)) return false;
+        || ((dimensions[2] & (1u << 18)) ? (curveBytes < 12 || curveBytes > 8 * 4097 * 4)
+            : curveBytes != ((dimensions[2] & 1024) ? 8 * 4097 * 4 : (dimensions[2] & 240) ? 4 * 4097 * 4 : 4))) return false;
     ColorGPU& gpu = sharedGPU();
     std::lock_guard<std::mutex> lock(gpu.mutex);
     auto& shader = rgba ? gpu.pack : gpu.shader;

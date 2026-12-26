@@ -162,9 +162,9 @@ async fn measure_balance(
             };
             let render = |p: &Settings| -> Result<_> {
                 ensure!(!cancelled(), "現像対象が変更されました。");
-                #[cfg(desktop_rtengine)]
                 if uses_raw_worker(&request.source) {
-                    return raw_frame(&request, p, 1600, None, false, &cancelled, &switched);
+                    return raw_frame(&request, p, 1600, None, false,
+                        PreviewSignals { cancelled: &cancelled, interrupt: &switched });
                 }
                 let scratch = tempfile::tempdir_in(&state.cache)?;
                 let base = load_base_into(
@@ -296,7 +296,6 @@ mod tests {
         );
     }
 
-    #[cfg(desktop_rtengine)]
     #[tokio::test]
     #[ignore = "requires AE_PREVIEW_PHOTO and AE_TEST_EXECUTABLE"]
     async fn native_raw_pick_neutralizes_a_measured_patch() {
@@ -310,12 +309,14 @@ mod tests {
         let render = |k: Option<f32>, t| {
             engine::render_raw_display(
                 &path,
+                1600,
                 &Settings {
                     raw_temperature: k,
                     raw_tint: t,
                     ..Default::default()
                 },
                 None,
+                &|| false,
             )
             .unwrap()
         };

@@ -228,13 +228,10 @@ impl<'a> Decoder for ArwDecoder<'a> {
     if params.image_index != 0 {
       return Ok(None);
     }
-    let root = self.tiff.root_ifd();
-    if let Some(preview_off) = root.get_entry(ExifTag::JPEGInterchangeFormat) {
-      if let Some(preview_len) = root.get_entry(ExifTag::JPEGInterchangeFormatLength) {
-        let buf = file.subview(preview_off.force_u64(0), preview_len.force_u64(0))?;
-        let img = image::load_from_memory_with_format(buf, image::ImageFormat::Jpeg)
-          .map_err(|err| RawlerError::DecoderFailed(format!("Failed to read JPEG image: {:?}", err)))?;
-        return Ok(Some(img));
+    // SRF uses the chained thumbnail IFD instead of the root directory.
+    for ifd in self.tiff.chains() {
+      if ifd.get_entry(ExifTag::JPEGInterchangeFormat).is_some() && ifd.get_entry(ExifTag::JPEGInterchangeFormatLength).is_some() {
+        return super::dynamic_image_from_jpeg_interchange_format(ifd, file).map(Some);
       }
     }
     Ok(None)

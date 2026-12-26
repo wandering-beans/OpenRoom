@@ -37,6 +37,24 @@ use crate::rawsource::RawSource;
 use crate::tags::ExifTag;
 use crate::tags::TiffCommonTag;
 
+// Pentax stores the same K-mount lens record in PEF and native DNG files.
+pub(super) fn pentax_lens(camera: &Camera, makernote: &IFD) -> Option<&'static LensDescription> {
+  let Value::Byte(record) = &makernote.get_entry(PefMakernote::LensRec)?.value else {
+    return None;
+  };
+  let &[id, sub_id, ..] = record.as_slice() else {
+    return None;
+  };
+  if id <= 2 {
+    return None; // No unique lens ID for manual M42, K, M or A lenses.
+  }
+  LensResolver::new()
+    .with_camera(camera)
+    .with_lens_id((id.into(), sub_id.into()))
+    .with_mounts(&["k-mount".into()])
+    .resolve()
+}
+
 #[derive(Debug, Clone)]
 pub struct PefDecoder<'a> {
   camera: Camera,
@@ -189,7 +207,7 @@ impl<'a> Decoder for PefDecoder<'a> {
 
   fn raw_metadata(&self, _file: &RawSource, _params: &RawDecodeParams) -> Result<RawMetadata> {
     let exif = Exif::new(self.tiff.root_ifd())?;
-    let mdata = RawMetadata::new_with_lens(&self.camera, exif, self.get_lens_description()?.cloned());
+    let mdata = RawMetadata::new_with_lens(&self.camera, exif, pentax_lens(&self.camera, &self.makernote).cloned());
     Ok(mdata)
   }
 
@@ -223,30 +241,6 @@ impl<'a> PefDecoder<'a> {
       }
       None => Ok(None),
     }
-  }
-
-  /// Get lens description by analyzing TIFF tags and makernotes
-  fn get_lens_description(&self) -> Result<Option<&'static LensDescription>> {
-    if let Some(Entry {
-      value: Value::Byte(settings), ..
-    }) = self.makernote.get_entry(PefMakernote::LensRec)
-    {
-      let lens_id = (settings[0] as u32, settings[1] as u32);
-      debug!("LensRec tag: {:?}", lens_id);
-      if [0, 1, 2].contains(&lens_id.0) {
-        // 0 = M-42 or no lens
-        // 1 = K or M lens
-        // 2 = A Series lens
-        return Ok(None);
-      } else {
-        let resolver = LensResolver::new()
-          .with_camera(&self.camera)
-          .with_lens_id(lens_id)
-          .with_mounts(&["k-mount".into()]);
-        return Ok(resolver.resolve());
-      }
-    }
-    Ok(None)
   }
 
   fn decode_compressed(&self, src: &[u8], width: usize, height: usize, dummy: bool) -> Result<PixU16> {

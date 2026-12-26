@@ -32,52 +32,23 @@ impl Binding {
     }
 }
 
-fn fingerprint(id: String, info: &std::fs::Metadata) -> Option<String> {
-    let modified = openroom_catalog::unix_nanos(info.modified().ok()?);
-    let birth = info.created().ok().map(openroom_catalog::unix_nanos);
-    Some(format!("{id}:{}:{modified}:{birth:?}", info.len()))
-}
-
-#[cfg(windows)]
 pub(crate) fn file_id(path: &Path) -> Option<String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx},
-    };
-    let file = File::open(path).ok()?;
-    let mut info = FILE_ID_INFO::default();
-    // The handle stays open through the call; unsupported volumes simply cannot reuse previews.
-    unsafe {
-        GetFileInformationByHandleEx(
-            HANDLE(file.as_raw_handle()),
-            FileIdInfo,
-            (&raw mut info).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        )
-        .ok()?;
-    }
-    let id = u128::from_le_bytes(info.FileId.Identifier);
-    if id == 0 || info.VolumeSerialNumber == 0 {
-        return None;
-    }
-    fingerprint(
-        format!("win:{}:{id}", info.VolumeSerialNumber),
-        &file.metadata().ok()?,
-    )
-}
-
-#[cfg(unix)]
-pub(crate) fn file_id(path: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let info = std::fs::metadata(path).ok()?;
-    if info.ino() == 0 {
-        return None;
-    }
-    fingerprint(format!("unix:{}:{}", info.dev(), info.ino()), &info)
+    let version = openroom_media::FileVersion::read(path).ok()?;
+    let (volume, index) = version.id?;
+    // Keep existing bindings valid across moves: renames can change ctime.
+    let system = if cfg!(windows) { "win" } else { "unix" };
+    let modified = openroom_catalog::unix_nanos(version.modified);
+    let birth = version.created.map(openroom_catalog::unix_nanos);
+    Some(format!("{system}:{volume}:{index}:{}:{modified}:{birth:?}", version.bytes))
 }
 
 impl Store {
+    pub(crate) fn restore(&self, catalog: &mut Catalog, report: &mut RelinkReport, cache: &Path) -> Result<()> {
+        let _workspace = self.workspace.write().unwrap();
+        catalog.confirm_restorations(report)?;
+        self.finish_trash_cleanup(catalog, cache, false)
+    }
+
     pub(crate) fn relink_folder(
         &self,
         catalog: &mut Catalog,
@@ -101,15 +72,7 @@ impl Store {
         {
             return None;
         }
-        let render = openroom_develop::RENDER_VERSION;
-        let raw = openroom_media::is_raw(path);
-        if raw {
-            if images.render_version != format!("{}-raw-library-v1", openroom_develop::RAW_RENDER_VERSION)
-                || !(images.raw_developed || images.camera_fallback)
-            {
-                return None;
-            }
-        } else if images.render_version != render {
+        if images.outdated(openroom_media::is_raw(path)) {
             return None;
         }
         let complete = |bound, bytes, crc| {

@@ -27,11 +27,11 @@ export function curveValue(x: number, points: Point[], second = secondDerivative
   return Math.max(0, Math.min(1, a * points[i][1] + b * points[i + 1][1]
     + ((a * a * a - a) * second[i] + (b * b * b - b) * second[i + 1]) * width * width / 6));
 }
-export function createToneCurve({ get, begin, change, end, edit, blocked }: { get(): Settings | null; begin(): void; change: (fn: (settings: Settings) => void) => void; end(): void; edit: Edit; blocked(): boolean }) {
+export function createToneCurve({ get, change, end, edit, blocked }: { get(): Settings | null; change: (fn: (settings: Settings) => void) => void; end(): void; edit: Edit; blocked(): boolean }) {
   const svg = document.querySelector<SVGSVGElement>(".tone-curve")!;
   const handles = createView($('curve-handles'));
-  let selected = 0,
-    dragging = false;
+  let selected = 0;
+  let drag: {pointerId: number; settings: Settings} | null = null;
   let copiedCurve: { values: number[]; points: Point[] } | null = null;
   const channel = () => Number($("develop-curve-channel").value);
   function points(): Point[] {
@@ -104,7 +104,8 @@ export function createToneCurve({ get, begin, change, end, edit, blocked }: { ge
     draw();
   }
   svg.onpointerdown = (event) => {
-    if (blocked() || !get()) return;
+    const settings = get();
+    if (event.button !== 0 || !event.isPrimary || drag || blocked() || !settings) return;
     event.preventDefault();
     svg.focus();
     const p = coordinates(event),
@@ -112,13 +113,9 @@ export function createToneCurve({ get, begin, change, end, edit, blocked }: { ge
     const nearest = values.findIndex(
       (v) => Math.hypot(v[0] - p[0], v[1] - p[1]) < 0.045,
     );
-    begin();
     if (nearest >= 0) selected = nearest;
     else {
-      if (values.length >= 32) {
-        end();
-        return;
-      }
+      if (values.length >= 32) return;
       const close = values.findIndex((v) => Math.abs(v[0] - p[0]) < 0.003);
       if (close >= 0) selected = close;
       else {
@@ -128,19 +125,18 @@ export function createToneCurve({ get, begin, change, end, edit, blocked }: { ge
         store(values);
       }
     }
-    dragging = true;
+    drag = {pointerId: event.pointerId, settings};
     svg.setPointerCapture(event.pointerId);
     draw();
   };
   svg.onpointermove = (event) => {
-    if (dragging) move(...coordinates(event));
+    if (drag?.pointerId === event.pointerId && drag.settings === get()) move(...coordinates(event));
   };
-  svg.onpointerup = svg.onpointercancel = () => {
-    if (dragging) {
-      dragging = false;
-      end();
-      draw();
-    }
+  svg.onpointerup = svg.onpointercancel = svg.onlostpointercapture = (event) => {
+    if (drag?.pointerId !== event.pointerId) return;
+    const current = drag.settings === get();
+    drag = null;
+    if (current) end();
   };
   function remove() {
     const values = points();
@@ -163,7 +159,6 @@ export function createToneCurve({ get, begin, change, end, edit, blocked }: { ge
       event.stopPropagation();
       const p = points()[selected],
         step = (event.shiftKey ? 10 : 1) / 255;
-      begin();
       move(
         p[0] +
           (event.key === "ArrowRight"
@@ -216,7 +211,6 @@ export function createToneCurve({ get, begin, change, end, edit, blocked }: { ge
   for (const id of ["curve-input", "curve-output"])
     $(id).onchange = () => {
       if (blocked()) return;
-      begin();
       move(
         Number($("curve-input").value) / 255,
         Number($("curve-output").value) / 255,

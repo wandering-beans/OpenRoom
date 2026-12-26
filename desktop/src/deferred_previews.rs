@@ -113,7 +113,7 @@ fn drain_pending(state: &AppState, updated: impl Fn(i64)) -> anyhow::Result<Opti
     let mut deferred = None;
     let mut retried = false;
     let mut selection = state.library.updates.active.load(Ordering::SeqCst);
-    let catalog = Catalog::open(&state.db)?;
+    let catalog = Catalog::open_existing(&state.db)?;
     loop {
         let mut worker = state.library.updates.worker.lock().unwrap();
         let active = state.library.updates.active.load(Ordering::SeqCst);

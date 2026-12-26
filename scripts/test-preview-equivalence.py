@@ -11,11 +11,11 @@ import subprocess
 
 
 @contextmanager
-def worker(binary):
+def worker(binary, *, threads=4):
     process = subprocess.Popen(
         [str(binary.resolve()), '--rtengine-resident'], stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        env={**os.environ, 'OMP_NUM_THREADS': '4', 'OMP_MAX_ACTIVE_LEVELS': '1'},
+        env={**os.environ, 'OMP_NUM_THREADS': str(threads), 'OMP_MAX_ACTIVE_LEVELS': '1'},
     )
     try:
         yield process
@@ -24,7 +24,8 @@ def worker(binary):
         process.wait(timeout=10)
 
 
-def render(process, source, bound, settings, *, region=None, shared_draft=False):
+def request_frame(process, source, bound, settings, *, region=None, shared_draft=False,
+                  prepare=False, camera_saturation=None):
     timed_out = threading.Event()
     def timeout():
         timed_out.set()
@@ -37,16 +38,23 @@ def render(process, source, bound, settings, *, region=None, shared_draft=False)
             request['region'] = region
         if shared_draft:
             request['shared_draft'] = True
+        if prepare:
+            request['prepare'] = True
+        if camera_saturation is not None:
+            request['camera_saturation'] = camera_saturation
         process.stdin.write(json.dumps(request).encode() + b'\n')
         process.stdin.flush()
-        header = json.loads(process.stdout.readline())
+        line = process.stdout.readline()
+        if not line:
+            raise RuntimeError(f'{process.args[0]} stopped while rendering {source.name} at {bound}px')
+        header = json.loads(line)
         assert not header.get('error'), header
-        info = header['info']
+        info = header['base' if prepare else 'info']
         assert 0 < info['width'] * info['height'] <= 120000000
-        assert header['bytes'] == info['width'] * info['height'] * 4
+        assert header['bytes'] == info['width'] * info['height'] * (16 if prepare else 4)
         pixels = process.stdout.read(header['bytes'])
         assert len(pixels) == header['bytes'], 'Truncated resident preview'
-        return info, pixels
+        return header, pixels
     finally:
         timer.cancel()
         timer.join()
@@ -54,12 +62,47 @@ def render(process, source, bound, settings, *, region=None, shared_draft=False)
             raise TimeoutError(f'Resident preview exceeded 120 seconds: {source.suffix}, bound={bound}, {settings}')
 
 
+def render(process, source, bound, settings, **options):
+    header, pixels = request_frame(process, source, bound, settings, **options)
+    return header['info'], pixels
+
+
+def compare_raw_layout(before, after, photos, bounds):
+    """Compare two different demosaicers. Pixel equivalence remains the default test."""
+    for source in photos:
+        for bound in bounds:
+            old, a = request_frame(before, source, bound, {})
+            new, b = request_frame(after, source, bound, {})
+            for key in ('source_width', 'source_height', 'width', 'height', 'lens_profiles', 'auto_ca_supported'):
+                expected, actual = old['base'].get(key), new['base'].get(key)
+                assert actual == expected, (source.name, bound, key, expected, actual)
+            for key in ('width', 'height'):
+                assert old['info'][key] == new['info'][key], (source.name, bound, key)
+            assert len(a) == len(b)
+            # Sample the centers of an evenly spaced grid. Exclude alpha.
+            width, height = new['info']['width'], new['info']['height']
+            step = max(1, bound // 256)
+            errors = []
+            for y in range(min(step // 2, height - 1), height, step):
+                for x in range(min(step // 2, width - 1), width, step):
+                    pos = (y * width + x) * 4
+                    errors.extend(abs(a[i] - b[i]) for i in range(pos, pos + 3))
+            print(json.dumps(dict(source=source.name, bound=bound, size=[width, height],
+                                  mean_rgb_error=round(sum(errors) / len(errors), 3))), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('before', type=Path)
     parser.add_argument('after', type=Path)
     parser.add_argument('photos', type=Path, nargs='+')
+    parser.add_argument('--compare-raw-layout', action='store_true',
+                        help='Require matching RAW dimensions, lens profiles and CA support. Report RGB differences.')
+    parser.add_argument('--bound', action='append', type=int, choices=(384, 1600, 4096),
+                        help='Limit RAW layout comparison to this size. Can be repeated.')
     args = parser.parse_args()
+    if args.bound and not args.compare_raw_layout:
+        parser.error('--bound requires --compare-raw-layout')
     detail = {'version': 1, 'exposure': .5, 'contrast': 12, 'highlights': -25,
               'shadows': 20, 'vibrance': 15, 'sharpen': 40, 'noise_luma': 15,
               'noise_color': 10, 'texture': 15, 'clarity': 10}
@@ -72,6 +115,8 @@ def main():
         {**detail, 'crop': [.1, .1, .8, .8], 'angle': 3},
     ]
     with worker(args.before) as before, worker(args.after) as after:
+        if args.compare_raw_layout:
+            return compare_raw_layout(before, after, args.photos, args.bound or (384, 1600, 4096))
         for source in args.photos:
             original = hashlib.sha256(source.read_bytes()).digest()
             for bound in [1600, 0]:

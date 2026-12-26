@@ -155,6 +155,12 @@ module.exports = async function testReview(page) {
   await page.locator('.film-tile').nth(4).click({modifiers:['Shift']});
   await page.keyboard.press('n'); await loaded();
   assert.equal(await page.locator('.review-card').count(), 5);
+  assert.ok(await page.evaluate(() => {
+    const message = document.querySelector('#review-message');
+    const first = message.firstChild;
+    window.listeners['library-preview-updated']({payload:1987});
+    return first === message.firstChild;
+  }), 'an unrelated preview arriving must not redraw Survey');
   const before = await page.locator('.review-card').allInnerTexts();
   await card(2).locator('button').filter({hasText:'候補から外す'}).click();
   assert.equal(await page.locator('.review-card').count(), 4);

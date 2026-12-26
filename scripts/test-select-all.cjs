@@ -54,6 +54,20 @@ module.exports = async function testSelectAll(page, url) {
   await page.waitForFunction(() => document.querySelector('#selection-count').textContent.includes('2000枚選択'));
   assert.equal(await page.locator('#error').isVisible(), false);
 
+  // A newer selection in the same folder also supersedes the pending select-all.
+  await start();
+  await page.locator('.film-tile.active-photo').click();
+  const initialWidth = await page.locator('#filmstrip-track').evaluate(track => track.offsetWidth);
+  await page.evaluate(() => { window.holdSearchPage = true; });
+  await page.keyboard.press('Control+a');
+  await page.waitForFunction(() => window.releaseSearchPage);
+  await page.keyboard.press('ArrowRight');
+  await page.waitForFunction(() => document.querySelector('#view-title').textContent === 'photo-0001.jpeg');
+  await page.evaluate(() => window.releaseSearchPage());
+  await page.waitForFunction(width => document.querySelector('#filmstrip-track').offsetWidth > width, initialWidth);
+  assert.match(await page.textContent('#selection-count'), /\b1枚選択/);
+  assert.equal(await page.evaluate(() => calls.filter(c => c.command === 'search' && c.args.cursor).length), 1);
+
   // Switching folders while a page is in flight must not select the new folder's photos.
   await start();
   await page.locator('.film-tile.active-photo').click();

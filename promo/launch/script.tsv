@@ -1,0 +1,52 @@
+15	Introducing OpenRoom.	OpenRoomをご紹介します。
+20	A free, open source photo editor.	無料で使える、オープンソースの写真編集ソフトです。
+24.5	Bring a whole shoot into view.	撮影した写真を一覧で。
+28	Move from a contact sheet to a single frame.	気になる一枚を、大きく表示。
+32.5	Develop your raw files, and keep the originals right where they are.	元のファイルをそのまま残して、RAWを現像できます。
+40.5	Connect an AI app to OpenRoom with M C P.	MCPで、AIアプリとOpenRoomをつなぎます。
+46	Your assistant can search the catalog and make edits in OpenRoom.	AIがカタログを検索し、OpenRoomで写真を編集できます。
+52	Enable the server in Preferences.	環境設定でMCPサーバーをオンに。
+55.5	Use the address and token to connect an app you trust.	接続URLとトークンを使い、信頼できるアプリを接続します。
+62	Here's a set of photographs from the coast.	海辺で撮った写真から、候補を絞ります。
+66	One search brings up the four-star shots.	星4つで検索すると、候補が並びます。
+70.5	Two frames open side by side.	そのうちの2枚を並べて比較。
+74	Link the views and zoom in.	左右の表示を連動させて拡大します。
+78	Watch the line of light on the water.	水面に伸びる光に注目してください。
+82.5	This is the frame we'll develop.	この一枚を現像します。
+86	The assistant can try an edit without changing the saved settings.	AIは保存済みの設定を変えずに、仕上がりを試せます。
+92	First, a brighter exposure.	まずは露光量を上げた場合。
+96	Then, a gentler lift in the shadows, with the highlights pulled back.	次はハイライトを抑え、暗部を少し明るくします。
+102	Compare the previews.	2つの仕上がりを見比べます。
+106	Apply the one you prefer.	気に入ったほうを適用。
+109	The adjustments are right here in OpenRoom.	調整値はOpenRoomの画面で確認できます。
+114	And every slider is still yours to fine tune.	スライダーで細かく仕上げることもできます。
+121	After dark, look closer.	夜の写真を拡大してみましょう。
+125	This café was photographed at ISO thirty-two hundred.	このカフェの撮影感度はISO 3200。
+130	There's color noise in the shadows behind the glass.	ガラスの奥の暗い部分に、色ノイズが見えます。
+135	OpenRoom runs AI denoise on your computer.	OpenRoomのAIノイズ除去は、パソコン上で動作します。
+141	Here's the original, at one hundred percent.	元の写真を等倍で表示します。
+146	And here's the same detail after processing.	処理後の同じ場所です。
+152	Follow the edge of the window frame.	窓枠の輪郭をたどってみてください。
+156	The dark areas look smoother. The edges stay distinct.	暗部のざらつきが減り、輪郭はくっきり。
+162	Now take a look at these branches against the snow.	次は雪景色。細い枝に注目してください。
+168	Same camera. Same ISO. A different kind of detail.	同じカメラ、同じ感度でも、写る質感は違います。
+175	On the coast, there's a finer texture to preserve.	海辺の写真で残したいのは、水面の細かな質感です。
+181	At full strength, the sand looks much smoother.	強度100％では、砂浜がなめらかになります。
+186	At fifty-five percent, more of the texture comes through.	55％に下げると、細かな質感が戻ります。
+192	Switch between the two, right down to the individual pixels.	同じ場所を等倍で見比べて、強度を決めます。
+198	Save the result as a new sixteen bit D N G.	仕上がりは新しい16ビットのDNGファイルに保存。
+203	The original raw file stays alongside it.	元のRAWファイルも手元に残ります。
+211	One frame. Seven film looks.	一枚の写真に、7種類のフィルムルック。
+216	Each one brings its own color, contrast, and grain.	色もコントラストも、粒子の表情も変わります。
+224	In black and white, the light draws the lines.	モノクロでは、光と影が輪郭を描きます。
+230	In color, the warmth of the evening comes back.	色を戻すと、夕暮れのぬくもりがよみがえります。
+236	Grain has its own control.	粒子の強さは個別に調整できます。
+241	Bring it down to zero, and keep the color and tone.	粒子をゼロにして、色と階調だけを残せます。
+248	A final touch, in your own style.	最後のひと手間で、自分の色に。
+255	Carry that look across the series.	同じフィルムルックを、ほかの写真にも。
+260	Sync the look and grain, and leave each exposure alone.	露光量は変えずに、ルックと粒子だけをそろえます。
+267	Export the selection as JPEGs.	選んだ写真をまとめてJPEGで書き出します。
+272	Or choose PNG or TIFF.	PNGとTIFFも選べます。
+281	From the first selection to the final image.	写真選びから、最後の仕上げまで。
+287	Free and open source.	オープンソースで、無料です。
+292.6	Download OpenRoom for free today.	今すぐ無料でダウンロード

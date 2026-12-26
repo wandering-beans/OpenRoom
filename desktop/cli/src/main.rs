@@ -295,7 +295,11 @@ fn job_exit(job: &Value) -> u8 {
     }
 }
 
-async fn execute(session: &Session, command: Command) -> Result<(Value, u8), Failure> {
+async fn execute(
+    session: &Session,
+    command: Command,
+    args: Map<String, Value>,
+) -> Result<(Value, u8), Failure> {
     match command {
         Command::Tools => {
             let tools = session.list_all_tools().await.map_err(Failure::rpc)?;
@@ -311,7 +315,6 @@ async fn execute(session: &Session, command: Command) -> Result<(Value, u8), Fai
         }
         Command::Describe { tool } => Ok((json!(describe(session, &tool).await?), 0)),
         Command::Call(request) => {
-            let args = request.arguments().map_err(|e| Failure::message(2, e))?;
             if args.contains_key("expected_catalog")
                 && !session.peer_info().is_some_and(|info| {
                     info.capabilities
@@ -358,18 +361,21 @@ async fn execute(session: &Session, command: Command) -> Result<(Value, u8), Fai
     }
 }
 
-async fn run() -> Result<u8, Failure> {
-    let mut cli = Cli::parse();
+async fn run(mut cli: Cli) -> Result<u8, Failure> {
     if let Command::Direct(words) = cli.command {
         let prefix = [OsString::from("openroomctl"), OsString::from("call")];
         let mut direct = Cli::parse_from(prefix.into_iter().chain(words));
         direct.port = direct.port.or(cli.port);
         cli = direct;
     }
+    let args = match &cli.command {
+        Command::Call(request) => request.arguments().map_err(|e| Failure::message(2, e))?,
+        _ => Map::new(),
+    };
     let mut session = connect(cli.port)
         .await
         .map_err(|error| Failure::message(3, format!("{error:#}")))?;
-    let result = execute(&session, cli.command).await;
+    let result = execute(&session, cli.command, args).await;
     // A teardown error must not turn an acknowledged write into a request to retry it.
     let _ = session.close().await;
     let (value, exit) = result?;
@@ -380,7 +386,7 @@ async fn run() -> Result<u8, Failure> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    match run().await {
+    match run(Cli::parse()).await {
         Ok(code) => ExitCode::from(code),
         Err(failure) => {
             eprintln!("{}", failure.details);

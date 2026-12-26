@@ -685,9 +685,16 @@ pub fn plain_image_from_ifd(ifd: &IFD, rawsource: &RawSource) -> Result<RawImage
       let mut pixbuf = match (compression, ifd.data_mode()?) {
         (CompressionMethod::None, DataMode::Strips) => decode_strips::<f32>(rawsource, ifd, PackedDecompressor::new(bits, endian), dummy)?,
         (CompressionMethod::None, DataMode::Tiles) => decode_tiles::<f32>(rawsource, ifd, PackedDecompressor::new(bits, endian), dummy)?,
-        (CompressionMethod::Deflate, DataMode::Tiles) => {
+        (CompressionMethod::Deflate, layout) => {
           let predictor = fetch_tiff_tag!(ifd, TiffCommonTag::Predictor).force_u16(0);
-          decode_tiles::<f32>(rawsource, ifd, DeflateDecompressor::new(cpp, predictor, bits), dummy)?
+          if !matches!(predictor, 3 | 34894 | 34895) || !matches!(bits, 16 | 24 | 32) {
+            return Err(format!("Unsupported Deflate format: {bits} bits, predictor {predictor}").into());
+          }
+          let decoder = DeflateDecompressor::new(cpp, predictor, bits);
+          match layout {
+            DataMode::Strips => decode_strips::<f32>(rawsource, ifd, decoder, dummy)?,
+            DataMode::Tiles => decode_tiles::<f32>(rawsource, ifd, decoder, dummy)?,
+          }
         }
         _ => {
           return Err(RawlerError::DecoderFailed(format!(
@@ -734,7 +741,10 @@ where
   let width = fetch_tiff_tag!(raw, TiffCommonTag::ImageWidth).force_usize(0);
   let height = fetch_tiff_tag!(raw, TiffCommonTag::ImageLength).force_usize(0);
   let cpp = fetch_tiff_tag!(raw, TiffCommonTag::SamplesPerPixel).force_usize(0);
-  let rows_per_strip = raw.get_entry(TiffCommonTag::RowsPerStrip).map(|tag| tag.force_usize(0)).unwrap_or(height);
+  let rows_per_strip = raw.get_entry(TiffCommonTag::RowsPerStrip).map(|tag| tag.force_usize(0)).unwrap_or(height).min(height);
+  if rows_per_strip == 0 || strips.len() != height.div_ceil(rows_per_strip) {
+    return Err("Invalid RAW strip count".into());
+  }
   let line_width = width * cpp;
   // If we have a continous buffer, we can optimize decompression of multiple strips.
   if let Some(src) = cont

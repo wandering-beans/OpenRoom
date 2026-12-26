@@ -67,7 +67,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - name: macOS media prerequisites
-        run: brew install libheif pkgconf cmake ninja gtkmm3 fftw libiptcdata lensfun exiv2 little-cms2 libomp librsvg fmt libraw
+        run: brew install libheif pkgconf
       - name: Install the signed macOS update in a temporary catalog
         if: ${{ inputs.verify_mac_update }}
         env:
@@ -78,20 +78,17 @@ jobs:
         env:
           AE_RAW_PHOTO: ${{ runner.temp }}/raw-assets/Fujifilm - X-T2 - 14bit 14bit compressed (3_2).RAF
         run: >-
-          cargo test --locked --manifest-path crates/rtengine/Cargo.toml lens_profile_switch_is_reversible -- --ignored &&
-          cargo test --locked --manifest-path crates/rtengine/Cargo.toml fit_and_full_size_share_decoded_raw_without_changing_pixels -- --ignored
+          cargo test --locked --manifest-path crates/develop-core/Cargo.toml lens_profile_switch_is_reversible -- --ignored &&
+          cargo test --locked --manifest-path crates/develop-core/Cargo.toml fit_and_full_size_share_decoded_raw_without_changing_pixels -- --ignored
       - run: cargo test --manifest-path crates/media-core/Cargo.toml --locked -- --include-ignored
         env:
           AE_RAW_ASSETS: ${{ runner.temp }}/raw-assets
-      - run: python scripts/test-build-rtengine.py
-      - run: cargo test --manifest-path crates/rtengine/Cargo.toml --locked
-      - run: python scripts/test-rtengine-contract.py .tools/rtengine/build/libopenroom_rtengine.dylib
-      # On macOS, libtest's progress writes can race the native engine's stdout
-      # redirection on CI pipes. Only serialize the harness, not the renderer.
-      - run: cargo test --manifest-path crates/develop-core/Cargo.toml --locked -- --test-threads=1
+      - run: python scripts/test-camera-data.py
+      - run: cargo test --manifest-path crates/develop-core/Cargo.toml --locked
       - name: Verify RAW preview reuse after a folder rename
         run: |
           cargo build -p openroom-desktop -p openroomctl --locked
+          python scripts/test-raw-engine.py target/debug/openroom-desktop
           AE_TEST_EXECUTABLE="$PWD/target/debug/openroom-desktop" AE_PREVIEW_PHOTO="$(find "$RUNNER_TEMP/raw-assets" -name '*D2H*.NEF' -print -quit)" cargo test --manifest-path desktop/Cargo.toml --locked native_raw_relocation_counts -- --ignored
       - run: OPENROOM_TEST_CLI="$PWD/target/debug/openroomctl" cargo test -p openroom-desktop -p openroomctl --locked
       - name: Frontend regression tests
@@ -120,28 +117,15 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: desktop/package-lock.json
-      - uses: msys2/setup-msys2@v2
-        id: msys2
-        with:
-          msystem: UCRT64
-          update: true
-          pacboy: >-
-            gcc:p cmake:p ninja:p pkgconf:p gtkmm3:p lcms2:p fftw:p
-            lensfun:p libiptcdata:p exiv2:p fmt:p libraw:p
       - name: Configure native toolchains
         run: |
-          # Cargo's test executable may live outside target/debug/deps on newer toolchains.
-          "$env:GITHUB_WORKSPACE/.tools/rtengine/build-windows-x86_64" >> $env:GITHUB_PATH
-          "OPENROOM_MSYS2_PREFIX=${{ steps.msys2.outputs.msys2-location }}/ucrt64" >> $env:GITHUB_ENV
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
           & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install 'libheif[aom]:x64-windows-static-md'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $fxc) { throw 'Windows SDK shader compiler is missing' }
           "FXC=$($fxc.FullName)" >> $env:GITHUB_ENV
-      - run: python scripts/test-build-rtengine.py
-      - run: cargo test --manifest-path crates/rtengine/Cargo.toml --locked
-      - run: python scripts/test-rtengine-contract.py .tools/rtengine/build-windows-x86_64/openroom_rtengine.dll
+      - run: python scripts/test-camera-data.py
       - run: cargo test --manifest-path crates/develop-core/Cargo.toml --locked
       - run: cargo test --manifest-path crates/develop-core/Cargo.toml --locked --no-default-features
       - run: python scripts/fetch-media-fixtures.py "${{ runner.temp }}/raw-assets"
@@ -149,8 +133,8 @@ jobs:
         env:
           AE_RAW_PHOTO: ${{ runner.temp }}/raw-assets/Fujifilm - X-T2 - 14bit 14bit compressed (3_2).RAF
         run: >-
-          cargo test --locked --manifest-path crates/rtengine/Cargo.toml lens_profile_switch_is_reversible -- --ignored &&
-          cargo test --locked --manifest-path crates/rtengine/Cargo.toml fit_and_full_size_share_decoded_raw_without_changing_pixels -- --ignored
+          cargo test --locked --manifest-path crates/develop-core/Cargo.toml lens_profile_switch_is_reversible -- --ignored &&
+          cargo test --locked --manifest-path crates/develop-core/Cargo.toml fit_and_full_size_share_decoded_raw_without_changing_pixels -- --ignored
       - run: cargo test --manifest-path crates/media-core/Cargo.toml --locked -- --include-ignored
         env:
           AE_RAW_ASSETS: ${{ runner.temp }}/raw-assets
@@ -162,6 +146,7 @@ jobs:
         run: |
           $env:OPENROOM_TEST_CLI = (Resolve-Path target/debug/openroomctl.exe).Path
           cargo test -p openroom-desktop -p openroomctl --locked
+      - run: python scripts/test-raw-engine.py target/debug/openroom-desktop.exe
       - run: python scripts/test-highlight-recovery.py target/debug/openroom-desktop.exe
       - run: python scripts/test-ai-denoise-worker.py target/debug/openroom-desktop.exe
       - name: Verify RAW preview reuse after a folder rename

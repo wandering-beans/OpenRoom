@@ -180,10 +180,10 @@ fn every_slider_changes_pixels_round_trips_and_matches_cpu() {
         let restored: Settings = serde_json::from_str(&after.catalog_recipe().unwrap()).unwrap();
         assert_eq!(restored, after, "{name}: saved recipe changed");
         let baseline =
-            preview_pixels(&process(false, Cow::Borrowed(&working), &before, &|| false).unwrap());
+            preview_pixels(&process(false, Cow::Borrowed(&working), &before, None).unwrap());
         let cpu =
-            preview_pixels(&process(false, Cow::Borrowed(&working), &after, &|| false).unwrap());
-        let gpu_float = process(true, Cow::Borrowed(&working), &after, &|| false).unwrap();
+            preview_pixels(&process(false, Cow::Borrowed(&working), &after, None).unwrap());
+        let gpu_float = process(true, Cow::Borrowed(&working), &after, None).unwrap();
         assert!(
             gpu_float.as_raw().iter().all(|v| v.is_finite()),
             "{name}: non-finite result"

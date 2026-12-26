@@ -22,9 +22,6 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         CREATE TRIGGER IF NOT EXISTS color_preview_changed AFTER UPDATE OF stamp,data ON library_previews WHEN OLD.stamp!=NEW.stamp OR NEW.data IS NULL BEGIN
             UPDATE library_previews SET palette=NULL WHERE item_id=NEW.item_id;
         END;
-        CREATE TRIGGER IF NOT EXISTS color_source_changed AFTER UPDATE OF identity,size,modified ON items WHEN OLD.identity!=NEW.identity OR OLD.size!=NEW.size OR OLD.modified!=NEW.modified BEGIN
-            UPDATE library_previews SET palette=NULL WHERE item_id=NEW.id;
-        END;
         CREATE TRIGGER IF NOT EXISTS color_edit_added AFTER INSERT ON develop_edits BEGIN
             UPDATE library_previews SET palette=NULL WHERE item_id=NEW.item_id;
         END;

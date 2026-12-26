@@ -31,7 +31,7 @@ fn fixture() -> WorkingImage {
 #[test]
 fn film_base_neutralizes_the_scan_in_preview_and_export() {
     let mut scan = fixture();
-    scan.info.source_kind = "rtengine-raw-linear".into();
+    scan.info.source_kind = "raw-linear-srgb".into();
     scan.info.camera_saturation = Some(1.3);
     let base = [210u8, 146, 89];
     let linear = base.map(|v| ((f32::from(v) / 255. + 0.055) / 1.055).powf(2.4));
@@ -472,7 +472,6 @@ fn texture_changes_medium_detail_at_preview_and_full_size_without_tinting() {
         );
     }
 }
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
 #[test]
 fn native_adjustments_have_an_effect_and_are_deterministic() {
     let directory = tempfile::tempdir().unwrap();
@@ -489,7 +488,6 @@ fn native_adjustments_have_an_effect_and_are_deterministic() {
     .unwrap();
     assert_adjustments(&engine::prepare(&source, 0).unwrap());
 }
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
 #[test]
 fn lens_corrections_match_preview_and_export_without_changing_original() {
     let directory = tempfile::tempdir().unwrap();
@@ -1067,32 +1065,37 @@ fn mask_order_and_monochrome_survive_storage_and_export() {
 }
 #[test]
 fn brush_rasterization_matches_geometry_and_supports_erase() {
-    let mut mask = linear_mask();
-    let shape = &mut mask.shapes[0];
-    shape.kind = "brush".into();
-    shape.radius = 0.15;
-    shape.points = vec![[0.1, 0.2], [0.9, 0.6]];
     let base = fixture();
-    let weights = mask.weights(&base.pixels, [0., 0., 1., 1.], 40. / 30.);
-    for y in 0..30 {
-        for x in 0..40 {
-            let expected = mask.weight(
-                (x as f32 + 0.5) / 40.,
-                (y as f32 + 0.5) / 30.,
-                [0.; 3],
-                40. / 30.,
-            );
-            assert!((weights[(y * 40 + x) as usize] - expected).abs() < 1e-5);
+    for (radius, points) in [
+        (0.15, vec![[0.1, 0.2], [0.9, 0.6]]),
+        (0.03, vec![[0.95, 0.05], [0.13, 0.9], [0.13, 0.3], [0.8, 0.3]]),
+        (0.06, vec![[0.4, 0.6]]),
+    ] {
+        let mut mask = linear_mask();
+        mask.shapes[0].kind = "brush".into();
+        mask.shapes[0].radius = radius;
+        mask.shapes[0].points = points;
+        let weights = mask.weights(&base.pixels, [0., 0., 1., 1.], 40. / 30.);
+        for y in 0..30 {
+            for x in 0..40 {
+                let expected = mask.weight(
+                    (x as f32 + 0.5) / 40.,
+                    (y as f32 + 0.5) / 30.,
+                    [0.; 3],
+                    40. / 30.,
+                );
+                assert!((weights[(y * 40 + x) as usize] - expected).abs() < 1e-5);
+            }
         }
+        let mut erased = mask.shapes[0].clone();
+        erased.operation = "subtract".into();
+        mask.shapes.push(erased);
+        assert!(
+            mask.weights(&base.pixels, [0., 0., 1., 1.], 40. / 30.)
+                .iter()
+                .all(|value| *value <= 0.251)
+        );
     }
-    let mut erased = mask.shapes[0].clone();
-    erased.operation = "subtract".into();
-    mask.shapes.push(erased);
-    assert!(
-        mask.weights(&base.pixels, [0., 0., 1., 1.], 40. / 30.)
-            .iter()
-            .all(|value| *value <= 0.251)
-    );
 }
 #[test]
 fn sharpening_detail_does_not_change_texture_when_sharpening_is_off() {
@@ -1508,7 +1511,6 @@ fn raster_metadata_reference_is_neutral_and_survives_recipe_storage() {
     }
 }
 
-#[cfg(all(desktop_rtengine, feature = "rtengine"))]
 #[test]
 fn jpeg_makernote_temperature_ignores_unused_auto_wb_values_and_bad_metadata() {
     use image::ImageEncoder;
@@ -1551,7 +1553,7 @@ fn jpeg_makernote_temperature_ignores_unused_auto_wb_values_and_bad_metadata() {
             .encode(&[128; 40 * 30 * 3], 40, 30, image::ExtendedColorType::Rgb8)
             .unwrap();
         assert_eq!(
-            openroom_rtengine::raster_temperature(&path).unwrap(),
+            openroom_media::metadata::raster_temperature(&path).unwrap(),
             expected
         );
         if name != "damaged" {

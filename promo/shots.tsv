@@ -1,0 +1,13 @@
+開始秒	終了秒	カット	素材	英語ナレーション	日本語字幕	映像と音
+0	4	波打ち際	stills/4440999-135	Can you hear a photograph?	写真から、音が聞こえる？	水面すれすれの映像で始める。波の音をシャッター音で断ち、白い波頭を静止させる。
+4	9	ライブラリ	grid	Back home, I open the whole shoot in OpenRoom.	家に帰り、写真をOpenRoomで開く。	波の写真から引くと、一覧の2枚目に収まる。低いビートに合わせて、15枚目と16枚目に寄る。
+9	14	連写を比較	compare	These two are a fraction of a second apart.	この2枚の差は、ほんの一瞬。	2枚を左右に並べる。右の写真でサーファーの手が波の上に出たところに寄る。
+14	18	星をつける	rated	This one. Look at the spray.	これだ。このしぶき。	右の一枚を大きく映す。短いクリック音とともに星が5つ点灯する。
+18	23	露光量	exposure	A little more light.	もう少し、明るく。	現像画面へ。右の露光量を0から＋0.65まで動かし、水面の反射を見せる。
+23	29	波の陰影	shadows	Now I can see the curve of the wave.	波のうねりが見えてきた。	ハイライトを−42、シャドウを＋48に。右のスライダーから、波の暗い部分へゆっくり寄る。
+29	34	モノクロ	bw	In black and white, the spray looks like silver.	白黒にすると、しぶきが銀色に光る。	左のフィルムルックでTRI-X 400を選ぶ。低音を引き、きらめくしぶきに高い音を重ねる。
+34	39	夕暮れの色	color	But that evening, it was gold.	あの夕方は、金色だった。	同じ構図のままGOLD 200に切り替える。色が戻る瞬間に音楽が広がる。
+39	44	現像前と現像後	split	—	—	一枚の写真を左右に分け、左に現像前、右に現像後を映す。境目をまたいで波の質感を見せ、声と字幕を休ませる。
+44	50	書き出し	export	I export a JPEG and keep the original untouched.	元の写真を残して、JPEGで書き出す。	書き出し画面で形式と出力ファイル名を映す。プレビューの写真が画面いっぱいに広がる。
+50	56	波音が戻る	finish	There it is. The sound of that wave.	聞こえる。あの波の音だ。	完成した写真を静止したまま見せる。音楽を止め、冒頭で途切れた波音だけを戻す。
+56	60	ロゴ	logo	OpenRoom.	OpenRoom	黒に切り替え、中央に公式ロゴを浮かべる。製品名の字幕はロゴで兼ね、波音を残して終える。

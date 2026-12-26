@@ -5,16 +5,15 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [features]
-default = ["rtengine", "metal", "direct3d", "vulkan"]
+default = ["metal", "direct3d", "vulkan"]
 direct3d = []
 vulkan = []
 metal = []
-rtengine = ["dep:openroom-rtengine"]
-
-[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
-openroom-rtengine = { path = "../rtengine", optional = true }
 
 [dependencies]
+rawler = { path = "../../native/rawler", features = ["ticoraw"] }
+flate2 = "1"
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 anyhow = "1"
 openroom-media = { path = "../media-core" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
@@ -25,6 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
+ticoraw = "0.2"
 imageproc = { version = "0.27", default-features = false, features = ["rayon"] }
 tempfile = "3"
 

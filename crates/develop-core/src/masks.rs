@@ -114,6 +114,11 @@ impl Mask {
         }
     }
 
+    #[cfg(any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "windows", feature = "direct3d"),
+        all(target_os = "linux", feature = "vulkan")
+    ))]
     pub(crate) fn needs_projection(&self, current: MaskSpace) -> bool {
         self.any_space(&|s| s != current)
     }
@@ -243,7 +248,7 @@ impl Mask {
         Ok(())
     }
     pub fn weights(&self, pixels: &image::Rgba32FImage, crop: [f32; 4], aspect: f32) -> Vec<f32> {
-        self.weights_in(pixels, crop, aspect, None, None)
+        self.weights_in(pixels, crop, aspect, None, None, 0..pixels.height())
     }
 
     pub(crate) fn canvas_weights(
@@ -253,9 +258,10 @@ impl Mask {
         current: MaskSpace,
         canvas: (u32, u32),
         viewport: Option<[u32; 4]>,
+        rows: std::ops::Range<u32>,
     ) -> Vec<f32> {
         let (w, h) = (canvas.0 as f32, canvas.1 as f32);
-        self.weights_in(pixels, crop, w / h, Some((current, w, h)), viewport)
+        self.weights_in(pixels, crop, w / h, Some((current, w, h)), viewport, rows)
     }
 
     fn weights_in(
@@ -265,10 +271,13 @@ impl Mask {
         aspect: f32,
         view: Option<(MaskSpace, f32, f32)>,
         viewport: Option<[u32; 4]>,
+        rows: std::ops::Range<u32>,
     ) -> Vec<f32> {
         use rayon::prelude::*;
-        let (width, height) = pixels.dimensions();
-        let [left, top, full_w, full_h] = viewport.unwrap_or([0, 0, width, height]);
+        let width = pixels.width();
+        let height = rows.end - rows.start;
+        let [left, top, full_w, full_h] = viewport.unwrap_or([0, 0, width, pixels.height()]);
+        let top = top + rows.start;
         let mut combined = vec![0f32; width as usize * height as usize];
         if combined.is_empty() {
             return combined;
@@ -278,7 +287,7 @@ impl Mask {
                 *total = shape.combine(*total, weight, index);
             };
             if let Some(group) = &shape.group {
-                let selection = group.weights_in(pixels, crop, aspect, view, viewport);
+                let selection = group.weights_in(pixels, crop, aspect, view, viewport, rows.clone());
                 combined
                     .par_iter_mut()
                     .zip(selection)
@@ -326,39 +335,34 @@ impl Mask {
                     });
             } else if shape.kind == "brush" {
                 let mut weights = vec![0f32; combined.len()];
-                // Rasterize each segment only inside its brush footprint, rather than
-                // searching every stroke for every output pixel (O(pixels*points)).
-                let mut segment = shape.clone();
-                segment.points = vec![[0.; 2]; 2];
-                for (i, start) in shape.points.iter().enumerate() {
-                    let end = shape.points.get(i + 1).unwrap_or(start);
-                    let rx = shape.radius / aspect;
-                    let x0 = (((start[0].min(end[0]) - rx - crop[0]) / crop[2] * full_w as f32)
-                        .floor()
-                        .max(0.) as u32)
-                        .saturating_sub(left).min(width);
-                    let x1 = (((start[0].max(end[0]) + rx - crop[0]) / crop[2] * full_w as f32)
-                        .ceil()
-                        .max(0.) as u32)
-                        .saturating_sub(left).min(width);
-                    let y0 = (((start[1].min(end[1]) - shape.radius - crop[1]) / crop[3]
-                        * full_h as f32)
-                        .floor()
-                        .max(0.) as u32)
-                        .saturating_sub(top).min(height);
-                    let y1 = (((start[1].max(end[1]) + shape.radius - crop[1]) / crop[3]
-                        * full_h as f32)
-                        .ceil()
-                        .max(0.) as u32)
-                        .saturating_sub(top).min(height);
-                    segment.points[0] = *start;
-                    segment.points[1] = *end;
-                    for y in y0..y1 {
-                        for x in x0..x1 {
+                // Restrict each scanline to the stroke between y-radius and y+radius.
+                // For a diagonal stroke its full bounding box is mostly empty.
+                let span = |a: f32, b: f32, radius: f32, axis: usize| {
+                    let (offset, full, size) = if axis == 0 {
+                        (left, full_w, width)
+                    } else {
+                        (top, full_h, height)
+                    };
+                    let scale = |v| (v - crop[axis]) / crop[axis + 2] * full as f32;
+                    let clip = |v: f32| (v as u32).saturating_sub(offset).min(size);
+                    clip(scale(a.min(b) - radius).floor())..clip(scale(a.max(b) + radius).ceil())
+                };
+                let radius = shape.radius;
+                for (i, &a) in shape.points.iter().enumerate() {
+                    let b = shape.points.get(i + 1).copied().unwrap_or(a);
+                    let dy = b[1] - a[1];
+                    let x_at = |y: f32| a[0] + (b[0] - a[0]) * ((y - a[1]) / dy).clamp(0., 1.);
+                    for y in span(a[1], b[1], radius, 1) {
+                        let ny = crop[1] + ((top + y) as f32 + 0.5) / full_h as f32 * crop[3];
+                        let (x0, x1) = if dy.abs() <= radius {
+                            (a[0], b[0])
+                        } else {
+                            (x_at(ny - radius), x_at(ny + radius))
+                        };
+                        for x in span(x0, x1, radius / aspect, 0) {
                             let nx = crop[0] + ((left + x) as f32 + 0.5) / full_w as f32 * crop[2];
-                            let ny = crop[1] + ((top + y) as f32 + 0.5) / full_h as f32 * crop[3];
                             let slot = &mut weights[(y * width + x) as usize];
-                            *slot = slot.max(segment.weight(nx, ny, [0.; 3], aspect));
+                            *slot = slot.max(shape.brush_weight(&[a, b], nx, ny, aspect));
                         }
                     }
                 }
@@ -380,7 +384,7 @@ impl Mask {
                                 + (left + x as u32) as f32 / full_w as f32 * crop[2]
                                 + 0.5 / full_w as f32 * crop[2];
                             let rgb = if needs_color {
-                                let offset = (y * width as usize + x) * 4;
+                                let offset = ((rows.start as usize + y) * width as usize + x) * 4;
                                 let pixel = &pixels.as_raw()[offset..offset + 3];
                                 [pixel[0], pixel[1], pixel[2]].map(crate::color::srgb)
                             } else {
@@ -528,6 +532,54 @@ impl Shape {
         }
     }
 }
+
+// Read the unmodified pixels for one local filter. The previous band has
+// already been blended in place, so keep its bottom rows for the next blur.
+pub(crate) fn detail_input(
+    pixels: &image::Rgba32FImage,
+    weights: &[f32],
+    rows: std::ops::Range<u32>,
+    halo: u32,
+    previous: &mut Vec<f32>,
+) -> Option<(u32, u32, image::Rgba32FImage)> {
+    let (width, height) = pixels.dimensions();
+    let (mut left, mut top, mut right, mut bottom) = (width, rows.end, 0, rows.start);
+    for (y, row) in rows.clone().zip(weights.chunks_exact(width as usize)) {
+        if let Some(x) = row.iter().position(|&w| w != 0.) {
+            left = left.min(x as u32);
+            right = right.max(row.iter().rposition(|&w| w != 0.).unwrap() as u32 + 1);
+            top = top.min(y);
+            bottom = y + 1;
+        }
+    }
+    if right == 0 {
+        previous.clear();
+        return None;
+    }
+    let x = left.saturating_sub(halo);
+    let y = top.saturating_sub(halo);
+    let w = (right + halo).min(width) - x;
+    let h = (bottom + halo).min(height) - y;
+    let stride = width as usize * 4;
+    let mut input = crate::crop_pixels(pixels, [x, y, w, h]);
+    if y < rows.start && !previous.is_empty() {
+        let start = previous.len() - (rows.start - y) as usize * stride;
+        for (src, dst) in previous[start..].chunks_exact(stride)
+            .zip(input.as_mut().chunks_exact_mut(w as usize * 4))
+        {
+            let col = x as usize * 4;
+            dst.copy_from_slice(&src[col..col + dst.len()]);
+        }
+    }
+    previous.clear();
+    if rows.end < height && bottom > rows.end - halo {
+        // Every non-final band is at least one halo high.
+        let end = rows.end as usize * stride;
+        previous.extend_from_slice(&pixels.as_raw()[end - halo as usize * stride..end]);
+    }
+    Some((x, y, input))
+}
+
 pub(crate) fn transform(settings: &Settings) -> ColorTransform {
     ColorTransform::new(settings)
 }
@@ -572,13 +624,8 @@ mod tests {
         assert!(settings.can_render_region());
     }
 
-    #[test]
-    fn combined_weights_match_scalar_selection_with_crop_color_and_inversion() {
-        let pixels = image::Rgba32FImage::from_fn(37, 23, |x, y| {
-            image::Rgba([x as f32 / 30. - 0.1, y as f32 / 25., 0.3, 0.5])
-        });
-        let crop = [0.1, 0.2, 0.7, 0.6];
-        let shape = Shape {
+    fn linear_shape() -> Shape {
+        Shape {
             space: None,
             rotation: 0.,
             on_inverted: false,
@@ -593,7 +640,132 @@ mod tests {
             points: vec![[0.1, 0.3], [0.8, 0.7]],
             color: [0.3, 0.6, 0.2],
             range: [0.3, 0.7],
+        }
+    }
+
+    #[test]
+    fn weight_bands_match_full_frame_across_brush_and_viewport_edges() {
+        let pixels = image::Rgba32FImage::from_fn(67, 43, |x, y| {
+            image::Rgba([x as f32 / 66., y as f32 / 42., 0.15, 0.5])
+        });
+        let crop = [0.13, 0.07, 0.74, 0.83];
+        let canvas = (91, 52);
+        let current = MaskSpace::default();
+        let drawing = MaskSpace { quarter_turns: 1, angle: 9., scale: 115., ..current };
+        for space in [None, Some(drawing)] {
+            let group = Mask {
+                name: "Selection".into(), enabled: true, invert: true, amount: 1.,
+                shapes: vec![
+                    Shape { kind: "brush".into(), space, ..linear_shape() },
+                    Shape { kind: "luminance".into(), operation: "subtract".into(), ..linear_shape() },
+                    Shape { kind: "color".into(), ..linear_shape() },
+                ],
+                adjustments: Default::default(),
+            };
+            let mask = Mask {
+                name: "Local".into(), enabled: true, invert: true, amount: 0.8,
+                shapes: vec![
+                    Shape { kind: "radial".into(), rotation: 0.61, space, ..linear_shape() },
+                    Shape {
+                        kind: "group".into(), group: Some(Box::new(group)),
+                        operation: "intersect".into(), on_inverted: true, ..linear_shape()
+                    },
+                ],
+                adjustments: Default::default(),
+            };
+            let full = mask.canvas_weights(&pixels, crop, current, canvas, None, 0..43);
+            for (left, top, width, height) in [(0, 0, 67, 43), (11, 8, 43, 29)] {
+                let tile = image::imageops::crop_imm(&pixels, left, top, width, height).to_image();
+                let viewport = (top != 0).then_some([left, top, 67, 43]);
+                // The diagonal stroke spans several bands. The final band is one row.
+                for first in (0..height).step_by(7) {
+                    let end = (first + 7).min(height);
+                    let band = mask.canvas_weights(&tile, crop, current, canvas, viewport, first..end);
+                    assert_eq!(band.len(), ((end - first) * width) as usize);
+                    for (dy, row) in band.chunks_exact(width as usize).enumerate() {
+                        let offset = ((top + first + dy as u32) * 67 + left) as usize;
+                        assert_eq!(row, &full[offset..offset + width as usize]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_detail_reads_original_neighbors_across_multiple_bands() {
+        let settings = Settings {
+            clarity: 41., texture: -23., sharpen: 68., noise_color: 17.,
+            ..Settings::default()
         };
+        let halo = crate::detail_halo(&settings, 1.);
+        let (width, height) = (257, halo * 5 + 3);
+        let mut image = image::Rgba32FImage::from_fn(width, height, |x, y| {
+            image::Rgba([((x + y * 3) % 17) as f32 / 17., y as f32 / 170., 0.2, 0.5])
+        });
+        let expected = crate::detail(image.clone(), &settings, 1., &|| false).unwrap();
+        let mut saved = Vec::new();
+        for (i, start) in (0..height).step_by(halo as usize).enumerate() {
+            let end = (start + halo).min(height);
+            let mut weights = vec![0.; ((end - start) * width) as usize];
+            // A blank band, a moving narrow brush and a final three-row band.
+            let x = 119 + 2 * i as u32;
+            if i != 2 {
+                for y in start..end {
+                    weights[((y - start) * width + x) as usize] = 1.;
+                }
+            }
+            let input = detail_input(&image, &weights, start..end, halo, &mut saved);
+            if i == 2 {
+                assert!(input.is_none() && saved.is_empty());
+                continue;
+            }
+            let (left, top, patch) = input.unwrap();
+            assert!(patch.width() < width && patch.height() <= 3 * halo);
+            let adjusted = crate::detail(patch, &settings, 1., &|| false).unwrap();
+            for y in start..end {
+                assert_eq!(adjusted.get_pixel(x - left, y - top), expected.get_pixel(x, y));
+                image.put_pixel(x, y, image::Rgba([0.; 4]));
+            }
+        }
+    }
+
+    #[test]
+    fn local_detail_across_a_mask_band_matches_a_single_band_viewport() {
+        use std::borrow::Cow;
+        // One full 4 MiB weight plane plus one row. The stroke crosses the seam.
+        let pixels = image::Rgba32FImage::from_fn(1024, 1025, |x, y| {
+            image::Rgba([((x + y * 3) % 17) as f32 / 17., 0.3, 0.2, 0.5])
+        });
+        let info = serde_json::from_value(serde_json::json!({
+            "width":1024, "height":1025, "source_width":2048, "source_height":2050,
+            "source_kind":"test", "color_note":""
+        })).unwrap();
+        let mask = Mask {
+            name: "Detail".into(), enabled: true, invert: false, amount: 1.,
+            shapes: vec![Shape {
+                kind: "brush".into(), radius: 0.012, points: vec![[0.5, 0.98], [0.5, 1.]],
+                ..linear_shape()
+            }],
+            adjustments: [("sharpen".into(), 75.)].into(),
+        };
+        let settings = Settings { masks: vec![mask], ..Default::default() };
+        let full = crate::local_pixels(false, Cow::Borrowed(&pixels), &info, &settings, None, &|| false).unwrap();
+        let tile = crate::PreviewTile {
+            view: [480, 977, 1024, 1025], output: [0, 0, 64, 48], scale: 0.5,
+        };
+        let input = image::imageops::crop_imm(&pixels, 480, 977, 64, 48).to_image();
+        let single = crate::local_pixels(false, Cow::Owned(input), &info, &settings, Some(tile), &|| false).unwrap();
+        assert_ne!(full.get_pixel(512, 1024), pixels.get_pixel(512, 1024));
+        assert_eq!(image::imageops::crop_imm(full.as_ref(), 480, 977, 64, 48).to_image(), *single);
+    }
+
+    #[test]
+    fn combined_weights_match_scalar_selection_with_crop_color_and_inversion() {
+        let pixels = image::Rgba32FImage::from_fn(37, 23, |x, y| {
+            image::Rgba([x as f32 / 30. - 0.1, y as f32 / 25., 0.3, 0.5])
+        });
+        let crop = [0.1, 0.2, 0.7, 0.6];
+        let shape = linear_shape();
         for kind in ["linear", "radial", "brush", "color", "luminance", "group"] {
             for operation in ["add", "subtract", "intersect"] {
                 for invert in [false, true] {

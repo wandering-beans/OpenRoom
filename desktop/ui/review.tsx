@@ -2,7 +2,7 @@ import { bindTouchPinch } from './touch-pinch';
 import { LibraryZoom, librarySize } from './library-zoom';
 import { createView } from './components/view';
 import type { Photo, Preview, Focus } from './models';
-interface Card { photo: Photo; element: HTMLElement; heading: HTMLButtonElement; area: HTMLDivElement; image: HTMLImageElement; message: HTMLParagraphElement; attributes: HTMLSpanElement; exclude: HTMLButtonElement; zoom: number; focus: Focus; request: number; fit?: Preview; original: LibraryZoom; key: string; syncedScroll?: [number, number] }
+interface Card { photo: Photo; element: HTMLElement; area: HTMLDivElement; image: HTMLImageElement; message: HTMLParagraphElement; zoom: number; focus: Focus; request: number; fit?: Preview; original: LibraryZoom; key: string; syncedScroll?: [number, number] }
 import { element as $ } from './dom';
 import { t } from './i18n';
 // Library comparison selects photos; development comparison selects recipe states.
@@ -12,18 +12,20 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
   const view = createView(stage);
   const cards = new Map<number | null | undefined, Card>();
   let mode = '', photos: Photo[] = [], activeId: number | null | undefined = null, referenceId: number | null = null, candidateId: number | null = null;
-  let generation = 0, queued: Card[] = [], workers = 0;
+  const queued = new Set<Card>();
+  let generation = 0, workers = 0;
   const observer = new IntersectionObserver(entries => {
-    for (const entry of entries) if (entry.isIntersecting) {
-      observer.unobserve(entry.target);
+    for (const entry of entries) {
       const card = cards.get(Number((entry.target as HTMLElement).dataset.id));
-      if (card) { queued.push(card); pump(); }
+      if (card?.element !== entry.target) continue;
+      if (entry.isIntersecting) queued.add(card);
+      else queued.delete(card);
     }
+    pump();
   }, { root: stage, rootMargin: '150px' });
   function pump() {
-    while (workers < 2 && queued.length) {
-      const card = queued.shift()!;
-      if (cards.get(card.photo.id) !== card) continue;
+    for (const card of queued) {
+      if (workers >= 2) break;
       workers++;
       load(card).finally(() => { workers--; pump(); });
     }
@@ -70,6 +72,9 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
     });
   }
   async function load(card: Card, retry = false) {
+    // Until a worker is free, scrolling away can still cancel this request.
+    queued.delete(card);
+    observer.unobserve(card.element);
     card.original.clear();
     card.fit = undefined;
     const token = ++card.request;
@@ -119,7 +124,6 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
     const area = element.querySelector<HTMLDivElement>('.review-image-area')!;
     const image = area.querySelector('img')!;
     const message = element.querySelector('p')!;
-    const attributes = element.querySelector<HTMLSpanElement>('.review-attributes')!;
     const exclude = element.querySelector<HTMLButtonElement>('.review-exclude')!;
     exclude.onclick = () => remove(photo.id);
     element.querySelector<HTMLButtonElement>('.review-retry')!.onclick = () => {
@@ -130,12 +134,11 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
       } else void load(card, true);
     };
     const linked = mode === 'compare' && $('compare-linked').checked ? cards.get(referenceId) || cards.values().next().value : null;
-    const card: Card = { photo, element, heading, area, image, message, attributes, exclude,
+    const card: Card = { photo, element, area, image, message,
       zoom: linked?.zoom ?? previous?.zoom ?? 0, focus: linked ? center(linked) : previous?.focus ?? {x:.5,y:.5}, request: 0, original: new LibraryZoom(), key: key(photo) };
     heading.onclick = () => choose(photo.id);
     area.onfocus = () => { if (activeId !== photo.id) choose(photo.id); };
     area.onclick = () => choose(photo.id);
-    area.ondblclick = async () => { if (await choose(photo.id)) zoom(card.zoom ? 0 : 1); };
     element.oncontextmenu = event => { event.preventDefault(); menu(photo.id, event); };
     area.onkeydown = event => {
       if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
@@ -143,14 +146,14 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
         menu(photo.id, event);
       }
     };
+    if (mode !== 'compare') return card;
+    area.ondblclick = async () => { if (await choose(photo.id)) zoom(card.zoom ? 0 : 1); };
     let pan: {x:number;y:number;left:number;top:number} | null = null, gestureScale: number | null = null;
-    if (mode === 'compare') {
-      bindTouchPinch(area, factor => {
-        choose(photo.id).then(ok => { if (ok) zoomBy(factor); });
-      }, () => { pan = null; });
-    }
+    bindTouchPinch(area, factor => {
+      choose(photo.id).then(ok => { if (ok) zoomBy(factor); });
+    }, () => { pan = null; });
     area.onpointerdown = async event => {
-      if (event.button !== 0 || !event.isPrimary || mode !== 'compare') return;
+      if (event.button !== 0 || !event.isPrimary) return;
       if (!await choose(photo.id)) return;
       if (!card.zoom || !event.buttons) return;
       area.setPointerCapture(event.pointerId);
@@ -165,10 +168,9 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
     area.onpointerup = area.onpointercancel = () => { pan = null; };
     area.onscroll = () => {
       const [left, top] = card.syncedScroll || [];
-      if (mode === 'compare' && (left !== area.scrollLeft || top !== area.scrollTop)) syncPan(card);
+      if (left !== area.scrollLeft || top !== area.scrollTop) syncPan(card);
     };
     area.addEventListener('wheel', event => {
-      if (mode !== 'compare') return;
       event.preventDefault();
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? area.clientHeight : 1;
       if (event.ctrlKey) {
@@ -179,7 +181,7 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
         syncPan(card);
       }
     }, { passive: false });
-    area.addEventListener('gesturestart', event => { if (mode === 'compare') { event.preventDefault(); gestureScale = 1; } }, { passive: false });
+    area.addEventListener('gesturestart', event => { event.preventDefault(); gestureScale = 1; }, { passive: false });
     area.addEventListener('gesturechange', event => {
       if (gestureScale === null || !Number.isFinite(event.scale) || event.scale <= 0) return;
       event.preventDefault(); const factor = event.scale / gestureScale; gestureScale = event.scale;
@@ -208,7 +210,17 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
     }
   }
   new ResizeObserver(layout).observe(stage);
+  function refreshPreview(id: number) {
+    const card = cards.get(id);
+    if (!card || card.key === key(card.photo)) return;
+    card.original.clear();
+    card.fit = undefined;
+    card.request++;
+    card.key = key(card.photo);
+    observer.observe(card.element);
+  }
   function update(selection: Photo[], focused: number | null | undefined, replaceActive = false) {
+    const previousCount = cards.size;
     const left = cards.get(referenceId), right = cards.get(candidateId);
     const replace = replaceActive && left && right && activeId !== focused;
     const replaceLeft = replace && activeId === referenceId;
@@ -230,6 +242,7 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
     const visibleIds = new Set(visible.map(photo => photo.id));
     for (const [id, card] of cards) if (id == null || !visibleIds.has(id)) {
       card.original.clear();
+      queued.delete(card);
       observer.unobserve(card.element);
       cards.delete(id);
     }
@@ -250,19 +263,13 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
     for (const photo of visible) {
       const card = cards.get(photo.id)!;
       card.photo = photo;
-      if (card.key !== key(photo)) {
-        card.original.clear();
-        card.fit = undefined;
-        card.request++;
-        card.key = key(photo);
-        queued.push(card); pump();
-      }
+      refreshPreview(photo.id);
     }
     $('review-message').textContent = mode === 'compare' ? candidateId ? t("下の列で選ぶと白枠の写真が変わります。← → で右の写真を切り替えます。") : t("比較相手をフィルムストリップから選択してください。") : t("{0}枚の候補 · 写真をクリックして評価。「候補から外す」は原本を削除しません。", photos.length);
     $('compare-swap').disabled = !candidateId;
     navigation();
     if (mode === 'compare') zoomed((cards.get(activeId) || cards.get(candidateId))?.zoom || 0);
-    layout();
+    if (cards.size !== previousCount) layout();
   }
   function swap() {
     [referenceId, candidateId] = [candidateId, referenceId];
@@ -285,13 +292,13 @@ export function createReview({ preview, src, activate, remove, menu, next, zoome
     get candidateId() { return candidateId; },
     show(value: string, selection: Photo[], focused: number | null | undefined) {
       if (value !== mode) {
-        generation++; observer.disconnect(); queued = [];
+        generation++; observer.disconnect(); queued.clear();
         for (const card of cards.values()) card.original.clear();
         cards.clear(); view.render(null); referenceId = focused ?? null; candidateId = null;
       }
       mode = value; $('review-view').hidden = !mode; $('compare-controls').hidden = mode !== 'compare';
       update(selection, focused);
     },
-    update, zoom, zoomBy, promote,
+    update, refreshPreview, zoom, zoomBy, promote,
   };
 }
