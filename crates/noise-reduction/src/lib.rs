@@ -153,20 +153,26 @@ impl Filter {
         let anchor = |start: isize, length: usize| {
             start.clamp(0, length.saturating_sub(SIDE).next_multiple_of(2) as isize)
         };
+        let mut previous = None;
         for y in (top as isize - N as isize..bottom as isize).step_by(N) {
             let wy = anchor(y, height);
             let rows: [usize; SIDE] = array::from_fn(|i| reflect(wy + i as isize, height) * width);
             for x in (-(N as isize)..width as isize).step_by(N) {
                 let wx = anchor(x, width);
-                let cols: [usize; SIDE] = array::from_fn(|j| reflect(wx + j as isize, width));
-                for i in 0..N {
-                    for j in 0..N {
-                        for (phase, plane) in planes.iter_mut().enumerate() {
-                            plane[i][j] = input[rows[2 * i + phase / 2] + cols[2 * j + phase % 2]];
+                // At an edge, consecutive synthesis windows can share one filtered block.
+                if previous != Some((wx, wy)) {
+                    let cols: [usize; SIDE] = array::from_fn(|j| reflect(wx + j as isize, width));
+                    for i in 0..N {
+                        for j in 0..N {
+                            for (phase, plane) in planes.iter_mut().enumerate() {
+                                plane[i][j] =
+                                    input[rows[2 * i + phase / 2] + cols[2 * j + phase % 2]];
+                            }
                         }
                     }
+                    self.filter(&mut planes);
+                    previous = Some((wx, wy));
                 }
-                self.filter(&mut planes);
                 // Adjacent squared-sine windows sum to one. Each stripe
                 // reconstructs its own overlap so no pixels race across threads.
                 for sy in y.max(top as isize)..(y + SIDE as isize).min(bottom as isize) {

@@ -8,20 +8,17 @@ const SUNSET_GOLD: Pixel = [2.80, 0.56, 0.035];
 
 pub(super) fn veil(source: &LinearRgb, grid: &LinearRgb, contrast: f32) -> LinearRgb {
     // Detect glints at native resolution: averaging to the scatter grid first can erase them.
-    let emitters = source
-        .map(|[r, g, b]| {
-            let white = unit((r.min(g).min(b) - 0.65) / 0.32).powi(2);
-            let amber = unit((r - 0.76) / 0.23).powi(2)
-                * unit((g - 0.45) / 0.50).powi(2)
-                * unit((r - b) / 0.32);
-            let clipped_core = unit((r - 0.82) / 0.16).powi(2)
-                * unit((g - 0.82) / 0.12).powi(3)
-                * unit((b - 0.48) / 0.40).powi(2);
-            let silver =
-                unit((r.min(g).min(b) - 0.23) / 0.55) * unit((0.96 - r.max(g).max(b)) / 0.20);
-            [white.max(amber), amber, clipped_core, r - g, silver]
-        })
-        .resize(grid.w, grid.h);
+    let emitters = source.map_resize(grid.w, grid.h, |[r, g, b]| {
+        let white = unit((r.min(g).min(b) - 0.65) / 0.32).powi(2);
+        let amber = unit((r - 0.76) / 0.23).powi(2)
+            * unit((g - 0.45) / 0.50).powi(2)
+            * unit((r - b) / 0.32);
+        let clipped_core = unit((r - 0.82) / 0.16).powi(2)
+            * unit((g - 0.82) / 0.12).powi(3)
+            * unit((b - 0.48) / 0.40).powi(2);
+        let silver = unit((r.min(g).min(b) - 0.23) / 0.55) * unit((0.96 - r.max(g).max(b)) / 0.20);
+        [white.max(amber), amber, clipped_core, r - g, silver]
+    });
 
     let local = emitters.map(|e| [e[0]]).blur(0.018, true);
     let surround = emitters.map(|e| [e[0], e[1], e[3]]).blur(0.035, true);

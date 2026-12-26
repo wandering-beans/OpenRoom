@@ -39,7 +39,7 @@ impl<const N: usize> Field<N> {
             pixels: self.pixels.par_iter().copied().map(f).collect(),
         }
     }
-    fn transpose(&self) -> Self {
+    fn transpose(self) -> Self {
         let mut out = vec![[0.; N]; self.pixels.len()];
         out.par_chunks_mut(self.h)
             .enumerate()
@@ -54,7 +54,11 @@ impl<const N: usize> Field<N> {
             pixels: out,
         }
     }
-    fn resize_x(&self, width: usize) -> Self {
+    fn resize_x<const M: usize, Row: AsRef<[[f32; M]]>>(
+        &self,
+        width: usize,
+        rows: impl IndexedParallelIterator<Item = Row>,
+    ) -> Field<M> {
         let scale = self.w as f64 / width as f64;
         let radius = scale.max(1.);
         let taps: Vec<_> = (0..width)
@@ -72,31 +76,50 @@ impl<const N: usize> Field<N> {
                 (start, weights)
             })
             .collect();
-        let mut out = vec![[0.; N]; width * self.h];
-        out.par_chunks_mut(width)
-            .zip(self.pixels.par_chunks(self.w))
-            .for_each(|(dst, src)| {
-                for (pixel, (start, weights)) in dst.iter_mut().zip(&taps) {
-                    *pixel = std::array::from_fn(|c| {
-                        weights
-                            .iter()
-                            .zip(&src[*start..])
-                            .map(|(v, p)| v * p[c] as f64)
-                            .sum::<f64>() as f32
-                    });
-                }
-            });
-        Self {
+        let mut out = vec![[0.; M]; width * self.h];
+        out.par_chunks_mut(width).zip(rows).for_each(|(dst, row)| {
+            let src = row.as_ref();
+            for (pixel, (start, weights)) in dst.iter_mut().zip(&taps) {
+                *pixel = std::array::from_fn(|c| {
+                    weights
+                        .iter()
+                        .zip(&src[*start..])
+                        .map(|(v, p)| v * p[c] as f64)
+                        .sum::<f64>() as f32
+                });
+            }
+        });
+        Field {
             w: width,
             h: self.h,
             pixels: out,
         }
     }
+    fn resize_y(self, h: usize) -> Self {
+        let t = self.transpose();
+        t.resize_x(h, t.pixels.par_chunks(t.w)).transpose()
+    }
     pub(crate) fn resize(&self, w: usize, h: usize) -> Self {
         if self.dimensions() == (w, h) {
             return self.clone();
         }
-        self.resize_x(w).transpose().resize_x(h).transpose()
+        self.resize_x(w, self.pixels.par_chunks(self.w)).resize_y(h)
+    }
+    pub(crate) fn map_resize<const M: usize>(
+        &self,
+        w: usize,
+        h: usize,
+        f: impl Fn([f32; N]) -> [f32; M] + Sync + Send,
+    ) -> Field<M> {
+        if self.dimensions() == (w, h) {
+            return self.map(f);
+        }
+        // Detect highlights before averaging, keeping only one mapped row per worker.
+        let rows = self
+            .pixels
+            .par_chunks(self.w)
+            .map(|row| row.iter().copied().map(&f).collect::<Vec<_>>());
+        self.resize_x(w, rows).resize_y(h)
     }
     pub(crate) fn blur(&self, relative_width: f32, reflected: bool) -> Self {
         let sigma = relative_width * self.w.max(self.h) as f32;
@@ -197,4 +220,22 @@ pub(crate) fn upsample_axis(src: usize, dst: usize) -> Vec<(usize, usize, f32)> 
             (left, (left + 1).min(src - 1), (x - left as f64) as f32)
         })
         .collect()
+}
+
+#[test]
+fn mapping_rows_before_resize_matches_a_full_resolution_map() {
+    let pixels = (0..17 * 9)
+        .map(|i| [i as f32 / 153., (i % 3) as f32])
+        .collect();
+    let source = Field::new(17, 9, pixels).unwrap();
+    let detect = |[r, g]: [f32; 2]| [r * r, (g - r).max(0.), r - g];
+    let mapped = source.map(detect);
+    for (w, h) in [(17, 9), (7, 4), (1, 5), (3, 1)] {
+        let expected = mapped.resize(w, h);
+        let actual = source.map_resize(w, h, detect);
+        assert_eq!(actual.dimensions(), (w, h));
+        for (a, b) in actual.pixels().iter().zip(expected.pixels()) {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        }
+    }
 }

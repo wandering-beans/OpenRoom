@@ -40,20 +40,20 @@ pub(super) fn scatter(source: &LinearRgb) -> LinearRgb {
         .par_iter_mut()
         .zip(&bright)
         .for_each(|(p, b)| *p = p.map(|v| v * (1. - b)));
-    let baseline = psf(&background, &[(0.018, 1.)]);
-    let mut core = source.clone();
+    // Each baseline pixel can be overwritten by its core once its luminance is read.
+    let mut core = psf(&background, &[(0.018, 1.)]);
     let mut feathered = source.clone();
     let mut scattered = source.clone();
     let mut bins = Vec::with_capacity(bright.len());
-    for (i, &p) in source.pixels.iter().enumerate() {
-        let sigma = (0.45 * (sizes[i] as f32 / std::f32::consts::PI).sqrt() / edge)
-            .clamp(WIDTHS[0], WIDTHS[3]);
+    for (i, (&p, size)) in source.pixels.iter().zip(sizes).enumerate() {
+        let sigma =
+            (0.45 * (size as f32 / std::f32::consts::PI).sqrt() / edge).clamp(WIDTHS[0], WIDTHS[3]);
         let upper = WIDTHS.partition_point(|width| *width <= sigma).clamp(1, 3);
         let (lo, hi) = (WIDTHS[upper - 1], WIDTHS[upper]);
         let mix = (sigma * sigma - lo * lo) / (hi * hi - lo * lo);
-        bins.push((upper, mix));
+        bins.push((upper as u8, mix));
         let y = luma(p);
-        let bg = (3. * luma(baseline.pixels[i])).clamp(0., 0.55);
+        let bg = (3. * luma(core.pixels[i])).clamp(0., 0.55);
         let emitted = bright[i].min((y - bg).max(0.) / y.max(1e-6));
         let fraction = 0.395 + 0.3 * (sigma - WIDTHS[0]) / (WIDTHS[3] - WIDTHS[0]);
         let feather = 0.75 * unit((sigma - WIDTHS[0]) / (WIDTHS[1] - WIDTHS[0]));
@@ -69,11 +69,13 @@ pub(super) fn scatter(source: &LinearRgb) -> LinearRgb {
     }
     let mut result = psf(&background, MIST);
     let soft = psf(&feathered, &[(0.003, 1.)]);
+    drop(feathered);
     for ((p, a), b) in result.pixels.iter_mut().zip(core.pixels).zip(soft.pixels) {
         *p = from_fn(|c| p[c] + a[c] + b[c]);
     }
     for (bin, width) in WIDTHS.into_iter().enumerate() {
-        let weight = |(upper, mix): (usize, f32)| {
+        let weight = |(upper, mix): (u8, f32)| {
+            let upper = usize::from(upper);
             if upper == bin {
                 mix
             } else if upper == bin + 1 {

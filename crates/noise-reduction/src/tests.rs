@@ -66,6 +66,25 @@ fn phase_dc_survives_odd_edges_and_stripe_boundaries() {
 }
 
 #[test]
+fn a_shared_horizontal_anchor_still_tracks_vertical_changes() {
+    let width = SIDE - 1;
+    let mut src = vec![0.1; width * 2 * SIDE];
+    src[width * SIDE..].fill(0.4);
+    let mut out = vec![0.0; src.len()];
+    let filter = Filter::new(Noise {
+        shot: 0.001,
+        read: 1e-5,
+    });
+    filter.stripe(&src, width, 0, &mut out);
+    for row in [0, 2 * SIDE - 1] {
+        let start = row * width;
+        for &v in &out[start..start + width] {
+            assert!((v - src[start]).abs() < 2e-6);
+        }
+    }
+}
+
+#[test]
 fn transform_roundtrip_and_power() {
     let f = Filter::new(Noise::default());
     let original: Block = array::from_fn(|y| array::from_fn(|x| ((y * 9 + x) as f32).sin()));
