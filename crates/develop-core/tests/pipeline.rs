@@ -1065,32 +1065,37 @@ fn mask_order_and_monochrome_survive_storage_and_export() {
 }
 #[test]
 fn brush_rasterization_matches_geometry_and_supports_erase() {
-    let mut mask = linear_mask();
-    let shape = &mut mask.shapes[0];
-    shape.kind = "brush".into();
-    shape.radius = 0.15;
-    shape.points = vec![[0.1, 0.2], [0.9, 0.6]];
     let base = fixture();
-    let weights = mask.weights(&base.pixels, [0., 0., 1., 1.], 40. / 30.);
-    for y in 0..30 {
-        for x in 0..40 {
-            let expected = mask.weight(
-                (x as f32 + 0.5) / 40.,
-                (y as f32 + 0.5) / 30.,
-                [0.; 3],
-                40. / 30.,
-            );
-            assert!((weights[(y * 40 + x) as usize] - expected).abs() < 1e-5);
+    for (radius, points) in [
+        (0.15, vec![[0.1, 0.2], [0.9, 0.6]]),
+        (0.03, vec![[0.95, 0.05], [0.13, 0.9], [0.13, 0.3], [0.8, 0.3]]),
+        (0.06, vec![[0.4, 0.6]]),
+    ] {
+        let mut mask = linear_mask();
+        mask.shapes[0].kind = "brush".into();
+        mask.shapes[0].radius = radius;
+        mask.shapes[0].points = points;
+        let weights = mask.weights(&base.pixels, [0., 0., 1., 1.], 40. / 30.);
+        for y in 0..30 {
+            for x in 0..40 {
+                let expected = mask.weight(
+                    (x as f32 + 0.5) / 40.,
+                    (y as f32 + 0.5) / 30.,
+                    [0.; 3],
+                    40. / 30.,
+                );
+                assert!((weights[(y * 40 + x) as usize] - expected).abs() < 1e-5);
+            }
         }
+        let mut erased = mask.shapes[0].clone();
+        erased.operation = "subtract".into();
+        mask.shapes.push(erased);
+        assert!(
+            mask.weights(&base.pixels, [0., 0., 1., 1.], 40. / 30.)
+                .iter()
+                .all(|value| *value <= 0.251)
+        );
     }
-    let mut erased = mask.shapes[0].clone();
-    erased.operation = "subtract".into();
-    mask.shapes.push(erased);
-    assert!(
-        mask.weights(&base.pixels, [0., 0., 1., 1.], 40. / 30.)
-            .iter()
-            .all(|value| *value <= 0.251)
-    );
 }
 #[test]
 fn sharpening_detail_does_not_change_texture_when_sharpening_is_off() {

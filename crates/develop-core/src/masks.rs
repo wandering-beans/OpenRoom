@@ -335,39 +335,34 @@ impl Mask {
                     });
             } else if shape.kind == "brush" {
                 let mut weights = vec![0f32; combined.len()];
-                // Rasterize each segment only inside its brush footprint, rather than
-                // searching every stroke for every output pixel (O(pixels*points)).
-                let mut segment = shape.clone();
-                segment.points = vec![[0.; 2]; 2];
-                for (i, start) in shape.points.iter().enumerate() {
-                    let end = shape.points.get(i + 1).unwrap_or(start);
-                    let rx = shape.radius / aspect;
-                    let x0 = (((start[0].min(end[0]) - rx - crop[0]) / crop[2] * full_w as f32)
-                        .floor()
-                        .max(0.) as u32)
-                        .saturating_sub(left).min(width);
-                    let x1 = (((start[0].max(end[0]) + rx - crop[0]) / crop[2] * full_w as f32)
-                        .ceil()
-                        .max(0.) as u32)
-                        .saturating_sub(left).min(width);
-                    let y0 = (((start[1].min(end[1]) - shape.radius - crop[1]) / crop[3]
-                        * full_h as f32)
-                        .floor()
-                        .max(0.) as u32)
-                        .saturating_sub(top).min(height);
-                    let y1 = (((start[1].max(end[1]) + shape.radius - crop[1]) / crop[3]
-                        * full_h as f32)
-                        .ceil()
-                        .max(0.) as u32)
-                        .saturating_sub(top).min(height);
-                    segment.points[0] = *start;
-                    segment.points[1] = *end;
-                    for y in y0..y1 {
-                        for x in x0..x1 {
+                // Restrict each scanline to the stroke between y-radius and y+radius.
+                // For a diagonal stroke its full bounding box is mostly empty.
+                let span = |a: f32, b: f32, radius: f32, axis: usize| {
+                    let (offset, full, size) = if axis == 0 {
+                        (left, full_w, width)
+                    } else {
+                        (top, full_h, height)
+                    };
+                    let scale = |v| (v - crop[axis]) / crop[axis + 2] * full as f32;
+                    let clip = |v: f32| (v as u32).saturating_sub(offset).min(size);
+                    clip(scale(a.min(b) - radius).floor())..clip(scale(a.max(b) + radius).ceil())
+                };
+                let radius = shape.radius;
+                for (i, &a) in shape.points.iter().enumerate() {
+                    let b = shape.points.get(i + 1).copied().unwrap_or(a);
+                    let dy = b[1] - a[1];
+                    let x_at = |y: f32| a[0] + (b[0] - a[0]) * ((y - a[1]) / dy).clamp(0., 1.);
+                    for y in span(a[1], b[1], radius, 1) {
+                        let ny = crop[1] + ((top + y) as f32 + 0.5) / full_h as f32 * crop[3];
+                        let (x0, x1) = if dy.abs() <= radius {
+                            (a[0], b[0])
+                        } else {
+                            (x_at(ny - radius), x_at(ny + radius))
+                        };
+                        for x in span(x0, x1, radius / aspect, 0) {
                             let nx = crop[0] + ((left + x) as f32 + 0.5) / full_w as f32 * crop[2];
-                            let ny = crop[1] + ((top + y) as f32 + 0.5) / full_h as f32 * crop[3];
                             let slot = &mut weights[(y * width + x) as usize];
-                            *slot = slot.max(segment.weight(nx, ny, [0.; 3], aspect));
+                            *slot = slot.max(shape.brush_weight(&[a, b], nx, ny, aspect));
                         }
                     }
                 }

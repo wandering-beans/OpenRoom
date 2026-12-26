@@ -739,9 +739,11 @@ fn local_pixels<'a>(
         let mut previous = Vec::new();
         let (width, height) = pixels.dimensions();
         let [left, top, crop_width, crop_height] = viewport.unwrap_or([0, 0, width, height]);
-        // Each group or brush needs one weight plane. Target 4 MiB, with
-        // enough rows for the next band's filter to read its neighbors.
-        let band_rows = (1024 * 1024 / width).max(1).max(halo);
+        // Start at 4 MiB per weight plane. For wide filters, aim for 8 halo
+        // widths so the two overlaps cost about 25%. Allow 12 MiB or one halo.
+        const BAND_PIXELS: u32 = 1024 * 1024;
+        let target = (8 * halo).min(3 * BAND_PIXELS / width);
+        let band_rows = (BAND_PIXELS / width).max(1).max(halo).max(target);
         let stride = width as usize * 4;
         for first in (0..height).step_by(band_rows as usize) {
             ensure!(!cancelled(), "現像対象が変更されました。");
