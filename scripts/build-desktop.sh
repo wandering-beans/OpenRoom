@@ -3,7 +3,16 @@ set -eu
 cd "$(dirname "$0")/.."
 destination=${1:-dist/OpenRoom.app}
 if [ "$(uname -s)" != Darwin ]; then
-  echo "This helper packages macOS only. On Windows/Linux run cargo tauri build from desktop/." >&2
+  cat >&2 <<'EOF'
+This helper packages macOS only.
+On Windows x64, follow the prerequisites in DEVELOPMENT.md and run these commands in PowerShell.
+  . ./scripts/windows-dev.ps1
+  npm ci --prefix desktop
+  & $env:OPENROOM_PYTHON scripts/build-windows.py
+On Ubuntu x86_64, install the dependencies in .github/workflows/ubuntu-release-build.yml first.
+  npm ci --prefix desktop
+  bash scripts/build-ubuntu.sh
+EOF
   exit 1
 fi
 python3 scripts/check-lensfun-release.py
